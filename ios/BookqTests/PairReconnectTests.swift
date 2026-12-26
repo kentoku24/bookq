@@ -167,6 +167,85 @@ final class PairReconnectTests: XCTestCase {
         XCTAssertEqual(model.openReader, .solo(path: "Other", fromStart: false))
     }
 
+    /// The leader has gone on to another work, which waits behind the
+    /// follower's own book, and is gone when that book is closed.
+    func testClosingOnesOwnBookDoesNotLeadIntoTheBlack() async throws {
+        let next = PairExchange.Book(folder: "作品B/第1話", epoch: 2)
+        for isByHand in [true, false] {
+            for ownLine in [true, false] {
+                let what = "by hand \(isByHand), own line \(ownLine)"
+                await startOver()
+                try await bench.startReading(as: .follower)
+                model.suppressPairedReader()
+                model.openWork("Other")
+                await bench.share(next)
+                let isWaiting = await eventually { self.model.showsPairedReader }
+                XCTAssertTrue(isWaiting, what)
+                XCTAssertEqual(model.openReader, .solo(path: "Other", fromStart: false), what)
+                if ownLine {
+                    await bench.cut()
+                } else {
+                    await exchange.state(.paused, next, side: .left, leader: "suspended")
+                    let isAway = await eventually { !self.pair.leaderIsHere }
+                    XCTAssertTrue(isAway, what)
+                }
+
+                if isByHand {
+                    model.closeSoloReader()
+                } else {
+                    model.visibility.testApply(owner: "a@x.jp", revision: 5, roots: ["Other"])
+                    model.closeWhatIsHidden()
+                }
+                XCTAssertNil(model.openReader, what)
+                XCTAssertFalse(pair.isBlackedOut, what)
+                XCTAssertFalse(model.showsPairedReader, what)
+                XCTAssertFalse(model.canReenterPairedReader, what)
+
+                // Nobody has closed the new work, so it comes up.
+                if ownLine {
+                    await bench.pass(1)
+                    try await bench.acceptResume(.reading, next)
+                } else {
+                    await exchange.state(.reading, next, side: .left)
+                }
+                let isUp = await eventually { self.model.showsPairedReader }
+                XCTAssertTrue(isUp, what)
+                XCTAssertFalse(pair.isBlackedOut, what)
+                // From there a cut is black.
+                await exchange.state(.paused, next, side: .left, leader: "suspended")
+                let isDark = await eventually { self.pair.isBlackedOut }
+                XCTAssertTrue(isDark, what)
+            }
+        }
+    }
+
+    /// On the shelf, or just started: a cut pair does not take the screen.
+    func testACutPairDoesNotComeUpBlack() async throws {
+        let next = PairExchange.Book(folder: "作品B/第1話", epoch: 2)
+        for isLaunch in [true, false] {
+            await startOver()
+            try await bench.startReading(as: .follower)
+            if isLaunch {
+                await bench.relaunch()
+            } else {
+                model.suppressPairedReader()
+                await bench.cut()
+                await bench.pass(1)
+            }
+            await exchange.accept(try await exchange.next("RESUME"), PairExchange.seat(.follower))
+            await exchange.state(.paused, next, side: .left, leader: "offline")
+            await exchange.table(next)
+            let isLive = await eventually { self.pair.isLive && self.pair.hasBook }
+            XCTAssertTrue(isLive, "launch \(isLaunch)")
+            XCTAssertFalse(pair.isBlackedOut, "launch \(isLaunch)")
+            XCTAssertFalse(model.showsPairedReader, "launch \(isLaunch)")
+            XCTAssertEqual(model.pairBannerText, "ペア中: 相手が離席中", "launch \(isLaunch)")
+            await exchange.state(.reading, next, side: .left)
+            let isUp = await eventually { self.model.showsPairedReader }
+            XCTAssertTrue(isUp, "launch \(isLaunch)")
+        }
+    }
+
     /// The shelf's pair row must not lead into the black.
     func testThePairRowDoesNotLeadIntoTheBlack() async throws {
         for ownLine in [true, false] {
@@ -360,6 +439,66 @@ final class PairReconnectTests: XCTestCase {
         await assertGivenUp("190 s")
     }
 
+    /// The leader was back while this device had no line. Nobody knows since
+    /// when they are away again, so the count begins with the new line.
+    func testALeaderWhoWasBackMeanwhileIsCountedAnew() async throws {
+        try await bench.startReading(as: .follower)
+        await leaderGoes("suspended")
+        await bench.passOnLine(200)
+        await bench.cut()
+        await bench.pass(1)
+        // This device goes, the leader comes back, and leaves.
+        exchange.goOnUnheard(states: 3)
+        await exchange.accept(try await exchange.next("RESUME"), PairExchange.seat(.follower))
+        await leaderGoes("suspended")
+        let isLive = await eventually { self.pair.isLive }
+        XCTAssertTrue(isLive)
+        await bench.passOnLine(299.5)
+        XCTAssertTrue(pair.isLive)
+        XCTAssertTrue(pair.isBlackedOut)
+        await bench.pass(0.5)
+        await assertGivenUp("anew")
+    }
+
+    /// A device that is looked at now and then finds the leader away each
+    /// time. That must not put the end off.
+    func testLookingInDoesNotPutTheEndOff() async throws {
+        try await bench.startReading(as: .follower)
+        await leaderGoes("suspended")
+        for _ in 1...3 {
+            model.scenePhaseChanged(.background)
+            bench.sleep.seconds += 90
+            model.scenePhaseChanged(.active)
+            exchange.goOnUnheard(states: 1)
+            await exchange.accept(try await exchange.next("RESUME"), PairExchange.seat(.follower))
+            await leaderGoes("suspended")
+            let isLive = await eventually { self.pair.isLive }
+            XCTAssertTrue(isLive)
+        }
+        await bench.passOnLine(29.5)
+        XCTAssertTrue(pair.isLive)
+        await bench.pass(0.5)
+        await assertGivenUp("300 s in all")
+    }
+
+    /// The end is said where the follower is: over their own book.
+    func testTheEndIsSaidOverOnesOwnBook() async throws {
+        try await bench.startReading(as: .follower)
+        model.openWork("Other")
+        let reader = ReaderSession(path: "Other", deps: .init(model: model), prefs: .shared)
+        defer { reader.close() }
+        await leaderGoes("suspended")
+        await bench.passOnLine(299.5)
+        XCTAssertNil(reader.chapterBanner)
+        await bench.pass(0.5)
+        XCTAssertEqual(reader.chapterBanner, "再接続の期限が切れました")
+        // As long as the toast on the shelf, not as a chapter's name.
+        await settle(2)
+        XCTAssertEqual(reader.chapterBanner, "再接続の期限が切れました")
+        let isGone = await eventually { reader.chapterBanner == nil }
+        XCTAssertTrue(isGone)
+    }
+
     /// The leader keeps the pair, and waits with a new code.
     func testALeaderNeverGivesUpAFollower() async throws {
         try await bench.startReading(as: .leader)
@@ -442,6 +581,44 @@ final class PairReconnectTests: XCTestCase {
         await bench.pass(1)
         await settle()
         XCTAssertEqual(exchange.heard("RESUME").count, 0)
+    }
+
+    /// The seat is saved with the time its 300 s count from, and with none
+    /// while it is in use.
+    func testTheSavedSeatKnowsSinceWhen() async throws {
+        try await bench.startReading(as: .leader)
+        XCTAssertNotNil(bench.savedSeat)
+        XCTAssertNil(bench.savedSeat?.lostAt)
+
+        await bench.passOnLine(5)
+        model.scenePhaseChanged(.background)
+        XCTAssertEqual(try XCTUnwrap(bench.savedSeat?.lostAt), 5, accuracy: 0.01)
+        model.scenePhaseChanged(.active)
+        XCTAssertNotNil(bench.savedSeat)
+        XCTAssertNil(bench.savedSeat?.lostAt, "back on screen")
+
+        await bench.passOnLine(5)
+        await bench.cut()
+        XCTAssertEqual(try XCTUnwrap(bench.savedSeat?.lostAt), 10, accuracy: 0.01)
+        await bench.pass(1)
+        try await bench.acceptResume()
+        let isBack = await eventually { self.pair.isLive }
+        XCTAssertTrue(isBack)
+        XCTAssertNotNil(bench.savedSeat)
+        XCTAssertNil(bench.savedSeat?.lostAt, "back on the line")
+    }
+
+    /// Nobody noted when the app went, so the seat is tried however long the
+    /// pair has been read.
+    func testACrashKeepsTheSeat() async throws {
+        try await bench.startReading(as: .leader)
+        await bench.passOnLine(400)
+        await bench.relaunch(afterACrash: true)
+        await assertResumesOnce("after a crash")
+        try await bench.acceptResume()
+        let isBack = await eventually { self.model.showsPairedReader && self.pair.isLive }
+        XCTAssertTrue(isBack)
+        XCTAssertEqual(pair.role, .leader)
     }
 
     /// One RESUME goes out, and no other follows while it is not answered.
@@ -539,7 +716,54 @@ final class PairReconnectTests: XCTestCase {
         await bench.pass(0.5)
         XCTAssertEqual(pair.status, .ended(reason: "resume_expired"))
         XCTAssertNil(bench.savedSeat)
-        XCTAssertNil(model.notice)
+        // The shelf said so far that the line was being taken up again.
+        XCTAssertEqual(model.notice, "再接続の期限が切れました")
+    }
+
+    /// Nobody reads in the background: the seat is taken up in front, if it
+    /// is still good by then.
+    func testASeatIsNotTakenUpInTheBackground() async throws {
+        for isTooLate in [false, true] {
+            await startOver()
+            try await bench.startReading(as: .follower)
+            await launchWithoutTheServer()
+            model.scenePhaseChanged(.background)
+            exchange.isDown = false
+            let lines = exchange.lines.count
+            theServerIsBack()
+            await bench.pass(isTooLate ? 300 : 100)
+            await settle()
+            XCTAssertEqual(exchange.lines.count, lines, "too late \(isTooLate)")
+            XCTAssertNotNil(bench.savedSeat, "too late \(isTooLate)")
+
+            model.scenePhaseChanged(.active)
+            if isTooLate {
+                await bench.pass(1)
+                await settle()
+                XCTAssertEqual(exchange.lines.count, lines)
+                XCTAssertNil(bench.savedSeat)
+                XCTAssertNil(model.notice)
+            } else {
+                await assertResumesOnce("in front")
+            }
+        }
+    }
+
+    /// The server lets the seat of the last launch go 300 s after that one
+    /// ended, not after the user left the pair.
+    func testLeavingAfterALaunchCountsFromTheLastOne() async throws {
+        try await bench.startReading(as: .follower)
+        await launchWithoutTheServer()
+        await bench.pass(200)
+        pair.leave()
+        XCTAssertNil(bench.savedSeat)
+        await bench.pass(90)
+        let near = exchange.lines.count
+        await bench.pass(10)
+        let last = exchange.lines.count
+        XCTAssertGreaterThan(last, near, "until the 300th second")
+        await bench.pass(100)
+        XCTAssertEqual(exchange.lines.count, last)
     }
 
     /// Picked before the server said that the pair of the last launch is no
@@ -568,6 +792,21 @@ final class PairReconnectTests: XCTestCase {
             XCTAssertNil(model.notice, "refused \(isRefused)")
             XCTAssertEqual(exchange.opened, [], "refused \(isRefused)")
         }
+
+        // Too long ago: a book must not come up out of nowhere.
+        await startOver()
+        try await bench.startReading(as: .leader)
+        await bench.relaunch()
+        model.online.reportSuccess()
+        let resume = try await exchange.next("RESUME")
+        model.openWork("Other")
+        bench.sleep.seconds = 10
+        await exchange.refuse(resume, "bad_resume")
+        let isOver = await eventually { self.pair.status == .ended(reason: "session_lost") }
+        XCTAssertTrue(isOver)
+        await settle()
+        XCTAssertNil(model.openReader)
+        XCTAssertEqual(model.notice, "ペアをつなぎ直しています。つながってから選んでください")
     }
 
     // MARK: A sign-in that ran out
@@ -716,6 +955,25 @@ final class PairReconnectTests: XCTestCase {
         await exchange.table(.init())
         let isBack = await eventually { self.pair.isLive }
         XCTAssertTrue(isBack)
+        await settle()
+        XCTAssertEqual(exchange.opened, [])
+        XCTAssertNil(model.openReader)
+    }
+
+    /// Nobody was woken when the 5 s were over: the device slept.
+    func testAPickFromBeforeASleepIsDropped() async throws {
+        try await bench.startReading(as: .leader)
+        await bench.cut()
+        model.openWork("A/1")
+        await bench.pass(1)
+        let resume = try await exchange.next("RESUME")
+        bench.sleep.seconds = 10
+        XCTAssertNil(model.notice)
+        await exchange.accept(resume, PairExchange.seat(.leader))
+        await exchange.state(.reading)
+        let isBack = await eventually { self.pair.isLive }
+        XCTAssertTrue(isBack)
+        XCTAssertEqual(model.notice, "ペアをつなぎ直しています。つながってから選んでください")
         await settle()
         XCTAssertEqual(exchange.opened, [])
         XCTAssertNil(model.openReader)

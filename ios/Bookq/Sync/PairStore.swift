@@ -103,7 +103,13 @@ final class PairStore: ObservableObject {
     /// reader may show.
     @Published private(set) var closedMark: PairBookMark?
     /// Set by the presentation: a solo reader covers the shared one.
-    @Published var soloReaderIsUp = false
+    @Published var soloReaderIsUp = false {
+        didSet { noteReader() }
+    }
+    /// Follower only: the shared reader was on screen when the pair was last
+    /// whole. Only then does a cut turn it black; whoever had their own book
+    /// or the shelf comes back to the shelf.
+    @Published private var readerWasUp = false
     /// The folder of the chapter both are in — kept while the leader looks
     /// for another work, when there is no page to show.
     @Published private(set) var sharedFolder: String?
@@ -111,17 +117,31 @@ final class PairStore: ObservableObject {
     /// the app goes to the background, so it is said again on the way back.
     @Published private(set) var isBrowsing = false
 
-    /// The shared reader wants the screen. A leader looking for the next
-    /// work needs the shelf.
+    /// The shared reader wants the screen. For the follower it waits while
+    /// the pair is cut, unless it was there already.
     var readerIsOpen: Bool {
+        readerIsWanted && (role != .follower || isWhole || readerWasUp)
+    }
+
+    /// A leader looking for the next work needs the shelf.
+    private var readerIsWanted: Bool {
         closedMark == nil && PairReaderGate.presents(phase)
             && !(role == .leader && phase == .selecting && hasBook)
     }
 
-    /// The follower sees nothing while the pair is cut: its own line is
-    /// gone, or the leader is.
+    /// To the follower: its own line stands, and the leader is there.
+    private var isWhole: Bool { isLive && leaderIsHere }
+
+    /// The follower sees nothing while the pair is cut.
     var isBlackedOut: Bool {
-        role == .follower && readerIsOpen && !soloReaderIsUp && !(isLive && leaderIsHere)
+        role == .follower && readerIsOpen && !soloReaderIsUp && !isWhole
+    }
+
+    /// To be called whenever `readerIsWanted` or `soloReaderIsUp` may have
+    /// changed.
+    private func noteReader() {
+        let isUp = role == .follower && readerIsWanted && !soloReaderIsUp
+        if readerWasUp != isUp, isWhole || !isUp { readerWasUp = isUp }
     }
 
     var leaderIsHere: Bool {
@@ -198,6 +218,10 @@ final class PairStore: ObservableObject {
     private var windowTask: Task<Void, Never>?
     /// Follower only: since when the leader has been away.
     private var leaderAwaySince: TimeInterval?
+    /// The server numbers every STATE, and makes one for each coming and
+    /// going. A leader who came back and left again while this device had no
+    /// line made two, on top of at least one for this device's own return.
+    private static let statesOfAReturn = 3
     private var leaderTask: Task<Void, Never>?
     private var entryTask: Task<Void, Never>?
     private var livenessTask: Task<Void, Never>?
@@ -275,11 +299,16 @@ final class PairStore: ObservableObject {
 
     // MARK: - Entry ops
 
+    /// `bootResume` was asked for in the background.
+    private var bootResumeWaits = false
+
     /// Silent boot resume (web boot()): adopt persisted creds if any. Asked
     /// for whenever the server may be in reach — launch, sign-in, back
     /// online — and done once.
     func bootResume() {
-        guard status == .idle, member == nil else { return }
+        // Nobody reads in the background.
+        bootResumeWaits = inBackground
+        guard !inBackground, status == .idle, member == nil else { return }
         guard var seat = credStore else {
             credStore = nil
             return
@@ -580,6 +609,7 @@ final class PairStore: ObservableObject {
         sharedFolder = nil
         closedMark = nil
         isBrowsing = false
+        readerWasUp = false
     }
 
     // MARK: - Frame dispatch (inbound)
@@ -894,6 +924,10 @@ final class PairStore: ObservableObject {
         }
         let newer = epoch > seen.epoch || (epoch == seen.epoch && rev > seen.rev)
         guard newer else { return }   // dup / out-of-order
+        // Not known to have been away all along: better too late than too early.
+        if !isCurrent, epoch != seen.epoch || rev - seen.rev >= Self.statesOfAReturn {
+            leaderAwaySince = nil
+        }
         seen = (epoch, rev)
         seenMv = f["manifestVersion"] as? Int ?? 0
         errorText = nil
@@ -947,6 +981,7 @@ final class PairStore: ObservableObject {
 
         let isBack = !isCurrent
         isCurrent = true
+        noteReader()
         // The book changed while the line was gone: the page of the old one
         // is not where the pair is.
         if isBack, hasBook, !holdsManifest(of: snap) { projection = nil }
@@ -1131,7 +1166,7 @@ final class PairStore: ObservableObject {
             let farewell = PairFarewell(
                 seat: seat, url: url, token: tokenProvider(),
                 transportFactory: transportFactory, clock: clock,
-                until: (offlineSince ?? clock.now()) + resumeWindow)
+                until: (offlineSince ?? seat.lostAt ?? clock.now()) + resumeWindow)
             Task { await farewell.say() }
         }
     }
@@ -1170,6 +1205,7 @@ final class PairStore: ObservableObject {
             inBackground = false
             suspended = false
             comeBack()
+            if bootResumeWaits { bootResume() }
         default:
             break
         }
@@ -1203,6 +1239,7 @@ final class PairStore: ObservableObject {
     /// other phases, and for the follower, it is a look at the shelf.
     func closeReader() {
         closedMark = lastState.map { PairBookMark(workEpoch: $0.workEpoch, offset: $0.offset) }
+        noteReader()
         guard role == .leader, PairReaderGate.closeSignalsSelecting(phase) else { return }
         isBrowsing = true
         // Off the line it is said after RESUME.
@@ -1212,6 +1249,7 @@ final class PairStore: ObservableObject {
     /// The user goes back to the shared reader.
     func reopenReader() {
         closedMark = nil
+        noteReader()
         guard isBrowsing, bound else { return }
         isBrowsing = false
         setActivity("active")

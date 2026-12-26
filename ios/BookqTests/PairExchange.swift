@@ -127,6 +127,9 @@ final class PairExchange {
                    "dataPlane": "server-ws"])
     }
 
+    /// The server made this many STATEs while the device had no line.
+    func goOnUnheard(states: Int) { revision += states }
+
     func table(_ book: Book) async {
         let pages = (1...4).map { ["folder": book.folder, "name": "p\($0).png"] }
         var manifest: [String: Any] = [
@@ -250,10 +253,11 @@ final class PairBench {
                              sleep: { try await clock.sleep($0) }))
     }
 
-    /// The app is ended from the app switcher and started again, up to the
-    /// end of its first `boot()`. Only what it had saved by then is left.
-    func relaunch() async {
-        model.scenePhaseChanged(.background)
+    /// The app is ended — from the app switcher, or by a crash while it is on
+    /// screen — and started again, up to the end of its first `boot()`. Only
+    /// what it had saved by then is left.
+    func relaunch(afterACrash: Bool = false) async {
+        if !afterACrash { model.scenePhaseChanged(.background) }
         await settle(0.05)
         let key = pair.savedMemberKey, seat = UserDefaults.standard.data(forKey: key)
         model.library?.stopPolling()

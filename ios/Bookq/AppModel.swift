@@ -206,6 +206,13 @@ final class AppModel: ObservableObject {
     /// plan again once the reader is gone — the update the cover's
     /// dismissal causes can run before this report.
     let readerPresentedChanges = PassthroughSubject<Bool, Never>()
+    /// Every notice as it is given: the toast is on the shelf, under an open
+    /// reader.
+    let notices = PassthroughSubject<Notice, Never>()
+    struct Notice: Equatable {
+        var text: String
+        var duration: Duration
+    }
     private var noticeTask: Task<Void, Never>?
 
     /// `boot()` has run in this process.
@@ -675,9 +682,10 @@ final class AppModel: ObservableObject {
         noticeIsError = isError
         noticeAt = Date()
         noticeTask?.cancel()
-        let seconds: UInt64 = isError ? 5 : 2
+        let duration = Duration.seconds(isError ? 5 : 2)
+        notices.send(Notice(text: text, duration: duration))
         noticeTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
+            try? await Task.sleep(for: duration)
             guard !Task.isCancelled else { return }
             self?.notice = nil
             self?.noticeIsError = false
@@ -729,9 +737,13 @@ final class AppModel: ObservableObject {
             guard let self else { return }
             if wasLive {
                 self.pairPicks.forget()
-                self.showNotice(PairWords.ended(reason), isError: reason != "left")
             } else if let alone = self.pairPicks.lineIsBack() {
                 self.openWork(alone.folder, fromStart: alone.fromStart)
+            }
+            // The shelf has said for up to 300 s that the pair of the last
+            // launch is being taken up again.
+            if wasLive || reason == "resume_expired" {
+                self.showNotice(PairWords.ended(reason), isError: reason != "left")
             }
         }
         pair.onLeft = { [weak self] in self?.pairPicks.forget() }
@@ -754,6 +766,7 @@ final class AppModel: ObservableObject {
     }
 
     private func followPair() {
+        visibilityPrompt.isSilenced = pair.isBlackedOut
         // Another page, or the same one once it comes back, is asked for.
         if missingPairPage != nil, pair.projection?.ref?.key != missingPairPage {
             missingPairPage = nil

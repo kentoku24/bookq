@@ -259,6 +259,67 @@ final class PairHiddenWorkTests: XCTestCase {
         }
     }
 
+    /// An alert has a window of its own, over the black: a question goes, and
+    /// what could not be done is said once there is light.
+    func testNoAlertLiesOverTheBlack() async throws {
+        await start(hidden: [])
+        let gate = AsyncGate(), png = PairBench.pagePNG
+        StubURLProtocol.asyncHandler = { request in
+            guard request.httpMethod == "PUT" else {
+                return PairBench.answer(request, hidden: [], page: 200, png: png)
+            }
+            await gate.wait()
+            return .init(status: 500, body: Data())
+        }
+        let prompt = model.visibilityPrompt
+        model.visibility.showAll = true
+        try await bench.startReading(as: .follower)
+        func goes(_ status: String) async {
+            await exchange.state(status == "active" ? .reading : .paused, side: bench.side,
+                                 leader: status)
+            let isSeen = await eventually { self.pair.isBlackedOut == (status != "active") }
+            XCTAssertTrue(isSeen)
+            await settle()
+        }
+
+        // A question on screen, and one that is still being put together.
+        prompt.ask("作品B", hides: true)
+        let isAsked = await eventually { prompt.shown?.change != nil }
+        XCTAssertTrue(isAsked)
+        await goes("suspended")
+        XCTAssertNil(prompt.shown)
+        await goes("active")
+        XCTAssertNil(prompt.shown, "the question was taken back")
+        prompt.ask("作品B", hides: true)
+        await goes("suspended")
+        await goes("active")
+        XCTAssertNil(prompt.shown)
+
+        // A refusal that arrives in the black.
+        prompt.confirm(.init(path: "作品B", hides: true))
+        let isSent = await eventually {
+            StubURLProtocol.requests.contains { $0.request.httpMethod == "PUT" }
+        }
+        XCTAssertTrue(isSent)
+        await goes("suspended")
+        gate.resume()
+        let isAnswered = await eventually { !self.model.visibility.saving }
+        XCTAssertTrue(isAnswered)
+        await settle()
+        XCTAssertNil(prompt.shown)
+        await goes("active")
+        let refusal = try XCTUnwrap(prompt.shown)
+        XCTAssertEqual(refusal.title, "隠せませんでした")
+
+        // One that was there already comes back.
+        await goes("suspended")
+        XCTAssertNil(prompt.shown)
+        await goes("active")
+        XCTAssertEqual(prompt.shown, refusal)
+        prompt.close(refusal)
+        XCTAssertNil(prompt.shown)
+    }
+
     /// Without an answer the question is put again every 3 s.
     func testAnUnansweredVerdictIsAskedForAgain() async throws {
         for hidden in [["Secret"], []] {

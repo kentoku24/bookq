@@ -50,15 +50,15 @@ final class PairPicks {
     /// nobody is there to share it with.
     func lineIsBack() -> (folder: String, fromStart: Bool)? {
         guard let pick, waiting != nil else { return nil }
-        guard pair.paired else {
-            forget()
-            return (pick.folder, pick.fromStart)
-        }
         // The wait stood still while the device slept.
         guard clock.now() < pick.until else {
             forget()
             gaveUp()
             return nil
+        }
+        guard pair.paired else {
+            forget()
+            return (pick.folder, pick.fromStart)
         }
         waiting?.cancel()
         waiting = nil
