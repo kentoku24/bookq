@@ -168,32 +168,35 @@ final class LongStripSpreadTests: XCTestCase {
                           images: (0..<count).map { PageRef(name: "\($0)", folder: "w/\(c)") })
         }
         return ReaderWork.assemble(clickedPath: "w/0", chapters: chapters,
-                                   pageMode: .spread, spreadOffset: 0)
+                                   pageMode: .spread)
     }
 
     func testALongStripStandsAlone() {
         let eight = work([8])
-        let one = eight.withLongStrips([2], offset: 0)
+        let one = eight.regrouped(longStrips: [2])
         XCTAssertEqual(one.spreads, [[0, 1], [2], [3, 4], [5, 6], [7]])
         XCTAssertEqual(one.longStrip(inSpread: 1), 2)
         XCTAssertNil(one.longStrip(inSpread: 0))
-        XCTAssertEqual(eight.withLongStrips([2], offset: 1).spreads,
+        var cover = PairEvidence()
+        cover.learn(from: BookFacts(path: "w/0", pages: []), chapter: 0, of: eight)
+        XCTAssertEqual(cover.covers, [0])
+        XCTAssertEqual(eight.regrouped(longStrips: [2], evidence: cover).spreads,
                        [[0], [1], [2], [3, 4], [5, 6], [7]])
-        XCTAssertEqual(eight.withLongStrips([1, 2], offset: 0).spreads,
+        XCTAssertEqual(eight.regrouped(longStrips: [1, 2]).spreads,
                        [[0], [1], [2], [3, 4], [5, 6], [7]])
 
         // A strip shifts the parity the spacer before chapter 2 was put in
         // for: neither it nor the pages may pair across the chapters.
         let two = work([3, 4])
         XCTAssertEqual(two.boundaries, [0, 4])
-        XCTAssertEqual(two.withLongStrips([0], offset: 0).spreads,
+        XCTAssertEqual(two.regrouped(longStrips: [0]).spreads,
                        [[0], [1, 2], [4, 5], [6, 7]])
-        XCTAssertEqual(work([4, 4]).withLongStrips([0], offset: 0).spreads,
+        XCTAssertEqual(work([4, 4]).regrouped(longStrips: [0]).spreads,
                        [[0], [1, 2], [3], [4, 5], [6, 7]])
 
         // The grouping survives a change of layout, and goes with the strips.
-        XCTAssertEqual(one.withMode(.single, offset: 0).withMode(.spread, offset: 0).spreads,
+        XCTAssertEqual(one.withMode(.single).withMode(.spread).spreads,
                        one.spreads)
-        XCTAssertEqual(one.withLongStrips([], offset: 0), eight)
+        XCTAssertEqual(one.regrouped(longStrips: []), eight)
     }
 }

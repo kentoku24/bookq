@@ -387,7 +387,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     private func geometry(for size: CGSize, focus spread: Int) -> Geometry {
         let work = session.work
         let count = work?.spreads.count ?? 0
-        let direction = session.prefs.direction
+        let direction = session.direction
         let gutter = Self.gutter(scale: view.traitCollection.displayScale)
         if session.prefs.landscapePeek, size.width >= size.height,
            work?.pageMode == .single, count > 1, work?.longStrip(inSpread: spread) == nil,
@@ -832,7 +832,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     }
 
     func updateAccessibility() {
-        pagerScrollView.readingDirection = session.prefs.direction
+        pagerScrollView.readingDirection = session.direction
         let counter = session.counterText
         pagerScrollView.accessibilityLabel = counter.isEmpty ? "ページ" : "ページ \(counter)"
         // Zoom is announced too: a swipe pans instead of turning while it
@@ -878,7 +878,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     override var canBecomeFirstResponder: Bool { true }
 
     override var keyCommands: [UIKeyCommand]? {
-        let rtl = session.prefs.direction == .rightToLeft
+        let rtl = session.direction == .rightToLeft
         func command(_ input: String, _ modifiers: UIKeyModifierFlags = [],
                      _ action: Selector, _ title: String,
                      hidden: Bool = false) -> UIKeyCommand {
@@ -916,11 +916,11 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     }
 
     @objc private func keyLeftArrow() {
-        keyTurn(session.prefs.direction == .rightToLeft ? .next : .previous)
+        keyTurn(session.direction == .rightToLeft ? .next : .previous)
     }
 
     @objc private func keyRightArrow() {
-        keyTurn(session.prefs.direction == .rightToLeft ? .previous : .next)
+        keyTurn(session.direction == .rightToLeft ? .previous : .next)
     }
 
     @objc private func keyNextPage() { keyTurn(.next) }
@@ -1135,7 +1135,7 @@ extension ReaderPagerController: UIScrollViewDelegate {
         // (manga: past the left edge = next).
         let x = scrollView.contentOffset.x
         let maxX = max(scrollView.contentSize.width - scrollView.bounds.width, 0)
-        let rtl = session.prefs.direction == .rightToLeft
+        let rtl = session.direction == .rightToLeft
         let intent: TapIntent
         if x < -Self.edgeTurnDistance {
             intent = rtl ? .next : .previous

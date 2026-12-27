@@ -13,7 +13,7 @@ final class BookmarkFilterTests: XCTestCase {
             })
         }
         return ReaderWork.assemble(clickedPath: chapters[0].fullPath, chapters: chapters,
-                                   pageMode: mode, spreadOffset: 0)
+                                   pageMode: mode)
     }
 
     /// Chapter and page paths, to read the global indices by.
@@ -46,7 +46,7 @@ final class BookmarkFilterTests: XCTestCase {
             clickedPath: "Other",
             chapters: [ReaderChapter(name: "Other", fullPath: "Other",
                                      images: [PageRef(name: "p00.jpg", folder: "Other")])],
-            pageMode: .single, spreadOffset: 0)
+            pageMode: .single)
         XCTAssertEqual(BookmarkFilter.groups(in: other, marked: ["Hidden/x/p00.jpg"]), [])
         XCTAssertEqual(BookmarkFilter.groups(in: other, marked: ["Other/p00.jpg"]).map(\.pages), [[0]])
     }

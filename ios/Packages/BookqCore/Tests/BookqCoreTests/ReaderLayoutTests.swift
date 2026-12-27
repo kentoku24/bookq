@@ -14,19 +14,19 @@ final class ReaderLayoutTests: XCTestCase {
                       images: n > 0 ? pages(path, (1...n).map { "p\($0).png" }) : [])
     }
 
-    private func book(_ n: Int, mode: ReaderPageMode, offset: Int = 0) -> ReaderWork {
+    private func book(_ n: Int, mode: ReaderPageMode) -> ReaderWork {
         ReaderWork.assemble(clickedPath: "a", chapters: [chapter("a", "a", n)],
-                            pageMode: mode, spreadOffset: offset)
+                            pageMode: mode)
     }
 
     /// 3/3/2 pages over three sibling chapters — the #441 cumulative-pad
     /// shape: spacers land before chapters 1 and 2.
-    private func threeChapters(mode: ReaderPageMode, offset: Int) -> ReaderWork {
+    private func threeChapters(mode: ReaderPageMode) -> ReaderWork {
         ReaderWork.assemble(clickedPath: "w/01",
                             chapters: [chapter("01", "w/01", 3),
                                        chapter("02", "w/02", 3),
                                        chapter("03", "w/03", 2)],
-                            pageMode: mode, spreadOffset: offset)
+                            pageMode: mode)
     }
 
     // MARK: - ReadingDirection
@@ -359,9 +359,9 @@ final class ReaderLayoutTests: XCTestCase {
     }
 
     func testPrefetchNeverReturnsSpacers() {
-        // 3/3/2 offset 0: spacers at 3 and 7, spreads
+        // 3/3/2: spacers at 3 and 7, spreads
         // [[0,1],[2],[4,5],[6],[8,9]].
-        let w = threeChapters(mode: .spread, offset: 0)
+        let w = threeChapters(mode: .spread)
         let plan = PrefetchPlan.pages(around: 1, in: w)
         XCTAssertEqual(plan, [2, 4, 5, 0, 1, 6, 8, 9])
         XCTAssertFalse(plan.contains { w.images[$0].isSpacer })
@@ -370,7 +370,7 @@ final class ReaderLayoutTests: XCTestCase {
 
     func testPrefetchEmptyWork() {
         let none = ReaderWork.assemble(clickedPath: "a", chapters: [],
-                                       pageMode: .single, spreadOffset: 0)
+                                       pageMode: .single)
         XCTAssertEqual(PrefetchPlan.pages(around: 0, in: none), [])
         XCTAssertEqual(PrefetchPlan.pages(around: 0, in: book(0, mode: .spread)), [])
         XCTAssertEqual(PrefetchPlan.pages(around: 0, in: none, heading: .backward), [])
@@ -430,8 +430,8 @@ final class ReaderLayoutTests: XCTestCase {
         let w = book(10, mode: .spread)
         XCTAssertEqual(PrefetchPlan.pages(around: 2, in: w, heading: .backward),
                        [4, 5, 2, 3, 6, 7, 0, 1, 8, 9])
-        // 3/3/2 offset 0: spreads [[0,1],[2],[4,5],[6],[8,9]], no spacers.
-        let chapters = threeChapters(mode: .spread, offset: 0)
+        // 3/3/2: spreads [[0,1],[2],[4,5],[6],[8,9]], no spacers.
+        let chapters = threeChapters(mode: .spread)
         let plan = PrefetchPlan.pages(around: 3, in: chapters, heading: .backward)
         XCTAssertEqual(plan, [6, 4, 5, 8, 9, 2, 0, 1])
         XCTAssertFalse(plan.contains { chapters.images[$0].isSpacer })
@@ -440,14 +440,14 @@ final class ReaderLayoutTests: XCTestCase {
     // MARK: - chapter helpers
 
     func testSingleModeSpreadsSkipSpacers() {
-        // Single mode still pads (assemble pads with offset 0), but the
+        // Single mode still pads (assemble always pads), but the
         // spacers drop out of spreads: [[0],[1],[2],[4],[5],[6],[8],[9]].
-        let w = threeChapters(mode: .single, offset: 0)
+        let w = threeChapters(mode: .single)
         XCTAssertEqual(w.spreads, [[0], [1], [2], [4], [5], [6], [8], [9]])
     }
 
     func testNextChapterFirstPageLandsOnRealPage() {
-        let w = threeChapters(mode: .spread, offset: 0)
+        let w = threeChapters(mode: .spread)
         XCTAssertEqual(w.nextChapterFirstPage(after: 0), 4)
         XCTAssertEqual(w.nextChapterFirstPage(after: 2), 4)
         // The spacer at 3 belongs to chapter 0.
@@ -463,7 +463,7 @@ final class ReaderLayoutTests: XCTestCase {
     }
 
     func testPreviousChapterFirstPage() {
-        let w = threeChapters(mode: .spread, offset: 0)
+        let w = threeChapters(mode: .spread)
         XCTAssertEqual(w.previousChapterFirstPage(before: 9), 4)
         XCTAssertEqual(w.previousChapterFirstPage(before: 8), 4)
         XCTAssertEqual(w.previousChapterFirstPage(before: 6), 0)
@@ -472,28 +472,14 @@ final class ReaderLayoutTests: XCTestCase {
         XCTAssertNil(w.previousChapterFirstPage(before: 0))
     }
 
-    func testChapterJumpsSkipLeadingSpacerOffset1() {
-        // 3/3/2 offset 1: spacers at 0, 4, 8; boundaries [1,5,9];
-        // spreads [[1,2],[3],[5,6],[7],[9,10]].
-        let w = threeChapters(mode: .spread, offset: 1)
-        XCTAssertEqual(w.boundaries, [1, 5, 9])
-        XCTAssertEqual(w.nextChapterFirstPage(after: 1), 5)
-        XCTAssertEqual(w.nextChapterFirstPage(after: 7), 9)
-        XCTAssertNil(w.nextChapterFirstPage(after: 10))
-        XCTAssertEqual(w.previousChapterFirstPage(before: 9), 5)
-        // Chapter 0's first REAL page is 1, never the leading spacer 0.
-        XCTAssertEqual(w.previousChapterFirstPage(before: 5), 1)
-        XCTAssertNil(w.previousChapterFirstPage(before: 1))
-    }
-
     func testChapterJumpsSkipPagelessChapter() {
-        // Defensive: a chapter without pages (3/0/2, offset 0) has an
+        // Defensive: a chapter without pages (3/0/2) has an
         // empty range [4,4); jumps go straight past it.
         let w = ReaderWork.assemble(clickedPath: "w/01",
                                     chapters: [chapter("01", "w/01", 3),
                                                chapter("02", "w/02", 0),
                                                chapter("03", "w/03", 2)],
-                                    pageMode: .spread, spreadOffset: 0)
+                                    pageMode: .spread)
         XCTAssertEqual(w.boundaries, [0, 4, 4])
         XCTAssertEqual(w.nextChapterFirstPage(after: 0), 4)
         XCTAssertEqual(w.previousChapterFirstPage(before: 5), 0)
@@ -512,7 +498,7 @@ final class ReaderLayoutTests: XCTestCase {
         XCTAssertFalse(w.isLastSpread(1))
         XCTAssertTrue(w.isLastSpread(2))
         XCTAssertTrue(w.isLastSpread(3))
-        let cross = threeChapters(mode: .spread, offset: 0)
+        let cross = threeChapters(mode: .spread)
         XCTAssertFalse(cross.isLastSpread(3))
         XCTAssertTrue(cross.isLastSpread(4))
         XCTAssertTrue(book(0, mode: .single).isLastSpread(0))

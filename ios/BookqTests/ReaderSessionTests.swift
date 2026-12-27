@@ -1009,9 +1009,9 @@ final class ReaderSessionTests: XCTestCase {
         XCTAssertEqual(progress.entries["S/a"]?.ts, 1000)
     }
 
-    /// With the cover alone, a volume of even length ends beside the first
-    /// page of the next one.
-    func testAJumpToTheOtherVolumeOfASpread() async throws {
+    /// With the cover alone, a volume of even length ends on a single page:
+    /// the first one of the next is not beside it.
+    func testAJumpFromTheLastPageToTheNextVolume() async throws {
         // All within one millisecond.
         let ms = progress.nowMs()
         progress.nowMs = { ms }
@@ -1019,27 +1019,19 @@ final class ReaderSessionTests: XCTestCase {
         progress.mergeRemote(path: "S/b", page: 0, total: 4, ts: 1000)
         let s = await readingVolumes([("S/a", 4), ("S/b", 4)], from: "S/a", viewport: Self.landscape,
                                      clock: clock)
-        s.toggleSpreadOffset()
-        XCTAssertEqual(s.work?.spreads.prefix(3), [[0], [1, 2], [3, 4]])
+        s.evidence.pins[0] = .apart
+        s.regroup()
+        XCTAssertEqual(s.work?.spreads.prefix(4), [[0], [1, 2], [3], [4, 5]])
         for _ in 1...2 { s.turn(.next) }
         XCTAssertEqual(s.chapterTitle, "a")
         s.goToNextChapter()
-        XCTAssertEqual(s.currentSpread, 2)
+        XCTAssertEqual(s.currentSpread, 3)
         XCTAssertEqual(s.chapterTitle, "b")
         XCTAssertEqual(progress.entries["S/a"]?.page, 3)
         XCTAssertEqual(progress.entries["S/a"]?.isFinished, true)
         XCTAssertEqual(progress.lastRead?.path, "S/a")
         s.close()
         XCTAssertEqual(progress.lastRead?.path, "S/b")
-
-        progress.mergeRemote(path: "T/a", page: 3, total: 4, ts: 1000)
-        let opened = await readingVolumes([("T/a", 4), ("T/b", 4)], from: "T/a", viewport: Self.landscape,
-                                          clock: clock)
-        opened.toggleSpreadOffset()
-        opened.goToNextChapter()
-        XCTAssertEqual(opened.chapterTitle, "b")
-        XCTAssertTrue(opened.offers.mayFollow, "the same spread: no page was turned")
-        opened.close()
     }
 
     /// The volume left and the one turned to are saved in one go, and may both
@@ -1312,7 +1304,7 @@ final class ReaderSessionTests: XCTestCase {
     /// What a hand or another device does. A new one needs its case here, a
     /// line in `walk` and a place in the rounds.
     private enum Step: String, CaseIterable {
-        case next, previous, nextVolume, previousVolume
+        case next, previous, nextVolume, previousVolume, volumeEnd
         /// One finger for 0.3 s: up to the midpoint and past it to where it
         /// lands, or past it at once and back.
         case swipeOn, swipeBack, pullOn, pullBack
@@ -1320,8 +1312,11 @@ final class ReaderSessionTests: XCTestCase {
         /// swipe has landed.
         case flickOn, flickBack
         /// The pages are grouped anew around the one being read. `findStrip`:
-        /// the very first page turns out to be a long strip.
-        case turnDevice, coverAlone, findStrip
+        /// the very first page turns out to be a long strip. `learnFacts`: the
+        /// server tells which hand each page is for.
+        case turnDevice, findStrip, learnFacts, switchDirection
+        /// The reader picks the pair that reaches furthest on, or back.
+        case pairOn, pairBack
         /// The pages are drawn anew, and nothing else.
         case changePaper
         case wait
@@ -1346,8 +1341,17 @@ final class ReaderSessionTests: XCTestCase {
         var lastMoveWasJump = false
         /// Where the book was opened, another device was followed to or the
         /// last save was made. Who is still there has not read on: the record
-        /// stays, whatever it says by now.
+        /// stays, whatever it says by now, but for the last page of a volume.
+        /// If other spreads bring that up, the volume is read.
         var saved: Place
+        /// Since then the reader has picked the pair there, or the device was
+        /// turned and shows it from its first page on.
+        var isRegrouped = false
+        /// Since then another device has read on in that volume, and has done
+        /// so again after the reader last picked a pair.
+        var hasNews = false, hasNewsSinceChoice = false
+        /// Opened from the start: the record is given up.
+        var startsOver = false
         /// Another volume has been gone to since.
         var hasCrossed = false
         /// When the next save comes.
@@ -1365,6 +1369,10 @@ final class ReaderSessionTests: XCTestCase {
         var isOnItsSide = false
         /// b starts with a long strip: two steps on the upright screen.
         var hasStrip = false
+        /// 「最初から読む」.
+        var startsOver = false
+        /// Taken before each row.
+        var lead: [Step] = []
     }
 
     /// Three short volumes, one of them a single page, and every row of steps,
@@ -1387,7 +1395,7 @@ final class ReaderSessionTests: XCTestCase {
             Round(pages: short, starts: "a", steps: fewer, length: 4),
             Round(pages: long, starts: "a", steps: fewer, length: 4),
             Round(pages: short, starts: "ac", steps: [.next, .previous, .nextVolume, .previousVolume, .pullOn,
-                                                      .pullBack, .swipeBack, .coverAlone, .turnDevice,
+                                                      .pullBack, .swipeBack, .pairBack, .turnDevice,
                                                       .findStrip, .wait, .newsHere],
                   length: 3, isOnItsSide: true),
             // The strip is known from now on.
@@ -1400,15 +1408,50 @@ final class ReaderSessionTests: XCTestCase {
             Round(pages: long, starts: "abc", steps: [.next, .previous, .pullBack, .flickOn, .flickBack, .wait],
                   length: 3, hasStrip: true),
         ]
+        let walks = try await take(rounds)
+        XCTAssertGreaterThan(walks, 15_000)
+    }
+
+    /// The same on a device on its side, where the pages pair up anew while
+    /// they are read: that alone saves nothing, and changes nothing about how
+    /// a volume is saved when it is left or closed. Only its last page counts,
+    /// whatever has brought it up.
+    func testEveryWayThroughOtherPairs() async throws {
+        prefs.haptics = false
+        let pairing: [Step] = [.next, .previous, .nextVolume, .pairOn, .pairBack, .learnFacts,
+                               .wait, .newsHere]
+        let more: [Step] = pairing + [.volumeEnd, .previousVolume, .pullOn, .turnDevice, .switchDirection]
+        // Read on and back: the reader does not follow news any more.
+        let reading: [Step] = [.next, .previous, .wait]
+        let walks = try await take([
+            Round(pages: ["a": 2, "b": 3, "c": 3], starts: "bc", steps: more, length: 3, isOnItsSide: true),
+            Round(pages: ["a": 4, "b": 1, "c": 5], starts: "a", steps: more, length: 3, isOnItsSide: true),
+            Round(pages: ["a": 4, "b": 3, "c": 1], starts: "ab", steps: pairing, length: 3,
+                  isOnItsSide: true, lead: reading),
+            Round(pages: ["a": 3, "b": 4, "c": 1], starts: "ab", steps: more, length: 3,
+                  isOnItsSide: true, startsOver: true),
+            Round(pages: ["a": 3, "b": 3, "c": 1], starts: "ab",
+                  steps: [.next, .previous, .flickOn, .flickBack, .pairOn, .pairBack, .learnFacts, .findStrip,
+                          .turnDevice, .wait],
+                  length: 3, isOnItsSide: true, hasStrip: true, lead: [.next, .previous]),
+        ])
+        XCTAssertGreaterThan(walks, 9_000)
+    }
+
+    /// Walks every row of steps of each round.
+    private func take(_ rounds: [Round]) async throws -> Int {
         var walks = 0
         for round in rounds {
             let way = try walkway(for: round)
             for start in round.starts {
                 var row = Array(repeating: 0, count: round.length)
                 while row[0] < round.steps.count {
-                    let idle = await walk(row.map { round.steps[$0] }, from: String(start), on: way)
-                    guard testRun?.failureCount ?? 0 < 20 else { return }
+                    let idle = await walk(round.lead + row.map { round.steps[$0] }, from: String(start),
+                                          on: way).map { $0 - round.lead.count }
+                    guard testRun?.failureCount ?? 0 < 20 else { return walks }
                     walks += 1
+                    // This volume is too short to be led through.
+                    if let idle, idle < 0 { break }
                     // A row that goes on after a step without effect is the
                     // same as a shorter one.
                     var at = idle ?? row.count - 1
@@ -1422,7 +1465,7 @@ final class ReaderSessionTests: XCTestCase {
                 }
             }
         }
-        XCTAssertGreaterThan(walks, 15_000)
+        return walks
     }
 
     private struct Walkway {
@@ -1435,6 +1478,7 @@ final class ReaderSessionTests: XCTestCase {
         /// Strips are known, or will be.
         var hasStrips: Bool
         var note: Double?
+        var startsOver: Bool
     }
 
     /// The volume in the middle was read last, in the middle of its strip if
@@ -1463,7 +1507,16 @@ final class ReaderSessionTests: XCTestCase {
                        tree: tree, api: api,
                        records: try XCTUnwrap(UserDefaults.standard.data(forKey: key)),
                        hasStrips: round.hasStrip || round.steps.contains(.findStrip),
-                       note: round.hasStrip ? 0.1 : nil)
+                       note: round.hasStrip ? 0.1 : nil, startsOver: round.startsOver)
+    }
+
+    /// Of a volume whose cover stands alone, with a left and a right hand page
+    /// by turns after it.
+    private static func facts(of volume: ReaderChapter) -> BookFacts {
+        BookFacts(path: volume.fullPath, pages: volume.images.enumerated().map { i, page in
+            PageFacts(name: page.name, width: 1000, height: 1422,
+                      lean: i == 0 ? 0 : i.isMultiple(of: 2) ? -1.5 : 1.5)
+        })
     }
 
     /// Saves whose time has come. What follows is done by the time anybody
@@ -1481,6 +1534,9 @@ final class ReaderSessionTests: XCTestCase {
         let depths = way.hasStrips ? StripDepthStore(defaults: defaults, scope: Self.scope) : nil
         for volume in way.pages.keys { depths?.forget(leaf: "S/\(volume)") }
         if let note = way.note { depths?.keep(note, leaf: "S/b", page: strip) }
+        prefs.applyDirection(.rightToLeft)
+        let notesScope = "\(Self.scope).walk"
+        UserDefaults.standard.removeObject(forKey: ReaderNotesStore.storageKey(scope: notesScope))
         let clock = ManualClock(), wakes = Wakes()
         progress.nowMs = { 1_000_000 + Int((clock.now * 1000).rounded()) }
         let began = ContinuousClock.now
@@ -1488,12 +1544,13 @@ final class ReaderSessionTests: XCTestCase {
             path: "S/\(start)",
             deps: .init(api: way.api, tree: way.tree, progress: progress, offline: offline,
                         originalImages: false, external: nil, pipeline: pipeline,
-                        stripDepths: depths, now: { began + .seconds(clock.now) },
+                        stripDepths: depths, notes: ReaderNotesStore(scopeProvider: { notesScope }),
+                        now: { began + .seconds(clock.now) },
                         sleep: { _ in
                             try await clock.sleep(0.5)
                             wakes.count += 1
                         }),
-            prefs: prefs)
+            prefs: prefs, startFromBeginning: way.startsOver)
         await s.load(viewport: way.viewport)
         defer { s.close() }
 
@@ -1510,7 +1567,8 @@ final class ReaderSessionTests: XCTestCase {
         }
         func here() -> Walk.Place { .init(volume: s.chapterTitle ?? "", page: s.currentIdx) }
         func depth() -> Double? { s.strips.depth.flatMap { $0 > 0 ? $0 : nil } }
-        var walk = Walk(place: here(), before: start == "b" ? "a" : "b", saved: here(), depth: depth())
+        var walk = Walk(place: here(), before: start == "b" ? "a" : "b", saved: here(),
+                        startsOver: way.startsOver, depth: depth())
         var told = steps[..<0]
 
         func fail(_ what: String) {
@@ -1531,29 +1589,41 @@ final class ReaderSessionTests: XCTestCase {
                 if note(volume) != depth { fail("another depth is noted for \(volume)") }
             }
         }
-        /// The volume the reader rests in has been saved since `old`.
-        func checkSaved(since old: Records) {
+        /// The volume the reader rests in, whose pages are in the spreads of
+        /// `work`, has been saved since `old`.
+        func checkSaved(since old: Records, in work: ReaderWork? = nil) {
+            var isRecorded = true
             defer {
-                walk.saved = walk.place
+                if isRecorded {
+                    walk.saved = walk.place
+                    (walk.isRegrouped, walk.startsOver) = (false, false)
+                    (walk.hasNews, walk.hasNewsSinceChoice) = (false, false)
+                }
                 walk.hasCrossed = false
                 walk.saveAt = nil
             }
             let volume = walk.place.volume
             check(old, onlyIn: [volume])
-            guard let work = s.work, let now = record(volume) else { return fail("\(volume) is not saved") }
+            guard let work = work ?? s.work, let now = record(volume) else { return fail("\(volume) is not saved") }
             func chapter(_ page: Int) -> Int { work.chapterInfo(at: page).chapterIdx }
             let page = work.chapterInfo(at: walk.place.page).localIdx
-            let was = old[volume]?.entry?.page
-            let stays = walk.place == walk.saved && was != nil
-            if now.page != (stays ? was : page) { fail("\(volume) is not saved where it was read") }
-            if note(volume) != walk.depth { fail("\(volume) is not noted as deep as it was read") }
-            let seen = work.spreads[work.spreadOf(walk.place.page)].filter { chapter($0) == chapter(walk.place.page) }
+            let was = old[volume]?.entry
+            let seen = work.spreads[work.spreadOf(walk.place.page)]
+            if seen.contains(where: { chapter($0) != chapter(walk.place.page) }) { fail("two volumes face each other") }
             let isRead = work.chapterInfo(at: seen.last!).localIdx == way.pages[volume]! - 1
-            if !stays, isRead, !now.isFinished { fail("\(volume) is not finished") }
+            var stays = walk.place == walk.saved && was != nil
+            if stays, walk.startsOver, !walk.hasNews { stays = false }
+            if stays, walk.isRegrouped, !walk.hasNewsSinceChoice, isRead, was?.isFinished == false { stays = false }
+            if now.page != (stays ? was?.page : page) { fail("\(volume) is not saved where it was read") }
+            if note(volume) != walk.depth { fail("\(volume) is not noted as deep as it was read") }
+            isRecorded = !stays || !walk.hasNews && !walk.isRegrouped
+            if isRead, isRecorded, !now.isFinished { fail("\(volume) is not finished") }
             // In a volume, coming back to the very page that is stored does
             // not make it newer.
-            if walk.hasCrossed || !stays && was != page, progress.lastRead?.path != "S/\(volume)" {
-                fail("\(volume) is not the newest")
+            if walk.hasCrossed || !stays && was?.page != page {
+                if progress.lastRead?.path != "S/\(volume)" { fail("\(volume) is not the newest") }
+            } else if now.ts != was?.ts {
+                fail("\(volume) has become newer")
             }
         }
         func scheduleSave() {
@@ -1574,7 +1644,9 @@ final class ReaderSessionTests: XCTestCase {
                 walk.cameForward = nil
             } else {
                 let isForward = place.page > left.page
-                if walk.cameForward == !isForward || isJump && walk.lastMoveWasJump {
+                // Who has stayed until it was saved has not only looked in.
+                let hasStayed = !walk.hasCrossed && left == walk.saved
+                if !hasStayed, walk.cameForward == !isForward || isJump && walk.lastMoveWasJump {
                     check(old)
                 } else {
                     checkSaved(since: old)
@@ -1650,18 +1722,32 @@ final class ReaderSessionTests: XCTestCase {
         }
         /// The same pages in other spreads. False: they were not changed. The
         /// page being read stays, unless the reader sees two at a time from
-        /// now on (`isPairing`): then it is the first of them.
-        func regroup(isPairing: Bool = false, _ change: () async -> Void) async -> Bool {
+        /// now on, or no more (`isTurning`), or has picked them: then it is
+        /// the first of them.
+        func regroup(isTurning: Bool = false, choosing choice: ReaderSession.PairChoice? = nil,
+                     _ change: () async -> Void) async -> Bool {
             let old = records()
-            let spreads = s.work?.spreads, strips = s.work?.longStrips
+            let work = s.work
             await change()
-            guard s.work?.spreads != spreads || s.work?.longStrips != strips else { return false }
-            var place = walk.place
-            if isPairing, let work = s.work { place.page = work.spreads[work.spreadOf(place.page)][0] }
-            if here() != place { fail("other spreads led to another page") }
+            guard s.work?.spreads != work?.spreads || s.work?.longStrips != work?.longStrips else {
+                if here() != walk.place { fail("the same spreads led to another page") }
+                check(old)
+                return false
+            }
             walk.depth = depth()
-            check(old)
-            if walk.saved == walk.place { walk.saved = place }
+            // Whoever picks a pair has stayed on the page they turned to.
+            if choice != nil, walk.saveAt != nil { checkSaved(since: old, in: work) } else { check(old) }
+            var place = walk.place
+            if isTurning, let pairs = s.work?.pageMode == .spread ? s.work : work {
+                place.page = pairs.spreads[pairs.spreadOf(place.page)][0]
+            }
+            if let first = choice?.pages.first { place.page = first }
+            if here() != place { fail("other spreads led to another page") }
+            if walk.saved == walk.place {
+                if choice != nil || place != walk.place { walk.isRegrouped = true }
+                if choice != nil { walk.hasNewsSinceChoice = false }
+                walk.saved = place
+            }
             walk.place = place
             return true
         }
@@ -1670,17 +1756,19 @@ final class ReaderSessionTests: XCTestCase {
             told = steps[...n]
             let old = records()
             switch step {
-            case .next, .previous, .nextVolume, .previousVolume:
+            case .next, .previous, .nextVolume, .previousVolume, .volumeEnd:
                 let hadEnded = s.endReached, depth = s.strips.depth
                 switch step {
                 case .next: s.turn(.next)
                 case .previous: s.turn(.previous)
                 case .nextVolume: s.goToNextChapter()
+                case .volumeEnd: s.goToChapterEnd()
                 default: s.goToPreviousChapter()
                 }
                 if here() == walk.place, s.endReached == hadEnded, !s.wantsToClose,
                    s.strips.depth == depth { return n }
-                rested(since: old, isJump: step == .nextVolume || step == .previousVolume)
+                rested(since: old, isJump: [.nextVolume, .previousVolume, .volumeEnd].contains(step))
+                if s.endReached, !hadEnded { scheduleSave() }
             case .swipeOn, .pullOn:
                 guard await finger(on: true, lands: step == .swipeOn) else { return n }
             case .swipeBack, .pullBack:
@@ -1689,13 +1777,31 @@ final class ReaderSessionTests: XCTestCase {
                 guard flick(on: step == .flickOn) else { return n }
             case .turnDevice:
                 let isUpright = s.viewport == Self.portrait
-                guard await regroup(isPairing: isUpright, {
+                guard await regroup(isTurning: true, {
                     s.viewportChanged(isUpright ? Self.landscape : Self.portrait)
                 }) else { return n }
                 scheduleSave()
-            case .coverAlone:
-                guard await regroup({ s.toggleSpreadOffset() }) else { return n }
-                scheduleSave()
+            case .pairOn, .pairBack:
+                let choices = s.pairChoices.filter { !$0.isCurrent }
+                func reach(_ choice: ReaderSession.PairChoice) -> Int {
+                    step == .pairOn ? choice.pages.last! : -choice.pages[0]
+                }
+                guard let choice = choices.max(by: { reach($0) < reach($1) }),
+                      await regroup(choosing: choice, { s.choosePair(choice) }) else { return n }
+                if s.pairChoices.first?.pages != choice.pages { fail("another pair came up") }
+            case .learnFacts:
+                guard !steps[..<n].contains(.learnFacts) else { return n }
+                _ = await regroup {
+                    guard let work = s.work else { return }
+                    for (c, volume) in work.chapters.enumerated() {
+                        s.evidence.learn(from: Self.facts(of: volume), chapter: c, of: work)
+                    }
+                    s.regroup()
+                }
+            case .switchDirection:
+                _ = await regroup {
+                    s.setDirection(prefs.direction == .rightToLeft ? .leftToRight : .rightToLeft)
+                }
             case .findStrip:
                 guard await regroup({
                     s.pageDidLoad(0, aspectRatio: 0.3)
@@ -1714,6 +1820,7 @@ final class ReaderSessionTests: XCTestCase {
                 progress.mergeRemote(path: "S/\(volume)", page: page, total: way.pages[volume]!,
                                      ts: progress.nowMs())
                 check(old, onlyIn: [volume])
+                if volume == walk.saved.volume { (walk.hasNews, walk.hasNewsSinceChoice) = (true, true) }
                 let place = here()
                 if place != walk.place {
                     // The reader followed it by itself, and has read nothing.
@@ -1721,6 +1828,8 @@ final class ReaderSessionTests: XCTestCase {
                         (walk.before, walk.saveAt) = (walk.place.volume, nil)
                     }
                     (walk.place, walk.saved) = (place, place)
+                    (walk.isRegrouped, walk.startsOver) = (false, false)
+                    (walk.hasNews, walk.hasNewsSinceChoice) = (false, false)
                     (walk.cameForward, walk.hasCrossed, walk.lastMoveWasJump) = (nil, false, true)
                     walk.depth = depth()
                     scheduleSave()
@@ -3156,17 +3265,12 @@ final class ReaderSessionTests: XCTestCase {
         XCTAssertEqual(s.work?.pageMode, .spread)
         XCTAssertEqual(s.currentIdx, 2, "entering spread mode snaps to the pair start")
         XCTAssertEqual(s.currentSpread, 1)
-        s.toggleSpreadOffset()
-        XCTAssertEqual(s.spreadOffset, 1)
-        XCTAssertEqual(s.work?.spreads, [[0], [1, 2], [3]])
-        XCTAssertEqual(s.currentIdx, 2)
-        XCTAssertEqual(s.currentSpread, 1)
+        XCTAssertEqual(s.work?.spreads, [[0, 1], [2, 3]])
         s.viewportChanged(Self.portrait)
         XCTAssertEqual(s.pageMode, .single)
-        XCTAssertEqual(s.spreadOffset, 0, "leaving spread mode drops the cover offset")
-        XCTAssertEqual(s.currentIdx, 2)
+        XCTAssertEqual(s.currentIdx, 2, "the first page of the pair")
         XCTAssertEqual(s.currentSpread, 2)
-        XCTAssertEqual(engine.reloads, [0, 1, 1, 2])
+        XCTAssertEqual(engine.reloads, [0, 1, 2])
     }
 
     func testLandscapeSpreadSettingRegroups() async {

@@ -237,20 +237,24 @@ final class ReaderTrimTests: XCTestCase {
             try assertToThePixel(0, in: reading, CGSize(width: 1170, height: 1755), label)
             assert(reading.session.pageRequest(0)?.target.crop, is: .whole, label)
 
-            // Two beside each other, and the last one alone at their size.
+            // Two beside each other, and one alone at their size: the cover,
+            // which only facts tell, or else the last one.
             reading.resize(to: Self.landscape)
-            XCTAssertEqual(reading.session.work?.spreads.last, [8])
+            let pair = facts == .none ? [0, 1] : [1, 2], lone = facts == .none ? 4 : 0
+            XCTAssertEqual(reading.session.work?.spreads[lone], [facts == .none ? 8 : 0], label)
+            reading.session.goTo(page: pair[0], animated: false)
+            XCTAssertEqual(reading.session.work?.spreads[reading.session.currentSpread], pair, label)
             fit = ReaderWork.spreadFit(ars: [2.0 / 3, 2.0 / 3], gap: 1.0 / 3,
                                        in: Self.landscape)
             XCTAssertEqual(fit.height, 390, label)
             let size = CGSize(width: 780, height: 1170)
-            let areUp = await eventually(within: 20) { reading.isDrawn(0) && reading.isDrawn(1) }
+            let areUp = await eventually(within: 20) { pair.allSatisfy(reading.isDrawn) }
             XCTAssertTrue(areUp, label)
-            for page in [0, 1] {
+            for page in pair {
                 try assertToThePixel(page, in: reading, size, "\(label), page \(page)")
                 assert(reading.session.pageRequest(page)?.target.crop, is: .whole, label)
             }
-            let alone = try XCTUnwrap(reading.session.placement(ofSpread: 4, in: Self.landscape))
+            let alone = try XCTUnwrap(reading.session.placement(ofSpread: lone, in: Self.landscape))
             XCTAssertEqual(alone.size, CGSize(width: 260, height: 390), label)
         }
     }
@@ -300,7 +304,7 @@ final class ReaderTrimTests: XCTestCase {
         let reading = try await open(server, app, scale: scale)
         app.prefs.landscapePeek = true
         // The first one is turned without being grouped anew.
-        for (isSpread, pages) in [(false, [2, 3, 4]), (true, [2, 3])] {
+        for (isSpread, pages) in [(false, [2, 3, 4]), (true, [3, 4])] {
             reading.session.setLandscapeSpread(isSpread)
             reading.session.goTo(page: 3, animated: false)
             // Nothing that is still to come lays the pages out anew.
@@ -404,21 +408,21 @@ final class ReaderTrimTests: XCTestCase {
             app.prefs.trimsMargins = true
             session.followTrimsMargins()
         }
-        // Beside page 3, both without the paper above and below.
+        // Beside page 5, both without the paper above and below.
         try await check("on its side", CGSize(width: 863, height: 1170),
                         PageCrop(x: 0, y: 0.048, width: 1, height: 0.904)) {
             reading.resize(to: Self.landscape)
         }
-        XCTAssertEqual(session.work?.spreads[session.currentSpread], [2, 3])
+        XCTAssertEqual(session.work?.spreads[session.currentSpread], [3, 4])
 
-        // Where a pair fills the width, the page left over at the end is as
-        // large as if it had a partner.
+        // Where a pair fills the width, the cover is as large as if it had a
+        // partner.
         let wide = CGSize(width: 1366, height: 1024)
-        let scales = try [1, 4].map { spread in
+        let scales = try [1, 0].map { spread in
             let page = try XCTUnwrap(session.placement(ofSpread: spread, in: wide)?.pages.first)
             return page.frame.height / page.crop.height
         }
-        XCTAssertEqual(session.work?.spreads[4], [8])
+        XCTAssertEqual(session.work?.spreads[0], [0])
         XCTAssertEqual(scales[1] / scales[0], 1, accuracy: 0.001)
     }
 
@@ -717,6 +721,60 @@ final class ReaderTrimTests: XCTestCase {
             XCTAssertEqual(zoom.zoomScale, 1, label)
             try await expectBack("the own switch", whole)
         }
+    }
+
+    /// The facts tell the margins and the pairs. Neither is on screen before
+    /// the other, and both wait for the end of a zoom.
+    func testPairsAndMarginsChangeInOneStep() async throws {
+        var volume = PreviewServer.Volume("Book", pages: 9)
+        volume.sizes = Dictionary(uniqueKeysWithValues: (0..<9).map { ($0, Self.pageSize) })
+        volume.trim = [0.08, 0.06, 0.08, 0.06]
+        // Right-hand pages have even indices.
+        for page in 1..<9 { volume.leans[page] = page.isMultiple(of: 2) ? 1.5 : -1.5 }
+        let (server, app) = launch([volume], facts: .unfinished)
+        server.set("/view/Book", .image(TestPicture.fields(size: Self.pageSize)))
+        app.progress.record(path: "Book", page: 3, total: 9)
+        let reading = try await open(server, app)
+        let session = reading.session, controller = reading.controller
+        reading.resize(to: Self.landscape)
+        func shown() -> [Int] { session.work?.spreads[safe: session.currentSpread] ?? [] }
+        let cut = PageCrop(x: 0, y: 0.048, width: 1, height: 0.904)
+        let isUp = await eventually(within: 20) { shown().allSatisfy(reading.isDrawn) }
+        XCTAssertTrue(isUp)
+        XCTAssertEqual(shown(), [3, 4])
+        assert(session.pageRequest(3)?.target.crop, is: .whole)
+
+        controller.zoomScrollView.setZoomScale(3, animated: false)
+        XCTAssertTrue(session.isZoomed)
+        server.answerFacts(.complete)
+        let isKnown = await eventually { session.isLayoutWaiting }
+        XCTAssertTrue(isKnown)
+        await settle(0.1)
+        XCTAssertEqual(shown(), [3, 4])
+        assert(session.pageRequest(3)?.target.crop, is: .whole, "magnified")
+        XCTAssertTrue(session.isZoomed)
+
+        // Whatever the screen shows on the way is either one or the other.
+        controller.resetZoom(animated: false)
+        var steps: [String] = []
+        let hasChanged = await eventually(within: 20) {
+            let isCut = session.pageRequest(3)?.target.crop != .whole
+            let step = "\(shown()) \(isCut)"
+            if steps.last != step { steps.append(step) }
+            return shown() == [2, 3] && shown().allSatisfy(reading.isDrawn)
+        }
+        XCTAssertTrue(hasChanged)
+        XCTAssertEqual(steps, ["[3, 4] false", "[2, 3] true"])
+        XCTAssertEqual(session.currentIdx, 3)
+        for page in shown() {
+            assert(session.pageRequest(page)?.target.crop, is: cut, "page \(page)")
+            try assertToThePixel(page, in: reading, CGSize(width: 863, height: 1170), "page \(page)")
+        }
+        // The one that stands alone now is as large as those in pairs.
+        XCTAssertEqual(session.work?.spreads[1], [1])
+        let alone = try XCTUnwrap(session.placement(ofSpread: 1, in: Self.landscape)?.pages.first)
+        XCTAssertEqual(alone.frame.height, 390, accuracy: 0.001)
+        XCTAssertEqual(alone.crop.y, cut.y, accuracy: 1e-6)
     }
 
     /// Nor does a page change its size while it is being turned.
@@ -1098,5 +1156,28 @@ final class ReaderTrimTests: XCTestCase {
             haveFollowed = await eventually(within: 20) { areUp(cut: isOn) }
             XCTAssertTrue(haveFollowed, "switched to \(isOn) in window \(changed)")
         }
+
+        // So it does with the direction: the second page changes sides.
+        func areLaid(_ direction: ReadingDirection) -> Bool {
+            zip(sessions, windows).allSatisfy { session, window in
+                let places = [0, 1].map { page in
+                    pageViews(of: session.pageURL(page), in: window).first.map {
+                        $0.convert(CGPoint.zero, to: window).x
+                    }
+                }
+                guard let first = places[0], let second = places[1] else { return false }
+                return session.direction == direction && (first < second) == (direction == .leftToRight)
+            }
+        }
+        XCTAssertTrue(areLaid(.rightToLeft))
+        for session in sessions { session.flush() }
+        let saved = app.progress.entries
+        for (changed, direction) in [(0, ReadingDirection.leftToRight), (1, .rightToLeft)] {
+            sessions[changed].setDirection(direction)
+            haveFollowed = await eventually { areLaid(direction) }
+            XCTAssertTrue(haveFollowed, "\(direction) in window \(changed)")
+        }
+        await settle(0.7)
+        XCTAssertEqual(app.progress.entries, saved)
     }
 }

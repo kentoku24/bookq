@@ -123,6 +123,8 @@ final class PreviewServer: Sendable {
         var chapters: [(leaf: String, pages: Int)]
         /// Pages that are not `pageSize`, by number inside their chapter.
         var sizes: [Int: CGSize] = [:]
+        /// `lean` of the pages, by number in the volume.
+        var leans: [Int: Double] = [:]
         /// The margins of every page: left, top, right, bottom.
         var trim: [Double] = [0, 0, 0, 0]
 
@@ -232,6 +234,8 @@ final class PreviewServer: Sendable {
                         return ["n": Self.name(page), "v": "1", "w": Int(size.width),
                                 "h": Int(size.height), "trim": volume.trim] as [String: Any]
                     }
+                }.enumerated().map { number, page in
+                    page.merging(["lean": volume.leans[number] ?? 0]) { $1 }
                 }])
         case "/api/v1/images":
             while state.withLock({ $0.sizes }) == .held, !Task.isCancelled {
@@ -417,7 +421,8 @@ final class PreviewHarness {
             prefs: prefs)
     }
 
-    private func tree() -> [TreeNode] {
+    /// The library with the server's chapters.
+    func tree() -> [TreeNode] {
         var root = TreeNode(name: "", type: "folder", children: [])
         func insert(_ names: ArraySlice<Substring>, pages: Int, into node: inout TreeNode) {
             guard let name = names.first else {

@@ -13,7 +13,7 @@ extension ReaderSession {
         let sources = pages.map {
             SpreadPlacement.Source(aspectRatio: aspectRatio(ofPage: $0), cut: cut(ofPage: $0))
         }
-        return SpreadPlacement(sources, direction: prefs.direction, gap: Self.pageGap(scale: displayScale),
+        return SpreadPlacement(sources, direction: direction, gap: Self.pageGap(scale: displayScale),
                                in: size, amongPairs: work.pageMode == .spread)
             .aligned(toScale: displayScale)
     }
@@ -73,13 +73,13 @@ extension ReaderSession {
             adoptMargins()
             return
         }
-        regroupAroundStrips()
+        regroup()
     }
 
-    /// The pages lie by what is known and set now. Only `regroupAroundStrips`
-    /// calls this once a page has been seen: then nothing is under way that
-    /// would be torn away, and frames, pictures, prefetch and the place on a
-    /// long strip change together. Whether anything did.
+    /// The pages lie by what is known and set now. Only `regroup` calls this
+    /// once a page has been seen: then nothing is under way that would be torn
+    /// away, and frames, pictures, prefetch and the place on a long strip
+    /// change together. Whether anything did.
     @discardableResult
     func adoptMargins() -> Bool {
         guard trims.isWaiting else { return false }

@@ -106,7 +106,7 @@ struct ExternalReaderView: View {
 
     var body: some View {
         GeometryReader { geo in
-            let ext = externalWork(in: geo.size)
+            let ext = p.work(in: geo.size)
             let s = ext.spreadOf(p.currentIdx)
             if let strip = stripContent(ext: ext, spread: s, in: geo.size) {
                 ExternalStripView(content: strip, slides: p.slidesToDepth)
@@ -185,13 +185,6 @@ struct ExternalReaderView: View {
         // line up — same fix as the device reader's neighborLayer.
         .frame(width: size.width, height: size.height)
         .allowsHitTesting(false))
-    }
-
-    /// Spreads re-grouped under the external viewport's orientation with the
-    /// device reader's rule (landscape && landscapeSpread → spread).
-    private func externalWork(in size: CGSize) -> ReaderWork {
-        p.work.withMode(ReaderWork.pageMode(for: size, landscapeSpread: p.landscapeSpread),
-                        offset: p.spreadOffset)
     }
 
     private func spreadCell(ext: ReaderWork, pages: [Int], in size: CGSize) -> some View {
