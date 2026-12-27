@@ -19,12 +19,15 @@ final class KeepingApp {
     private let hiddenLists: URL
 
     /// `owed`: the downloads that ran when the system ended the app.
-    /// `hidden`: nil while it is not known. `answer`: what the server says
-    /// instead.
+    /// `hidden`: nil while it is not known. `hasShelf`: the last launch saw
+    /// the volumes. `answer`: what the server says instead.
     init(_ volumes: [(path: String, pages: Int)], isOnScreen: Bool = true,
-         owed: [String] = [], hidden: [String]? = [], refreshToken: String = "",
+         owed: [String] = [], hidden: [String]? = [], hasShelf: Bool = false,
+         refreshToken: String = "",
          answer: (@Sendable (URLRequest) -> StubURLProtocol.Response)? = nil) async throws {
         KeepingHarness.serve(volumes)
+        if hasShelf { await LibraryStore(api: StubURLProtocol.api(host: "127.0.0.1")).load() }
+        StubURLProtocol.requests = []
         if let answer { StubURLProtocol.asyncHandler = { answer($0) } }
         let network = URLSessionConfiguration.ephemeral
         network.protocolClasses = [StubURLProtocol.self]
@@ -115,10 +118,9 @@ final class KeepingAppTests: XCTestCase {
     override func tearDown() async throws { StubURLProtocol.reset() }
 
     private func start(isOnScreen: Bool = true, owed: [String] = [],
-                       hidden: [String]? = []) async throws -> KeepingApp {
-        StubURLProtocol.requests = []
+                       hidden: [String]? = [], hasShelf: Bool = false) async throws -> KeepingApp {
         let app = try await KeepingApp(Self.volumes, isOnScreen: isOnScreen, owed: owed,
-                                       hidden: hidden)
+                                       hidden: hidden, hasShelf: hasShelf)
         addTeardownBlock { @MainActor in app.end() }
         return app
     }
@@ -127,11 +129,10 @@ final class KeepingAppTests: XCTestCase {
 
     /// Started for the transfers, then found the server, then opened.
     func testALaunchForTheTransfersStartsNothing() async throws {
-        let app = try await start(isOnScreen: false, owed: ["mine"])
+        let app = try await start(isOnScreen: false, owed: ["mine"], hasShelf: true)
         var replies = 0
         app.model.courier?.woken { replies += 1 }
         app.model.online.reportSuccess()
-        await app.model.library?.load()
         await settle()
         XCTAssertEqual(app.model.autoKeeper?.targets, ["book"])
         XCTAssertEqual(KeepingHarness.hits(""), 0)
@@ -152,26 +153,9 @@ final class KeepingAppTests: XCTestCase {
     /// a launch that is stopped before the answer comes would lose it.
     func testALaunchForTheTransfersKeepsTheSignIn() async throws {
         for isTaken in [true, false] {
-            let new = KeepingApp.accessToken("new")
-            let others = KeepingHarness.answers(Self.volumes)
-            let answer = { @Sendable (request: URLRequest) -> StubURLProtocol.Response in
-                switch request.url!.path {
-                case "/api/v1/auth/token":
-                    return isTaken ? StubURLProtocol.json([
-                        "access_token": new, "token_type": "Bearer", "expires_in": 3600,
-                        "refresh_token": "r2"]) : .init(status: 400, body: Data())
-                case _ where request.value(forHTTPHeaderField: "Authorization") != "Bearer \(new)":
-                    return .init(status: 401, body: Data())
-                case "/api/v1/version":
-                    return StubURLProtocol.json(["version": "test", "api": "v1"])
-                default:
-                    return others(request)
-                }
-            }
-            StubURLProtocol.requests = []
             let app = try await KeepingApp(Self.volumes, isOnScreen: false, refreshToken: "r1",
-                                           answer: answer)
-            addTeardownBlock { @MainActor in app.end() }
+                                           answer: Self.signInRanOut(isTaken: isTaken))
+            defer { app.end() }
             var replies = 0
             app.model.courier?.woken { replies += 1 }
             app.transfers.receiver?.transfersDelivered()
@@ -188,10 +172,128 @@ final class KeepingAppTests: XCTestCase {
             XCTAssertTrue(isAsked)
             let isKnown = await eventually { app.model.phase == (isTaken ? .ready : .login) }
             XCTAssertTrue(isKnown)
+            let isRepeated = await eventually {
+                StubURLProtocol.hits(path: "api/v1/version") == (isTaken ? 2 : 1)
+            }
+            XCTAssertTrue(isRepeated)
             await settle()
             XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/version"), isTaken ? 2 : 1)
             XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/auth/token"), 1)
             XCTAssertEqual(app.model.auth.user?.email, isTaken ? KeepingApp.me : nil)
+        }
+    }
+
+    /// The system can connect the window as well, behind the screen. What it
+    /// shows then asks like at any launch: the shelf (`MainTabView`), its
+    /// covers, and the book that was being read.
+    func testAWindowBehindTheScreenKeepsTheSignIn() async throws {
+        for isTaken in [true, false] {
+            let app = try await KeepingApp(Self.volumes, isOnScreen: false, refreshToken: "r1",
+                                           answer: Self.signInRanOut(isTaken: isTaken))
+            defer { app.end() }
+            let api = try XCTUnwrap(app.model.api)
+            app.model.online.start()
+            app.model.onlineRecovered()
+            let book = Task { try await api.imageListing(folder: "book") }
+            let page = Task {
+                try await api.imageData(url: api.pageURL(folder: "book", name: "p0.jpg",
+                                                        original: false))
+            }
+            let givenUp = Task { try await api.imageListing(folder: "mine") }
+            await settle()
+            XCTAssertEqual(StubURLProtocol.requests.map { $0.request.url!.path }, [])
+            XCTAssertEqual(app.model.phase, .ready)
+            XCTAssertNil(app.model.library?.error)
+            givenUp.cancel()
+            do {
+                _ = try await givenUp.value
+                XCTFail("it was cancelled")
+            } catch {
+                XCTAssertEqual((error as? URLError)?.code, .cancelled)
+            }
+
+            // Opened after all: everything goes out by itself.
+            app.model.appPhaseChanged(.inactive)
+            if isTaken {
+                let names = try await book.value.images, bytes = try await page.value
+                XCTAssertEqual(names, KeepingHarness.names(2))
+                XCTAssertEqual(bytes.count, 10)
+                let isThere = await eventually {
+                    app.model.online.isOnline && app.model.library?.tree.count == 2
+                }
+                XCTAssertTrue(isThere, "\(app.model.online.state)")
+                XCTAssertNil(app.model.library?.error)
+                // The last that `onlineRecovered` asks for.
+                let isOver = await eventually {
+                    StubURLProtocol.hits(path: "api/v1/reading-positions") > 0
+                }
+                XCTAssertTrue(isOver)
+            }
+            let isKnown = await eventually { app.model.phase == (isTaken ? .ready : .login) }
+            XCTAssertTrue(isKnown)
+            XCTAssertEqual(app.model.auth.user?.email, isTaken ? KeepingApp.me : nil)
+            // A sign-in is good for one renewal.
+            let renewals = StubURLProtocol.requests.compactMap {
+                StubURLProtocol.decodedBody($0)?["refresh_token"] as? String
+            }
+            XCTAssertEqual(renewals.filter { $0 == "r1" }.count, 1)
+            _ = await (book.result, page.result)
+            await settle()
+        }
+    }
+
+    /// Half of the book being read is on the device, and the shelf does not
+    /// know its pages. The half must not pass for all of it because nobody
+    /// could be asked behind the screen.
+    func testABookOpenedBehindTheScreenIsWhole() async throws {
+        let app = try await KeepingApp([(path: "book", pages: 0)], isOnScreen: false,
+                                       hasShelf: true,
+                                       answer: KeepingHarness.answers(Self.volumes))
+        addTeardownBlock { @MainActor in app.end() }
+        let offline = app.model.offline, names = KeepingHarness.names(2)
+        try FileManager.default.createDirectory(at: offline.dirURL(for: "book"),
+                                                withIntermediateDirectories: true)
+        try Data(count: 10).write(to: offline.fileURL(folder: "book", name: names[0]))
+        offline.testPut(.init(folder: "book", pageCount: 2, cachedCount: 1, bytes: 10,
+                              thumb: names[0], names: names, addedAt: 1, lastReadAt: 1))
+        let suite = "keeping-app-\(UUID().uuidString)"
+        let prefs = ReaderPreferences(defaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        let session = ReaderSession(path: "book", deps: .init(model: app.model), prefs: prefs)
+        addTeardownBlock { @MainActor in
+            session.close()
+            UserDefaults().removePersistentDomain(forName: suite)
+        }
+        let load = Task { await session.load(viewport: CGSize(width: 390, height: 844)) }
+        // Longer than `ReaderSession.offlineListingCap`.
+        await settle(4.5)
+        XCTAssertEqual(session.loadState, .loading)
+        XCTAssertEqual(StubURLProtocol.requests.count, 0)
+
+        app.model.appPhaseChanged(.active)
+        await load.value
+        XCTAssertEqual(session.loadState, .ready)
+        XCTAssertEqual(session.work?.images.map(\.name), names)
+    }
+
+    /// The access token is no longer good. `isTaken`: the server renews it.
+    private static func signInRanOut(isTaken: Bool)
+        -> @Sendable (URLRequest) -> StubURLProtocol.Response {
+        let new = KeepingApp.accessToken("new"), others = KeepingHarness.answers(volumes)
+        return { request in
+            switch request.url!.path {
+            case "/api/v1/auth/token":
+                return isTaken ? StubURLProtocol.json([
+                    "access_token": new, "token_type": "Bearer", "expires_in": 3600,
+                    "refresh_token": "r2"]) : .init(status: 400, body: Data())
+            case "/api/v1/health":
+                return others(request)
+            case _ where request.value(forHTTPHeaderField: "Authorization") != "Bearer \(new)":
+                return .init(status: 401, body: Data())
+            case "/api/v1/version":
+                return StubURLProtocol.json(["version": "test", "api": "v1"])
+            default:
+                return others(request)
+            }
         }
     }
 

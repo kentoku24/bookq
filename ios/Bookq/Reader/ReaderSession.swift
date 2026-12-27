@@ -658,6 +658,9 @@ final class ReaderSession {
     /// downloaded names stood in after the listing failed or timed out).
     private func listing(forLeaf leaf: String,
                          api: BookqAPI) async throws -> (ImagesResponse, fromServer: Bool) {
+        // Behind the screen the caps below would run out without a question
+        // asked, and the saved pages of half a chapter pass for all of it.
+        try await api.mayAsk()
         let downloaded = deps.offline.downloadedNames(leaf: leaf)
         // The short cap holds only when the saved pages are the whole
         // chapter, or the device is offline. A partial download opened

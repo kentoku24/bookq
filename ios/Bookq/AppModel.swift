@@ -208,8 +208,8 @@ final class AppModel: ObservableObject {
     /// after the app has left the screen. From the first server on.
     private(set) var autoKeeper: AutoKeeper?
     private(set) var courier: Courier?
-    /// The app, all its windows together, is or was on the screen.
-    private var hasBeenOnScreen: Bool
+    /// Open once the app, all its windows together, has been on the screen.
+    private let screenGate: ScreenGate
     /// `boot()` waits for that with its probe.
     private var isProbeDue = false
     /// The chapter the shared reader came from and the one it is in.
@@ -278,7 +278,7 @@ final class AppModel: ObservableObject {
         self.clock = clock
         self.device = device ?? UnknownDevice()
         self.transfers = transfers
-        hasBeenOnScreen = isOnScreen
+        screenGate = ScreenGate(isOpen: isOnScreen)
         // Nobody reads without a window, so a saved seat waits for one.
         if !isOnScreen { pair.scenePhase(.background) }
         // `devicectl process launch -e '{"BOOKQ_SERVER_URL": "..."}'` (or a
@@ -365,7 +365,7 @@ final class AppModel: ObservableObject {
             refresh: { [weak self] in _ = await self?.auth.refreshAccessToken() },
             isRefreshing: { [weak self] in self?.auth.isRefreshing ?? false },
             originalImages: { [weak self] in self?.config.originalImages ?? false }))
-        if hasBeenOnScreen { courier?.comeForward() }
+        if screenGate.isOpen { courier?.comeForward() }
         courier?.follow(online)
     }
 
@@ -535,7 +535,7 @@ final class AppModel: ObservableObject {
                                unreachable: { [weak self] in
                                    Task { @MainActor in self?.online.reportFail() }
                                }),
-                           lease: lease)
+                           lease: lease, gate: screenGate)
         self.api = api
         imageAPI.set(api)
         let library = LibraryStore(api: api, titles: TitleReadings(
@@ -757,7 +757,7 @@ final class AppModel: ObservableObject {
     func appPhaseChanged(_ phase: ScenePhase) {
         // It comes on the screen before it is active.
         if phase != .background {
-            hasBeenOnScreen = true
+            screenGate.open()
             if isProbeDue, let api {
                 isProbeDue = false
                 Task { await probe(api) }
@@ -990,13 +990,10 @@ final class AppModel: ObservableObject {
     }
 
     /// The version/auth probe of `boot()`. Not before the app is on the
-    /// screen: the system can have started it for its transfers alone, and
-    /// stops it again at any moment. The probe can renew the sign-in, and
-    /// the server forgets the old one at once: were the answer missed,
-    /// nobody would be signed in any more.
+    /// screen: its time would run out at the gate (`ScreenGate`).
     private func probe(_ api: BookqAPI) async {
-        isProbeDue = !hasBeenOnScreen
-        guard hasBeenOnScreen else { return }
+        isProbeDue = !screenGate.isOpen
+        guard screenGate.isOpen else { return }
         print("[bookq] boot: ready (offline-first), probing \(api.baseURL)")
         do {
             _ = try await Self.withTimeout(seconds: 15) { try await api.version() }
