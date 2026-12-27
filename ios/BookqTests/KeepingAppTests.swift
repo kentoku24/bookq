@@ -8,7 +8,7 @@ import XCTest
 @MainActor
 final class KeepingApp {
     static let server = "http://127.0.0.1:9"
-    static let me = "keeping@bookq.test"
+    nonisolated static let me = "keeping@bookq.test"
     static var scope: String { "127.0.0.1|\(me)" }
 
     let model: AppModel
@@ -19,10 +19,16 @@ final class KeepingApp {
     private let hiddenLists: URL
 
     /// `owed`: the downloads that ran when the system ended the app.
-    /// `hidden`: nil while it is not known.
+    /// `hidden`: nil while it is not known. `hasShelf`: the last launch saw
+    /// the volumes. `answer`: what the server says instead.
     init(_ volumes: [(path: String, pages: Int)], isOnScreen: Bool = true,
-         owed: [String] = [], hidden: [String]? = []) async throws {
+         owed: [String] = [], hidden: [String]? = [], hasShelf: Bool = false,
+         refreshToken: String = "",
+         answer: (@Sendable (URLRequest) -> StubURLProtocol.Response)? = nil) async throws {
         KeepingHarness.serve(volumes)
+        if hasShelf { await LibraryStore(api: StubURLProtocol.api(host: "127.0.0.1")).load() }
+        StubURLProtocol.requests = []
+        if let answer { StubURLProtocol.asyncHandler = { answer($0) } }
         let network = URLSessionConfiguration.ephemeral
         network.protocolClasses = [StubURLProtocol.self]
         hiddenLists = FileManager.default.temporaryDirectory
@@ -46,7 +52,7 @@ final class KeepingApp {
                          auth: AuthManager(session: StubURLProtocol.session()), device: device,
                          transfers: transfers, isOnScreen: isOnScreen)
         model.config.serverURLString = Self.server
-        seedSignIn()
+        seedSignIn(refreshToken: refreshToken)
         ReadingProgressStore(scopeProvider: { scope })
             .mergeRemote(path: "book", page: 0, total: 2, ts: 1000)
         if let hidden { hide(hidden, revision: 1) }
@@ -56,12 +62,16 @@ final class KeepingApp {
         XCTAssertFalse(model.online.isOnline)
     }
 
-    func seedSignIn() {
-        let payload = Data(#"{"sub":"\#(Self.me)","name":"T","exp":4102444800}"#.utf8)
+    nonisolated static func accessToken(_ signature: String = "sig") -> String {
+        let payload = Data(#"{"sub":"\#(me)","name":"T","exp":4102444800}"#.utf8)
             .base64EncodedString().replacingOccurrences(of: "=", with: "")
+        return "e30.\(payload).\(signature)"
+    }
+
+    func seedSignIn(refreshToken: String = "") {
         model.auth.testSeed(TokenPair(.init(
-            access_token: "e30.\(payload).sig", token_type: "Bearer",
-            expires_in: 3600, refresh_token: "")), origin: model.config.baseURL)
+            access_token: Self.accessToken(), token_type: "Bearer",
+            expires_in: 3600, refresh_token: refreshToken)), origin: model.config.baseURL)
     }
 
     /// The server says that these works are hidden.
@@ -108,10 +118,9 @@ final class KeepingAppTests: XCTestCase {
     override func tearDown() async throws { StubURLProtocol.reset() }
 
     private func start(isOnScreen: Bool = true, owed: [String] = [],
-                       hidden: [String]? = []) async throws -> KeepingApp {
-        StubURLProtocol.requests = []
+                       hidden: [String]? = [], hasShelf: Bool = false) async throws -> KeepingApp {
         let app = try await KeepingApp(Self.volumes, isOnScreen: isOnScreen, owed: owed,
-                                       hidden: hidden)
+                                       hidden: hidden, hasShelf: hasShelf)
         addTeardownBlock { @MainActor in app.end() }
         return app
     }
@@ -120,11 +129,10 @@ final class KeepingAppTests: XCTestCase {
 
     /// Started for the transfers, then found the server, then opened.
     func testALaunchForTheTransfersStartsNothing() async throws {
-        let app = try await start(isOnScreen: false, owed: ["mine"])
+        let app = try await start(isOnScreen: false, owed: ["mine"], hasShelf: true)
         var replies = 0
         app.model.courier?.woken { replies += 1 }
         app.model.online.reportSuccess()
-        await app.model.library?.load()
         await settle()
         XCTAssertEqual(app.model.autoKeeper?.targets, ["book"])
         XCTAssertEqual(KeepingHarness.hits(""), 0)
@@ -139,6 +147,154 @@ final class KeepingAppTests: XCTestCase {
         XCTAssertTrue(isOver)
         XCTAssertEqual(app.owed, [])
         XCTAssertEqual(KeepingHarness.hits(""), 5)
+    }
+
+    /// The sign-in has run out by the time the transfers end. Renewing it in
+    /// a launch that is stopped before the answer comes would lose it.
+    func testALaunchForTheTransfersKeepsTheSignIn() async throws {
+        for isTaken in [true, false] {
+            let app = try await KeepingApp(Self.volumes, isOnScreen: false, refreshToken: "r1",
+                                           answer: Self.signInRanOut(isTaken: isTaken))
+            defer { app.end() }
+            var replies = 0
+            app.model.courier?.woken { replies += 1 }
+            app.transfers.receiver?.transfersDelivered()
+            app.model.appPhaseChanged(.background)
+            await settle()
+            XCTAssertEqual(replies, 1)
+            XCTAssertEqual(StubURLProtocol.requests.map { $0.request.url!.path }, [])
+            XCTAssertEqual(app.model.phase, .ready)
+
+            // Opened after all: it asks at once, and once.
+            app.model.appPhaseChanged(.inactive)
+            app.model.appPhaseChanged(.active)
+            let isAsked = await eventually { StubURLProtocol.hits(path: "api/v1/auth/token") == 1 }
+            XCTAssertTrue(isAsked)
+            let isKnown = await eventually { app.model.phase == (isTaken ? .ready : .login) }
+            XCTAssertTrue(isKnown)
+            let isRepeated = await eventually {
+                StubURLProtocol.hits(path: "api/v1/version") == (isTaken ? 2 : 1)
+            }
+            XCTAssertTrue(isRepeated)
+            await settle()
+            XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/version"), isTaken ? 2 : 1)
+            XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/auth/token"), 1)
+            XCTAssertEqual(app.model.auth.user?.email, isTaken ? KeepingApp.me : nil)
+        }
+    }
+
+    /// The system can connect the window as well, behind the screen. What it
+    /// shows then asks like at any launch: the shelf (`MainTabView`), its
+    /// covers, and the book that was being read.
+    func testAWindowBehindTheScreenKeepsTheSignIn() async throws {
+        for isTaken in [true, false] {
+            let app = try await KeepingApp(Self.volumes, isOnScreen: false, refreshToken: "r1",
+                                           answer: Self.signInRanOut(isTaken: isTaken))
+            defer { app.end() }
+            let api = try XCTUnwrap(app.model.api)
+            app.model.online.start()
+            app.model.onlineRecovered()
+            let book = Task { try await api.imageListing(folder: "book") }
+            let page = Task {
+                try await api.imageData(url: api.pageURL(folder: "book", name: "p0.jpg",
+                                                        original: false))
+            }
+            let givenUp = Task { try await api.imageListing(folder: "mine") }
+            await settle()
+            XCTAssertEqual(StubURLProtocol.requests.map { $0.request.url!.path }, [])
+            XCTAssertEqual(app.model.phase, .ready)
+            XCTAssertNil(app.model.library?.error)
+            givenUp.cancel()
+            do {
+                _ = try await givenUp.value
+                XCTFail("it was cancelled")
+            } catch {
+                XCTAssertEqual((error as? URLError)?.code, .cancelled)
+            }
+
+            // Opened after all: everything goes out by itself.
+            app.model.appPhaseChanged(.inactive)
+            if isTaken {
+                let names = try await book.value.images, bytes = try await page.value
+                XCTAssertEqual(names, KeepingHarness.names(2))
+                XCTAssertEqual(bytes.count, 10)
+                let isThere = await eventually {
+                    app.model.online.isOnline && app.model.library?.tree.count == 2
+                }
+                XCTAssertTrue(isThere, "\(app.model.online.state)")
+                XCTAssertNil(app.model.library?.error)
+                // The last that `onlineRecovered` asks for.
+                let isOver = await eventually {
+                    StubURLProtocol.hits(path: "api/v1/reading-positions") > 0
+                }
+                XCTAssertTrue(isOver)
+            }
+            let isKnown = await eventually { app.model.phase == (isTaken ? .ready : .login) }
+            XCTAssertTrue(isKnown)
+            XCTAssertEqual(app.model.auth.user?.email, isTaken ? KeepingApp.me : nil)
+            // A sign-in is good for one renewal.
+            let renewals = StubURLProtocol.requests.compactMap {
+                StubURLProtocol.decodedBody($0)?["refresh_token"] as? String
+            }
+            XCTAssertEqual(renewals.filter { $0 == "r1" }.count, 1)
+            _ = await (book.result, page.result)
+            await settle()
+        }
+    }
+
+    /// Half of the book being read is on the device, and the shelf does not
+    /// know its pages. The half must not pass for all of it because nobody
+    /// could be asked behind the screen.
+    func testABookOpenedBehindTheScreenIsWhole() async throws {
+        let app = try await KeepingApp([(path: "book", pages: 0)], isOnScreen: false,
+                                       hasShelf: true,
+                                       answer: KeepingHarness.answers(Self.volumes))
+        addTeardownBlock { @MainActor in app.end() }
+        let offline = app.model.offline, names = KeepingHarness.names(2)
+        try FileManager.default.createDirectory(at: offline.dirURL(for: "book"),
+                                                withIntermediateDirectories: true)
+        try Data(count: 10).write(to: offline.fileURL(folder: "book", name: names[0]))
+        offline.testPut(.init(folder: "book", pageCount: 2, cachedCount: 1, bytes: 10,
+                              thumb: names[0], names: names, addedAt: 1, lastReadAt: 1))
+        let suite = "keeping-app-\(UUID().uuidString)"
+        let prefs = ReaderPreferences(defaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        let session = ReaderSession(path: "book", deps: .init(model: app.model), prefs: prefs)
+        addTeardownBlock { @MainActor in
+            session.close()
+            UserDefaults().removePersistentDomain(forName: suite)
+        }
+        let load = Task { await session.load(viewport: CGSize(width: 390, height: 844)) }
+        // Longer than `ReaderSession.offlineListingCap`.
+        await settle(4.5)
+        XCTAssertEqual(session.loadState, .loading)
+        XCTAssertEqual(StubURLProtocol.requests.count, 0)
+
+        app.model.appPhaseChanged(.active)
+        await load.value
+        XCTAssertEqual(session.loadState, .ready)
+        XCTAssertEqual(session.work?.images.map(\.name), names)
+    }
+
+    /// The access token is no longer good. `isTaken`: the server renews it.
+    private static func signInRanOut(isTaken: Bool)
+        -> @Sendable (URLRequest) -> StubURLProtocol.Response {
+        let new = KeepingApp.accessToken("new"), others = KeepingHarness.answers(volumes)
+        return { request in
+            switch request.url!.path {
+            case "/api/v1/auth/token":
+                return isTaken ? StubURLProtocol.json([
+                    "access_token": new, "token_type": "Bearer", "expires_in": 3600,
+                    "refresh_token": "r2"]) : .init(status: 400, body: Data())
+            case "/api/v1/health":
+                return others(request)
+            case _ where request.value(forHTTPHeaderField: "Authorization") != "Bearer \(new)":
+                return .init(status: 401, body: Data())
+            case "/api/v1/version":
+                return StubURLProtocol.json(["version": "test", "api": "v1"])
+            default:
+                return others(request)
+            }
+        }
     }
 
     /// The seat of the last launch waits as well, and is taken up once.
@@ -290,6 +446,32 @@ final class KeepingAppTests: XCTestCase {
                 XCTAssertEqual(app.model.offline.toast, isHidden && !showsAll ? nil : words, what)
                 XCTAssertNil(app.model.notice, what)
             }
+        }
+    }
+
+    /// Nor is it told that one which was taken up again is given up.
+    func testGivingUpAHiddenDownloadIsNotTold() async throws {
+        for isHidden in [true, false] {
+            let app = try await start(owed: ["mine"], hidden: ["mine"])
+            let answer = AsyncGate(), others = KeepingHarness.answers(Self.volumes)
+            StubURLProtocol.asyncHandler = { request in
+                guard request.url!.path == "/api/v1/images" else { return others(request) }
+                await answer.wait()
+                return .init(status: 404, body: Data())
+            }
+            app.model.visibility.showAll = true
+            app.model.online.reportSuccess()
+            let isResumed = await eventually { StubURLProtocol.hits(path: "api/v1/images") == 1 }
+            XCTAssertTrue(isResumed)
+            if isHidden { app.model.visibility.showAll = false }
+            answer.resume()
+            let isGivenUp = await eventually {
+                app.owed.isEmpty && app.model.offline.downloading.isEmpty
+            }
+            XCTAssertTrue(isGivenUp)
+            await settle()
+            XCTAssertEqual(app.model.offline.toast, isHidden ? nil : "DL失敗")
+            XCTAssertNil(app.model.notice)
         }
     }
 
@@ -625,6 +807,53 @@ final class KeepingAppTests: XCTestCase {
         isGone = await eventually { offline.records.count == 1 }
         XCTAssertTrue(isGone)
         XCTAssertNotNil(offline.records["other"], "the reader is closed")
+    }
+
+    /// It stays open from chapter to chapter: the one on screen and the one
+    /// before are being read, the others not.
+    func testTheSharedReaderLeavesChaptersBehind() async throws {
+        let chapters = (1...3).map { "作品A/第\($0)話" }
+        let tree = StubURLProtocol.json([
+            "kind": "tree", "generation": 1,
+            "nodes": KeepingHarness.nodes(chapters.map { ($0, 4) })])
+        let png = PairBench.pagePNG
+        StubURLProtocol.handler = { request in
+            request.url?.path == "/api/v1/tree" ? tree
+                : PairBench.answer(request, hidden: [], page: 200, png: png)
+        }
+        let bench = await PairBench.open()
+        let offline = bench.model.offline
+        let folder = offline.directory
+        addTeardownBlock { @MainActor in
+            bench.tearDown()
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let keeper = try XCTUnwrap(bench.model.autoKeeper)
+        await bench.model.library?.load()
+        for chapter in chapters {
+            offline.testPut(.init(
+                folder: chapter, pageCount: 4, cachedCount: 4, bytes: 1_000_000_000, thumb: nil,
+                names: ["p0.jpg"], addedAt: 1, lastReadAt: 1, automatic: true))
+        }
+        try await bench.startReading(as: .follower, .init(folder: chapters[0]))
+        // There and back again leaves none.
+        for (epoch, n) in [1, 0, 1, 2].enumerated() {
+            await bench.share(.init(folder: chapters[n], epoch: epoch + 2))
+            let isThere = await eventually {
+                bench.pair.projection?.chapterFolder == chapters[n]
+            }
+            XCTAssertTrue(isThere, chapters[n])
+            await settle(0.05)
+        }
+        offline.testPut(.init(
+            folder: "other", pageCount: 4, cachedCount: 4, bytes: 2_000_000_000, thumb: nil,
+            names: ["p0.jpg"], addedAt: 1, lastReadAt: .max, automatic: true))
+        keeper.replan()
+        let isGone = await eventually { offline.records[chapters[0]] == nil }
+        XCTAssertTrue(isGone, "it was left two chapters ago")
+        await settle()
+        XCTAssertNotNil(offline.records[chapters[1]])
+        XCTAssertNotNil(offline.records[chapters[2]])
     }
 
     /// Closing it is a reason to try again, as with any reader.
