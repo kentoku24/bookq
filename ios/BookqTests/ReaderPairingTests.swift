@@ -277,17 +277,23 @@ final class ReaderPairingTests: XCTestCase {
         XCTAssertEqual(pairs(again), alone)
     }
 
+    /// How `twoHanded` pairs up, read from left to right and from right to
+    /// left.
+    private let leftFirst = [[0], [1, 2], [3, 4], [5, 6], [7, 8]]
+    private let rightFirst = [[0], [1], [2, 3], [4, 5], [6, 7], [8]]
+    private static var twoHanded: PreviewServer.Volume {
+        var volume = PreviewServer.Volume("Book", pages: 9)
+        for page in 1..<9 { volume.leans[page] = page.isMultiple(of: 2) ? 1.5 : -1.5 }
+        return volume
+    }
+
     /// Read from left to right a left-hand page comes first. Switching the
     /// direction is no turn: the page stays, and nothing is saved.
     func testTheDirectionDecidesWhichHandComesFirst() async throws {
-        var volume = PreviewServer.Volume("Book", pages: 9)
-        for page in 1..<9 { volume.leans[page] = page.isMultiple(of: 2) ? 1.5 : -1.5 }
-        let server = PreviewServer([volume])
+        let server = PreviewServer([Self.twoHanded])
         server.start()
         let app = launch(server)
         await app.keepFacts("Book")
-        let leftFirst = [[0], [1, 2], [3, 4], [5, 6], [7, 8]]
-        let rightFirst = [[0], [1], [2, 3], [4, 5], [6, 7], [8]]
         let external = ExternalDisplayStore(), engine = Engine()
         func projected() throws -> [[Int]] {
             try XCTUnwrap(external.presentation).work(in: CGSize(width: 1920, height: 1080)).spreads
@@ -321,6 +327,78 @@ final class ReaderPairingTests: XCTestCase {
         let again = await open("Book", in: app)
         XCTAssertEqual(prefs.direction, .leftToRight)
         XCTAssertEqual(pairs(again), leftFirst)
+    }
+
+    /// Switched in another window, the direction waits for the end of a turn
+    /// or a zoom in this one. The pages lie and pair up in one and the same
+    /// direction at any time, and nothing is saved.
+    func testTheDirectionSetInAnotherWindowWaits() async throws {
+        let server = PreviewServer([Self.twoHanded])
+        server.start()
+        let app = launch(server)
+        await app.keepFacts("Book")
+        let external = ExternalDisplayStore(), engine = Engine()
+        let session = await open("Book", in: app, engine: engine, external: external)
+        session.goTo(page: 3, animated: false)
+        session.flush()
+        let elsewhere = try XCTUnwrap(app.progress.entries["Book"]?.ts) + 1
+        app.progress.mergeRemote(path: "Book", page: 7, total: 9, ts: elsewhere)
+
+        func setElsewhere(_ direction: ReadingDirection) {
+            prefs.applyDirection(direction)
+            session.followDirection()
+        }
+        func expect(_ direction: ReadingDirection, _ face: [Int], reloads: Int, _ what: String,
+                    line: UInt = #line) throws {
+            XCTAssertEqual(session.direction, direction, what, line: line)
+            XCTAssertEqual(pairs(session), direction == .leftToRight ? leftFirst : rightFirst,
+                           what, line: line)
+            XCTAssertEqual(current(session), face, what, line: line)
+            XCTAssertEqual(session.currentIdx, 3, what, line: line)
+            XCTAssertEqual(engine.reloads.count, reloads, what, line: line)
+            // On the side that comes first in it, here and there.
+            let placed = try XCTUnwrap(session.placement(ofSpread: session.currentSpread,
+                                                         in: Self.landscape), line: line)
+            XCTAssertEqual(placed.pages[0].frame.minX < placed.pages[1].frame.minX,
+                           direction == .leftToRight, what, line: line)
+            XCTAssertEqual(external.presentation?.direction, direction, what, line: line)
+        }
+        engine.reloads = []
+        engine.isMoving = true
+        setElsewhere(.leftToRight)
+        try expect(.rightToLeft, [2, 3], reloads: 0, "magnified")
+        // Called back before it was seen: nothing changes.
+        setElsewhere(.rightToLeft)
+        XCTAssertFalse(session.isLayoutWaiting)
+        setElsewhere(.leftToRight)
+        engine.isMoving = false
+        session.regroup()
+        try expect(.leftToRight, [3, 4], reloads: 1, "let go of")
+        setElsewhere(.rightToLeft)
+        try expect(.rightToLeft, [2, 3], reloads: 2, "at rest")
+
+        // The switch in this window tells it a second time.
+        session.setDirection(.leftToRight)
+        try expect(.leftToRight, [3, 4], reloads: 3, "the own switch")
+        session.followDirection()
+        try expect(.leftToRight, [3, 4], reloads: 3, "told again")
+
+        // Upright the groups are the same either way, but not their order:
+        // another setting that applies at once brings it along.
+        session.viewportChanged(Self.portrait)
+        engine.reloads = []
+        engine.isMoving = true
+        setElsewhere(.rightToLeft)
+        XCTAssertEqual(session.direction, .leftToRight)
+        XCTAssertEqual(engine.reloads, [])
+        session.setLandscapeSpread(false)
+        XCTAssertEqual(session.direction, .rightToLeft)
+        XCTAssertEqual(engine.reloads, [session.currentSpread])
+
+        await settle(0.7)
+        XCTAssertEqual(app.progress.entries["Book"]?.ts, elsewhere)
+        session.close()
+        XCTAssertEqual(app.progress.entries["Book"]?.ts, elsewhere)
     }
 
     /// A regrouping waits for the end of a zoom or a slide. A turn that ends

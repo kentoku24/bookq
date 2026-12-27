@@ -14,7 +14,7 @@ struct ReaderScrubberBubble: View {
     var body: some View {
         let ps = pages
         // Manga spreads put the first page on the right.
-        let ordered = session.prefs.direction == .rightToLeft ? Array(ps.reversed()) : ps
+        let ordered = session.direction == .rightToLeft ? Array(ps.reversed()) : ps
         return VStack(spacing: 6) {
             HStack(spacing: 2) {
                 ForEach(ordered, id: \.self) { page in

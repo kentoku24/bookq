@@ -13,7 +13,7 @@ extension ReaderSession {
         let sources = pages.map {
             SpreadPlacement.Source(aspectRatio: aspectRatio(ofPage: $0), cut: cut(ofPage: $0))
         }
-        return SpreadPlacement(sources, direction: prefs.direction, gap: Self.pageGap(scale: displayScale),
+        return SpreadPlacement(sources, direction: direction, gap: Self.pageGap(scale: displayScale),
                                in: size, amongPairs: work.pageMode == .spread)
             .aligned(toScale: displayScale)
     }

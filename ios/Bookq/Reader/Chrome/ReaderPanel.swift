@@ -30,7 +30,7 @@ struct ReaderPanel: View {
                 screenHeight: screenHeight,
                 safeArea: CGRect(origin: .zero, size: proxy.size),
                 controls: controls,
-                direction: session.prefs.direction,
+                direction: session.direction,
                 titleHeight: text.titleHeight(hasChapter: chapterTitle != nil),
                 counterWidth: text.counterWidth(session.counterText),
                 chapterButtonWidth: bareArrows(low)
@@ -211,7 +211,7 @@ struct ReaderPanel: View {
     /// in manga, like the chapter's end on the scrubber.
     private func chapterButton(_ control: ReaderControl, enabled: Bool, low: Bool,
                                action: @escaping () -> Void) -> some View {
-        let isLeft = (control == .nextChapter) == (session.prefs.direction == .rightToLeft)
+        let isLeft = (control == .nextChapter) == (session.direction == .rightToLeft)
         return WakingButton(action: action) {
             HStack(spacing: ReaderPanelText.arrowSpacing) {
                 if isLeft { Image(systemName: "chevron.left") }

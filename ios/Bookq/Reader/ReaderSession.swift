@@ -897,13 +897,28 @@ final class ReaderSession {
         applyLayoutMode()
     }
 
-    /// Direction lives in preferences (`applyDirection` also flips the tap
-    /// side); the strip is rebuilt because spread 0 changes ends, and the
-    /// pages pair up anew because left-hand ones come first now, or last.
+    /// The switch in this reader. Direction lives in preferences
+    /// (`applyDirection` also flips the tap side); the strip is rebuilt
+    /// because spread 0 changes ends, and the pages pair up anew because
+    /// left-hand ones come first now, or last.
     func setDirection(_ direction: ReadingDirection) {
         prefs.applyDirection(direction)
         evidence.direction = direction
         regroup(atOnce: true)
+    }
+
+    /// The setting changed, here or in another window, which is no reason to
+    /// tear a turn or a zoom away from who reads in this one.
+    func followDirection() {
+        evidence.direction = prefs.direction
+        regroup()
+    }
+
+    /// The direction the pages on screen lie in: the setting as of the last
+    /// regrouping. Whatever has to agree with them goes by this.
+    var direction: ReadingDirection {
+        guard loadState == .ready, let work else { return prefs.direction }
+        return work.evidence.direction
     }
 
     func setLandscapePeek(_ on: Bool) {
@@ -961,7 +976,8 @@ final class ReaderSession {
         }
         show(rebuilt, at: page)
         guard rebuilt.spreads != old.spreads || rebuilt.pageMode != old.pageMode
-                || rebuilt.longStrips != old.longStrips else {
+                || rebuilt.longStrips != old.longStrips
+                || rebuilt.evidence.direction != old.evidence.direction else {
             // The device's grouping did not change (portrait keeps single
             // pages), but the external display groups by the settings with
             // its own orientation: it still needs them.
@@ -1607,7 +1623,7 @@ final class ReaderSession {
             urlFor: { page in
                 api?.pageURL(folder: page.folder, name: page.name, original: original)
             },
-            direction: prefs.direction,
+            direction: direction,
             landscapePeek: prefs.landscapePeek,
             stripDepth: strips.depthOnPage ?? 0,
             slidesToDepth: slides))

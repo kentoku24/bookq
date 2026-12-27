@@ -39,7 +39,7 @@ struct ReaderPairsDrawer: View {
 
     private func picture(of choice: ReaderSession.PairChoice) -> some View {
         // Manga spreads put the first page on the right.
-        let isReversed = session.prefs.direction == .rightToLeft
+        let isReversed = session.direction == .rightToLeft
         let pages = isReversed ? choice.pages.reversed() : choice.pages
         let numbers = isReversed ? choice.numbers.reversed() : choice.numbers
         return VStack(spacing: Self.spacing) {

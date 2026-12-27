@@ -1156,5 +1156,28 @@ final class ReaderTrimTests: XCTestCase {
             haveFollowed = await eventually(within: 20) { areUp(cut: isOn) }
             XCTAssertTrue(haveFollowed, "switched to \(isOn) in window \(changed)")
         }
+
+        // So it does with the direction: the second page changes sides.
+        func areLaid(_ direction: ReadingDirection) -> Bool {
+            zip(sessions, windows).allSatisfy { session, window in
+                let places = [0, 1].map { page in
+                    pageViews(of: session.pageURL(page), in: window).first.map {
+                        $0.convert(CGPoint.zero, to: window).x
+                    }
+                }
+                guard let first = places[0], let second = places[1] else { return false }
+                return session.direction == direction && (first < second) == (direction == .leftToRight)
+            }
+        }
+        XCTAssertTrue(areLaid(.rightToLeft))
+        for session in sessions { session.flush() }
+        let saved = app.progress.entries
+        for (changed, direction) in [(0, ReadingDirection.leftToRight), (1, .rightToLeft)] {
+            sessions[changed].setDirection(direction)
+            haveFollowed = await eventually { areLaid(direction) }
+            XCTAssertTrue(haveFollowed, "\(direction) in window \(changed)")
+        }
+        await settle(0.7)
+        XCTAssertEqual(app.progress.entries, saved)
     }
 }
