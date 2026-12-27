@@ -28,6 +28,8 @@ final class BookqAPI: Sendable {
     /// which by then holds the replacement server's or account's token.
     /// nil = unscoped (unit tests, the onboarding health probe).
     private let lease: CredentialScope.Lease?
+    /// nil: nothing holds the requests back.
+    private let gate: ScreenGate?
     /// The only origin this client sends a Bearer to.
     private let origin: CredentialOrigin?
     /// The last `/api/v1/works` answers, by `hiddenOnly` — what a 304
@@ -44,19 +46,25 @@ final class BookqAPI: Sendable {
          tokenProvider: @escaping @Sendable () -> String?,
          tokenRefresher: (@Sendable () async -> String?)? = nil,
          reporter: ConnectivityReporter? = nil,
-         lease: CredentialScope.Lease? = nil) {
+         lease: CredentialScope.Lease? = nil,
+         gate: ScreenGate? = nil) {
         self.baseURL = baseURL
         self.session = session
         self.tokenProvider = tokenProvider
         self.tokenRefresher = tokenRefresher
         self.reporter = reporter
         self.lease = lease
+        self.gate = gate
         self.origin = CredentialOrigin(baseURL)
     }
 
     /// False once the app rebuilt its client — every call then throws
     /// `APIError.staleCredentialScope` without touching the network.
     var isCurrent: Bool { lease?.isCurrent ?? true }
+
+    /// Returns once requests go out at all (`ScreenGate`). For a caller whose
+    /// time limit must not run out before that.
+    func mayAsk() async throws { try await gate?.pass() }
 
     /// `ws(s)://<host>/ws/reader-sync` — the dual-reader sync endpoint.
     /// Bearer auth rides the upgrade request (server accepts it on the WS
@@ -131,6 +139,7 @@ final class BookqAPI: Sendable {
     /// come back for it, again and again.
     private func send(_ req: URLRequest, unavailableIsAnswer: Bool = false,
                       isUnasked: Bool = false) async throws -> (Data, HTTPURLResponse) {
+        try await mayAsk()
         var first = req
         try authorize(&first)
         var (data, resp) = try await sendOnce(first, unavailableIsAnswer: unavailableIsAnswer,
@@ -202,7 +211,7 @@ final class BookqAPI: Sendable {
             if let http = resp as? HTTPURLResponse {
                 if (200..<300).contains(http.statusCode) {
                     reporter?.success()
-                } else if !isUnasked, [502, 503, 504].contains(http.statusCode),
+                } else if !isUnasked, Self.unansweredStatuses.contains(http.statusCode),
                           !(unavailableIsAnswer && http.statusCode == 503) {
                     reporter?.unreachable()
                 }
@@ -225,6 +234,15 @@ final class BookqAPI: Sendable {
         default:
             return false
         }
+    }
+
+    private static let unansweredStatuses = [502, 503, 504]
+
+    /// The same of what a request threw: the server did not answer it.
+    static func saysUnreachable(_ error: any Error) -> Bool {
+        if let error = error as? URLError { return isUnreachable(error) }
+        if case APIError.status(let status) = error { return unansweredStatuses.contains(status) }
+        return false
     }
 
     /// Decode JSON or map a non-2xx status to APIError.
