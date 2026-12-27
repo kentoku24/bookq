@@ -157,7 +157,6 @@ final class KeepingAppTests: XCTestCase {
         XCTAssertNotNil(bench.savedSeat)
 
         bench.model.appPhaseChanged(.active)
-        bench.model.scenePhaseChanged(.active)
         try await bench.acceptResume()
         let isBack = await eventually { bench.pair.projection?.ref?.name == "p1.png" }
         XCTAssertTrue(isBack)
