@@ -1545,9 +1545,10 @@ final class ReaderSession {
 
     /// A chapter is being read for as long as its pages are among those a
     /// turn from here would prefetch, whichever way it goes. The device may
-    /// need the room of the others.
+    /// need the room of the others. Not while offline: nothing could come in
+    /// their place, and turned back to they could not be read.
     private func leaveFarVolumes() {
-        guard let work else { return }
+        guard let work, deps.offline.onlineProvider() else { return }
         volumes.leave {
             [PrefetchPlan.Heading.forward, .backward].flatMap {
                 PrefetchPlan.pages(around: currentSpread, in: work, heading: $0)

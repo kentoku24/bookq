@@ -211,6 +211,39 @@ final class AutoKeeperTests: XCTestCase {
         reader.close()
     }
 
+    /// Offline nothing could come in their place, and turned back to they
+    /// could not be read.
+    func testVolumesLeftBehindStayWhileOffline() async throws {
+        let volumes = (1...3).map { (path: "a/\($0)", pages: 8) }
+        let harness = device(volumes)
+        for volume in volumes { try harness.save(volume.path, 8, of: 8, automatic: true) }
+        harness.showEverything()
+        await harness.library.load()
+        let reader = await harness.open("a/1")
+        KeepingHarness.serve(volumes, isReachable: false)
+        await harness.online.reportFail()?.value
+        XCTAssertEqual(harness.online.state, .offline)
+        for _ in 0..<14 { reader.turn(.next) }
+        let isSaved = await eventually {
+            harness.progress.recentEntries.first?.path == "a/2"
+        }
+        XCTAssertTrue(isSaved)
+        // No room is left.
+        harness.limit = 240
+        await replan(harness)
+        XCTAssertEqual(volumes.map(\.path).filter(harness.isWhole), ["a/1", "a/2", "a/3"],
+                       "\(harness.keeper.targets) of \(harness.keeper.keptBytes)")
+
+        // The next turn with a server lets it go.
+        KeepingHarness.serve(volumes)
+        harness.online.reportSuccess()
+        reader.turn(.next)
+        let isGone = await eventually { harness.offline.records["a/1"] == nil }
+        XCTAssertTrue(isGone)
+        XCTAssertTrue(["a/2", "a/3"].allSatisfy(harness.isWhole))
+        reader.close()
+    }
+
     /// Two windows show the volume. It is read for as long as one does.
     func testAVolumeAnotherReaderIsInStays() async throws {
         let harness = device((1...3).map { (path: "a/\($0)", pages: 8) })
