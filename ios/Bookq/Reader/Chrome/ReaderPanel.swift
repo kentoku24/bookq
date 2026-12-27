@@ -30,15 +30,20 @@ struct ReaderPanel: View {
                 screenHeight: screenHeight,
                 safeArea: CGRect(origin: .zero, size: proxy.size),
                 controls: controls,
-                direction: session.prefs.direction,
+                direction: session.direction,
                 titleHeight: text.titleHeight(hasChapter: chapterTitle != nil),
                 counterWidth: text.counterWidth(session.counterText),
                 chapterButtonWidth: bareArrows(low)
                     ? ReaderPanelLayout.target
                     : text.chapterButtonWidth(ReaderControl.nextChapter.label),
-                drawerHeight: session.openDrawer?.height(low: low) ?? 0)
+                drawerHeight: drawerHeight(low: low))
             panel(layout, low: low)
         }
+    }
+
+    private func drawerHeight(low: Bool) -> CGFloat {
+        guard let drawer = session.openDrawer else { return 0 }
+        return drawer.height(low: low, canUndo: drawer == .pairs && session.hasPairCorrections)
     }
 
     /// "次の章" beside its arrow leaves no room for the counter in 320 pt at
@@ -85,18 +90,22 @@ struct ReaderPanel: View {
     // MARK: - State
 
     private var controls: [ReaderControl] {
+        Self.controls(for: session, hasExternalDisplay: external.accessoryAvailable
+            || external.connected || !external.userEnabled)
+    }
+
+    static func controls(for session: ReaderSession, hasExternalDisplay: Bool) -> [ReaderControl] {
         ReaderControl.shown(in: .init(
-            phase: phase,
+            phase: phase(of: session),
             isLandscape: session.isLandscape,
             isSpread: session.pageMode == .spread,
             chapterCount: session.work?.chapters.count ?? 0,
             sliderMax: session.sliderMax,
-            hasExternalDisplay: external.accessoryAvailable || external.connected
-                || !external.userEnabled,
+            hasExternalDisplay: hasExternalDisplay,
             hasTitle: !session.workTitle.isEmpty))
     }
 
-    private var phase: ReaderControl.State.Phase {
+    private static func phase(of session: ReaderSession) -> ReaderControl.State.Phase {
         switch session.loadState {
         case .loading: return .loading
         case .ready: return .ready
@@ -127,12 +136,10 @@ struct ReaderPanel: View {
         case .spread:
             let on = session.prefs.landscapeSpread
             toggle(control, "book.pages", isOn: on) { session.setLandscapeSpread(!on) }
-        case .coverAlone:
-            // Shifts the pairing by one page (web `o=1`), so a two-page
-            // illustration that straddles the default pairs lines up.
-            toggle(control, "book.closed", isOn: session.spreadOffset == 1) {
-                session.toggleSpreadOffset()
-            }
+        case .pairs:
+            opener(control, "rectangle.split.2x1", of: .pairs)
+                // The end face covers the pages.
+                .disabled(session.loadState != .ready || session.endReached)
         case .externalDisplay:
             let on = external.userEnabled
             toggle(control, external.connected && on ? "tv.fill" : "tv", isOn: on) {
@@ -162,6 +169,7 @@ struct ReaderPanel: View {
     @ViewBuilder
     private func view(for drawer: ReaderDrawer, low: Bool) -> some View {
         switch drawer {
+        case .pairs: ReaderPairsDrawer(session: session, low: low)
         case .light: ReaderLightDrawer(session: session, low: low)
         }
     }
@@ -203,7 +211,7 @@ struct ReaderPanel: View {
     /// in manga, like the chapter's end on the scrubber.
     private func chapterButton(_ control: ReaderControl, enabled: Bool, low: Bool,
                                action: @escaping () -> Void) -> some View {
-        let isLeft = (control == .nextChapter) == (session.prefs.direction == .rightToLeft)
+        let isLeft = (control == .nextChapter) == (session.direction == .rightToLeft)
         return WakingButton(action: action) {
             HStack(spacing: ReaderPanelText.arrowSpacing) {
                 if isLeft { Image(systemName: "chevron.left") }

@@ -9,7 +9,7 @@ final class ReadingPlaceTests: XCTestCase {
                 ReaderChapter(name: path, fullPath: path,
                               images: (0..<pages).map { PageRef(name: "\($0).jpg", folder: path) })
             },
-            pageMode: .single, spreadOffset: 0)
+            pageMode: .single)
     }
 
     /// Three pages, a spacer, then the second chapter: its page 1 is the

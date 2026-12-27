@@ -10,7 +10,7 @@ struct ReaderEndLayer: View {
 
     var body: some View {
         let slides = session.prefs.pageTurnAnimation && !reduceMotion
-        let isMangaOrder = session.prefs.direction == .rightToLeft
+        let isMangaOrder = session.direction == .rightToLeft
         ZStack {
             ZStack {
                 if let ending = session.ending {
@@ -159,7 +159,7 @@ private struct ReaderEndElement: UIViewRepresentable {
         /// after the last one.
         private func released(_ moved: CGPoint, velocity: CGPoint) {
             guard abs(moved.x) > abs(moved.y) else { return }
-            let strip = PagerStrip(count: 2, pitch: bounds.width, direction: session.prefs.direction)
+            let strip = PagerStrip(count: 2, pitch: bounds.width, direction: session.direction)
             let start = strip.offsetX(of: 1), end = start - moved.x
             if strip.releaseLeavesBook(startOffsetX: start, offsetX: end, velocityX: -velocity.x) {
                 session.turn(.next)
@@ -184,7 +184,7 @@ private struct ReaderEndElement: UIViewRepresentable {
         override func accessibilityDecrement() { command(.previous) }
 
         override func accessibilityScroll(_ direction: UIAccessibilityScrollDirection) -> Bool {
-            guard let intent = TapIntent(direction, in: session.prefs.direction) else { return false }
+            guard let intent = TapIntent(direction, in: session.direction) else { return false }
             command(intent)
             return true
         }

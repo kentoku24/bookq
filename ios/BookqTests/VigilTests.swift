@@ -494,8 +494,9 @@ final class VigilTests: XCTestCase {
             session.setDirection(.rightToLeft)
             session.setBackground(.black)
             session.setLandscapeSpread(screen == "panel, two pages")
-            if session.spreadOffset != 0 { session.toggleSpreadOffset() }
+            if session.hasPairCorrections { session.undoPairCorrections() }
             session.setLandscapePeek(true)
+            session.setTrimsMargins(true)
             prefs.tapForwardLeft = true
             prefs.pageTurnAnimation = true
             prefs.haptics = true
@@ -507,8 +508,8 @@ final class VigilTests: XCTestCase {
                     "\(session.settingsPresented)", "\(session.openDrawer as Any)",
                     "\(session.isSpreadBookmarked)", "\(external.userEnabled)",
                     "\(prefs.paper)", "\(prefs.shade)", "\(prefs.direction)",
-                    "\(prefs.background)", "\(prefs.landscapeSpread)", "\(session.spreadOffset)",
-                    "\(prefs.landscapePeek)",
+                    "\(prefs.background)", "\(prefs.landscapeSpread)", "\(session.work?.spreads ?? [])",
+                    "\(prefs.landscapePeek)", "\(prefs.trimsMargins)",
                     "\(prefs.tapForwardLeft)", "\(prefs.pageTurnAnimation)", "\(prefs.haptics)"]
         }
 
@@ -525,7 +526,9 @@ final class VigilTests: XCTestCase {
              AnyView(ReaderChrome(session: session, onClose: tap("close"))), ["見開き表示"], ["夜"]),
             ("panel, two pages", landscape,
              AnyView(ReaderChrome(session: session, onClose: tap("close"))),
-             ["見開き表示", "表紙を単独で表示"], ["夜"]),
+             ["見開き表示", "見開きの組み"],
+             ["夜", "1ページだけ", "2ページだけ", "2ページと3ページを組む",
+              "この巻の直しをすべて取り消す"]),
             ("page list", portrait, AnyView(OverviewView(session: session)),
              ["しおりだけ", "閉じる", "1 ページ", "3 ページ"], []),
             ("end face", portrait, AnyView(ReaderEndLayer(session: session)), [ending], []),
@@ -534,9 +537,10 @@ final class VigilTests: XCTestCase {
                                        closeIdentifier: "close", onClose: tap("close"),
                                        retry: tap("retry"))),
              ["閉じる", "再試行"], []),
-            ("settings", portrait, AnyView(ReaderSettingsSheet(session: session)),
+            // Rows that are out of sight do not exist: high enough for all.
+            ("settings", CGSize(width: 390, height: 1100), AnyView(ReaderSettingsSheet(session: session)),
              ["完了", "左から右", "左タップで次へ", "見開き表示", "単ページで前後のページを見せる",
-              "ページめくりのアニメーション", "触覚フィードバック", "グレー"], []),
+              "ページめくりのアニメーション", "触覚フィードバック", "余白を詰める", "グレー"], []),
         ]
         for screen in screens {
             session.viewportChanged(screen.size)

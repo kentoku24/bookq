@@ -13,7 +13,8 @@ import Foundation
 /// What a button opens inside the panel, its drawer, goes right above the
 /// buttons, so the button that closes it again stays under the thumb. On a
 /// low screen it takes the place of the upper row, which is kept free for it
-/// even with nothing else to go there: the panel never grows.
+/// even with nothing else to go there: only the pictures of the pairs, higher
+/// than a row, make the panel grow.
 public struct ReaderPanelLayout: Equatable, Sendable {
     /// Height of a row and least size of a button.
     public static let target: CGFloat = 44

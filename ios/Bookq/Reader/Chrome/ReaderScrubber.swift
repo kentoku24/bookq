@@ -150,7 +150,7 @@ struct ReaderScrubber: View {
 
     // MARK: - Geometry
 
-    private var isRTL: Bool { session.prefs.direction == .rightToLeft }
+    private var isRTL: Bool { session.direction == .rightToLeft }
 
     /// Coordinate along the track for a chapter progress (0 = start).
     private func along(progress: CGFloat, span: CGFloat) -> CGFloat {

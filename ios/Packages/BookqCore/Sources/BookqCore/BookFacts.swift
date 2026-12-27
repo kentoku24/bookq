@@ -109,6 +109,9 @@ public struct BookFacts: Codable, Sendable {
         pages = try c.decodeIfPresent([PageFacts].self, forKey: .pages) ?? []
     }
 
+    /// The folders (or archives) its pages lie in, in reading order.
+    public var leaves: [String] { parts.isEmpty ? [path] : parts.map(\.path) }
+
     /// The pages of the chapter `leaf`, as a range of `pages`. nil when the
     /// volume has no such chapter — `/api/v1/works` can still list one that
     /// was deleted, and counting it would give a page another page's facts.
