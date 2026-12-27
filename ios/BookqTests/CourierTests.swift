@@ -553,6 +553,47 @@ final class CourierTests: XCTestCase {
         XCTAssertNil(harness.offline.records["book"])
     }
 
+    /// A download that is taken up again fails because nobody answers, and
+    /// the app has not heard of that yet: this is no refusal.
+    func testABrokenLineIsNoRefusal() async throws {
+        let volumes = [(path: "mine", pages: 2)]
+        for status in [503, 404] {
+            let gone = device(volumes)
+            gone.showEverything()
+            await gone.library.load()
+            let listing = AsyncGate()
+            KeepingHarness.serve(volumes, holdListing: { await listing.wait() })
+            gone.offline.download(path: "mine", leaves: ["mine"])
+            let isUnderway = await eventually { StubURLProtocol.hits(path: "api/v1/images") == 1 }
+            XCTAssertTrue(isUnderway)
+            gone.time.left = 4
+            await leave(gone)
+
+            let harness = device(volumes, like: gone, isOnScreen: false)
+            let news = AsyncGate(), isFirst = OSAllocatedUnfairLock(initialState: true)
+            harness.outageNews = news
+            let answer = KeepingHarness.answers(volumes)
+            StubURLProtocol.asyncHandler = { request in
+                guard request.url!.path == "/api/v1/images",
+                      isFirst.withLock({ first in
+                          defer { first = false }
+                          return first
+                      }) else { return answer(request) }
+                return .init(status: status, body: Data())
+            }
+            harness.showEverything()
+            harness.courier.comeForward()
+            let isOver = await eventually { harness.offline.toast != nil }
+            XCTAssertTrue(isOver, "\(status)")
+            XCTAssertTrue(harness.online.isOnline, "\(status)")
+            XCTAssertEqual(harness.offline.toast, status == 503 ? "DL完了" : "DL失敗")
+            XCTAssertEqual(harness.isWhole("mine"), status == 503)
+            XCTAssertEqual(noted(harness), [], "\(status)")
+            news.resume()
+            listing.resume()
+        }
+    }
+
     /// Each time the server is gone and found again is another chance for a
     /// download that is owed, however often that is.
     func testEveryOutageIsAnotherChance() async throws {
