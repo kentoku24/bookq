@@ -1,4 +1,5 @@
 import BookqCore
+import SwiftUI
 import XCTest
 @testable import Bookq
 
@@ -73,6 +74,7 @@ final class ReaderNewsTests: XCTestCase {
             // Asked about archives that hold no page.
             "/api/v1/works": StubURLProtocol.json(["works": [["id": "w", "title": "W", "books": [
                 ["path": "S/B.zip", "label": "B", "kind": "volume", "pages": 0],
+                ["path": "Other", "label": "Other", "kind": "volume", "pages": 0],
             ]]]]),
             Self.visibilityPath: hidden.map {
                 StubURLProtocol.json(["owner": Self.owner, "revision": ts, "hiddenRoots": $0])
@@ -265,6 +267,38 @@ final class ReaderNewsTests: XCTestCase {
             await model.progress.syncWithServer()   // joins the one that asked
             session.close()
         }
+    }
+
+    /// The file of the book that is offered turns out to be damaged. The tree
+    /// alone does not tell: that comes a request later.
+    func testAnOfferGoesWhenItsBookIsFoundDamaged() async throws {
+        let session = try await reading()
+        serve(hidden: [], otherReadAt: 2000)
+        model.foregrounded()
+        let isOffered = await eventually { session.elsewhere != nil }
+        XCTAssertTrue(isOffered)
+
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        defer { window.isHidden = true }
+        window.rootViewController = UIHostingController(rootView: Color.clear
+            .modifier(ReaderOfferChecks(session: session, library: model.library))
+            .environmentObject(model.visibility).environmentObject(model.online)
+            .environment(model.offline))
+        window.makeKeyAndVisible()
+        await settle()
+        XCTAssertNotNil(session.elsewhere)
+
+        serve(hidden: [], otherReadAt: 2000, nodes: [
+            book("Long"), ["name": "Other", "type": "folder", "archive": true, "children": [Any]()],
+        ])
+        let library = try XCTUnwrap(model.library)
+        await library.load(force: true, refreshVisibility: false)
+        let isGone = await eventually { session.elsewhere == nil }
+        XCTAssertTrue(library.isBroken("Other"))
+        XCTAssertTrue(isGone)
+        session.close()
     }
 
     /// The app may start with a book open (`bookToResume`).

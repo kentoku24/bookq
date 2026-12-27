@@ -192,6 +192,34 @@ final class ReaderSessionTests: XCTestCase {
         XCTAssertEqual(s.counterText, "1 / 3")
     }
 
+    /// The server lists a damaged file, and an empty folder, without a page:
+    /// what the device has of it opens, and nothing else changes.
+    func testSavedPagesStandInForAnEmptyListing() async throws {
+        let names = ["a.jpg", "b.jpg", "c.jpg"]
+        let empty = StubURLProtocol.json(["folder": "Loose", "images": [String]()])
+        StubURLProtocol.handler = { _ in empty }
+        let without = await loaded("Loose")
+        XCTAssertEqual(without.loadState, .empty)
+
+        try FileManager.default.createDirectory(at: offline.dirURL(for: "Loose"),
+                                                withIntermediateDirectories: true)
+        for name in names.prefix(2) {
+            try Data([0xFF]).write(to: offline.fileURL(folder: "Loose", name: name))
+        }
+        offline.testPut(.init(folder: "Loose", pageCount: 3, cachedCount: 2, bytes: 2,
+                              thumb: "a.jpg", names: names, addedAt: 1, lastReadAt: 1))
+        let saved = await loaded("Loose")
+        XCTAssertEqual(saved.loadState, .ready)
+        XCTAssertEqual(saved.work?.images.map(\.name), ["a.jpg", "b.jpg"])
+        saved.close()
+
+        let listed = StubURLProtocol.json(["folder": "Loose", "images": ["b.jpg", "c.jpg", "d.jpg"]])
+        StubURLProtocol.handler = { _ in listed }
+        let whole = await loaded("Loose")
+        XCTAssertEqual(whole.work?.images.map(\.name), ["b.jpg", "c.jpg", "d.jpg"])
+        whole.close()
+    }
+
     func testListingFailureWithoutDownloadFails() async {
         StubURLProtocol.handler = { _ in StubURLProtocol.json([:], status: 404) }
         let s = await loaded("Loose")

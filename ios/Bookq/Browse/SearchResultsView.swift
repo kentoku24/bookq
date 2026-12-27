@@ -125,7 +125,7 @@ struct SearchResultsView: View {
     /// whose pages only `/api/v1/images` can list — opens the reader.
     private func open(_ path: String, node: TreeNode, chain: [String]?) {
         search.clear()
-        if library.node(at: path) != nil, BrowseModel.drillsDown(node) {
+        if library.node(at: path) != nil, !library.opensReader(path, node) {
             model.showLevel(path, chain: chain ?? ancestorChain(of: path))
         } else {
             model.openWork(path, sourceID: "tile:\(path)")

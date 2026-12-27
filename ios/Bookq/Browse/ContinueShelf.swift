@@ -101,7 +101,7 @@ struct ContinueShelf: View {
     /// The library still has `path`. A damaged archive keeps the cards of
     /// its folders, which are gone from the tree.
     static func knows(_ path: String, in library: LibraryStore) -> Bool {
-        library.node(at: path) != nil || library.isBroken(path)
+        library.node(at: path) != nil || library.isDamaged(path)
     }
 
     /// The card's last line: the page to resume on, or why there is none.
