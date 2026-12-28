@@ -280,21 +280,27 @@ final class ReaderPaperTests: XCTestCase {
         XCTAssertTrue(offered)
         for url in candidates { XCTAssertEqual(levels(url), [7], "candidate \(url)") }
 
-        // Zoomed in, a page asks again for a sharper decode.
-        let view = PageImageView(frame: CGRect(x: 0, y: 0, width: 300, height: 400))
-        view.setRequest(ImageRequest(url: try XCTUnwrap(session.pageURL(8)),
-                                     target: .fit(width: 128, height: 128), tone: session.tone),
-                        pipeline: .shared, priority: .high)
-        // Not the page list's picture, which stands in until then: how large
-        // that is depends on the screen.
-        let shown = await eventually { view.showsOwnImage }
-        XCTAssertTrue(shown)
-        let width = try XCTUnwrap(view.displayedImage?.cgImage?.width)
-        view.setResolutionFactor(2.5)
-        let sharper = await eventually { (view.displayedImage?.cgImage?.width ?? 0) > width }
-        XCTAssertTrue(sharper, "\(width) → \(view.displayedImage?.cgImage?.width ?? 0)")
-        XCTAssertTrue(view.showsOwnImage)
-        assert(try pixel(view.displayedImage), is: [130, 113, 89])
+        // Zoomed in, a page asks again for a sharper decode: one that fits
+        // into a box, and one to the pixel, as the reader asks for its pages.
+        let box = ImageRequest(url: try XCTUnwrap(session.pageURL(8)),
+                               target: .fit(width: 128, height: 128), tone: session.tone)
+        let own = try XCTUnwrap(session.pageRequest(7))
+        guard case .exact = own.target else { return XCTFail("\(own.target)") }
+        for request in [box, own] {
+            let view = PageImageView(frame: CGRect(x: 0, y: 0, width: 300, height: 400))
+            view.setRequest(request, pipeline: .shared, priority: .high)
+            // Not the page list's picture, which stands in until then: how
+            // large that is depends on the screen.
+            let shown = await eventually(within: 20) { view.showsOwnImage && !view.isLoading }
+            XCTAssertTrue(shown, "\(request.target)")
+            let width = try XCTUnwrap(view.displayedImage?.cgImage?.width)
+            view.setResolutionFactor(2.5)
+            func widthNow() -> Int { view.displayedImage?.cgImage?.width ?? 0 }
+            let sharper = await eventually(within: 20) { widthNow() > width }
+            XCTAssertTrue(sharper, "\(request.target): \(width) → \(widthNow())")
+            XCTAssertTrue(view.showsOwnImage, "\(request.target)")
+            assert(try pixel(view.displayedImage), is: [130, 113, 89], "\(request.target), zoomed")
+        }
 
         // The same page on the external display.
         let page = try XCTUnwrap(session.pageURL(0))
