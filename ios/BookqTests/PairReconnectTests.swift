@@ -606,11 +606,12 @@ final class PairReconnectTests: XCTestCase {
             XCTAssertEqual(exchange.activities, [], "\(role)")
             XCTAssertNil(bench.savedSeat?.lostAt, "\(role)")
             await bench.cut()
-            await assertResumesOnce("\(role), one window away")
+            await bench.pass(1)
             try await bench.acceptResume()
             let isLive = await eventually { self.pair.isLive }
             XCTAssertTrue(isLive, "\(role)")
             await settle()
+            XCTAssertEqual(exchange.heard("RESUME").count, 1, "\(role)")
             XCTAssertEqual(exchange.activities, [], "\(role)")
 
             // The other one as well: now the app is away.
