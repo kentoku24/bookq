@@ -312,9 +312,9 @@ final class PairReconnectTests: XCTestCase {
             exchange.isDown = true
             await bench.cut()
             await bench.pass(10)
-            model.scenePhaseChanged(.background)
+            model.appPhaseChanged(.background)
             bench.sleep.seconds = 190
-            model.scenePhaseChanged(.active)
+            model.appPhaseChanged(.active)
             await bench.pass(99.5)
             XCTAssertTrue(pair.isReconnecting, "\(role)")
             await bench.pass(0.5)
@@ -392,9 +392,9 @@ final class PairReconnectTests: XCTestCase {
         await leaderGoes("suspended")
         await bench.passOnLine(290)
         await bench.ping()
-        model.scenePhaseChanged(.background)
+        model.appPhaseChanged(.background)
         bench.sleep.seconds = 10
-        model.scenePhaseChanged(.active)
+        model.appPhaseChanged(.active)
         await assertGivenUp("10 s")
 
         // The line broke, and the leader is still away on the next one.
@@ -402,9 +402,9 @@ final class PairReconnectTests: XCTestCase {
         try await bench.startReading(as: .follower)
         await leaderGoes("suspended")
         await bench.passOnLine(10)
-        model.scenePhaseChanged(.background)
+        model.appPhaseChanged(.background)
         bench.sleep.seconds = 190
-        model.scenePhaseChanged(.active)
+        model.appPhaseChanged(.active)
         await exchange.accept(try await exchange.next("RESUME"), PairExchange.seat(.follower))
         await leaderGoes("suspended")
         let isLive = await eventually { self.pair.isLive }
@@ -442,9 +442,9 @@ final class PairReconnectTests: XCTestCase {
         try await bench.startReading(as: .follower)
         await leaderGoes("suspended")
         for _ in 1...3 {
-            model.scenePhaseChanged(.background)
+            model.appPhaseChanged(.background)
             bench.sleep.seconds += 90
-            model.scenePhaseChanged(.active)
+            model.appPhaseChanged(.active)
             // The answer to its own "suspended", and the loss of its line.
             exchange.goOnUnheard(states: 2)
             await exchange.accept(try await exchange.next("RESUME"), PairExchange.seat(.follower))
@@ -501,13 +501,13 @@ final class PairReconnectTests: XCTestCase {
             await settle(0.05)
             var said = exchange.activities.count
 
-            model.scenePhaseChanged(.inactive)
-            model.scenePhaseChanged(.active)
+            model.appPhaseChanged(.inactive)
+            model.appPhaseChanged(.active)
             await settle()
             XCTAssertEqual(exchange.activities.count, said, "shelf \(isOnShelf)")
 
-            model.scenePhaseChanged(.inactive)
-            model.scenePhaseChanged(.background)
+            model.appPhaseChanged(.inactive)
+            model.appPhaseChanged(.background)
             let isSaid = await eventually { self.exchange.activities.count > said }
             XCTAssertTrue(isSaid)
             await settle()
@@ -520,7 +520,7 @@ final class PairReconnectTests: XCTestCase {
             await bench.pass(100)
             XCTAssertEqual(exchange.lines.count, lines, "shelf \(isOnShelf): not while away")
 
-            model.scenePhaseChanged(.active)
+            model.appPhaseChanged(.active)
             await assertResumesOnce("shelf \(isOnShelf)")
             try await bench.acceptResume()
             let isBack = await eventually { self.pair.isLive }
@@ -541,23 +541,106 @@ final class PairReconnectTests: XCTestCase {
         // The device slept, and nobody was told that the line is gone.
         await startOver()
         try await bench.startReading(as: .leader)
-        model.scenePhaseChanged(.background)
+        model.appPhaseChanged(.background)
         bench.sleep.seconds = 100
-        model.scenePhaseChanged(.active)
+        model.appPhaseChanged(.active)
         await assertResumesOnce("after a sleep")
         XCTAssertEqual(pair.role, .leader)
 
         // Too late.
         await startOver()
         try await bench.startReading(as: .leader)
-        model.scenePhaseChanged(.background)
+        model.appPhaseChanged(.background)
         await bench.cut()
         bench.sleep.seconds = 300
-        model.scenePhaseChanged(.active)
+        model.appPhaseChanged(.active)
         XCTAssertEqual(pair.status, .ended(reason: "resume_expired"))
         await bench.pass(1)
         await settle()
         XCTAssertEqual(exchange.heard("RESUME").count, 0)
+    }
+
+    @Observable
+    final class WindowPhase { var value = ScenePhase.active }
+
+    /// A window as `BookqApp` makes them, told of its own phase.
+    private struct AppWindow: View {
+        let phase: WindowPhase
+        let model: AppModel
+
+        var body: some View {
+            RootView()
+                .environmentObject(model)
+                .environmentObject(model.progress)
+                .environment(model.offline)
+                .environmentObject(model.visibility)
+                .environmentObject(model.search)
+                .environmentObject(model.pair)
+                .environmentObject(model.external)
+                .environmentObject(model.online)
+                .environment(\.scenePhase, phase.value)
+        }
+    }
+
+    /// Two windows on an iPad. Whoever puts one away still reads in the
+    /// other.
+    func testPuttingOneOfTwoWindowsAwayIsNotLeaving() async throws {
+        for role in [PairRole.leader, .follower] {
+            await startOver()
+            try await bench.startReading(as: role)
+            let scene = try XCTUnwrap(UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }.first)
+            let phases = [WindowPhase(), WindowPhase()]
+            let windows = phases.map { phase in
+                let window = UIWindow(windowScene: scene)
+                window.rootViewController = UIHostingController(
+                    rootView: AppWindow(phase: phase, model: model))
+                window.isHidden = false
+                return window
+            }
+            defer { windows.forEach { $0.isHidden = true } }
+            await settle()
+
+            phases[0].value = .background
+            await settle()
+            XCTAssertEqual(exchange.activities, [], "\(role)")
+            XCTAssertNil(bench.savedSeat?.lostAt, "\(role)")
+            await bench.cut()
+            await bench.pass(1)
+            try await bench.acceptResume()
+            let isLive = await eventually { self.pair.isLive }
+            XCTAssertTrue(isLive, "\(role)")
+            await settle()
+            XCTAssertEqual(exchange.heard("RESUME").count, 1, "\(role)")
+            XCTAssertEqual(exchange.activities, [], "\(role)")
+
+            // The other one as well: now the app is away.
+            phases[1].value = .background
+            model.appPhaseChanged(.background)
+            let isSaid = await eventually { self.exchange.activities == ["suspended"] }
+            XCTAssertTrue(isSaid, "\(role)")
+            await bench.cut()
+            let lines = exchange.lines.count
+            await bench.pass(100)
+            XCTAssertEqual(exchange.lines.count, lines, "\(role): not while away")
+
+            // One comes back, and with it the app.
+            let renewals = Self.renewals
+            phases[0].value = .active
+            model.appPhaseChanged(.active)
+            try await bench.acceptResume()
+            let isBack = await eventually { self.pair.isLive }
+            XCTAssertTrue(isBack, "\(role)")
+            await settle()
+            XCTAssertEqual(exchange.heard("RESUME").count, 2, "\(role)")
+            XCTAssertEqual(exchange.activities, ["suspended"], "\(role)")
+            XCTAssertGreaterThan(Self.renewals, renewals, "\(role): the window was not heard")
+        }
+    }
+
+    /// Each window that comes to the front has the sign-in renewed.
+    private static var renewals: Int {
+        StubURLProtocol.requests.filter { $0.request.url?.path == "/api/v1/auth/token" }.count
     }
 
     /// The seat is saved with the time its 300 s count from, and with none
@@ -568,9 +651,9 @@ final class PairReconnectTests: XCTestCase {
         XCTAssertNil(bench.savedSeat?.lostAt)
 
         await bench.passOnLine(5)
-        model.scenePhaseChanged(.background)
+        model.appPhaseChanged(.background)
         XCTAssertEqual(try XCTUnwrap(bench.savedSeat?.lostAt), 5, accuracy: 0.01)
-        model.scenePhaseChanged(.active)
+        model.appPhaseChanged(.active)
         XCTAssertNotNil(bench.savedSeat)
         XCTAssertNil(bench.savedSeat?.lostAt, "back on screen")
 
@@ -704,7 +787,7 @@ final class PairReconnectTests: XCTestCase {
             await startOver()
             try await bench.startReading(as: .follower)
             await launchWithoutTheServer()
-            model.scenePhaseChanged(.background)
+            model.appPhaseChanged(.background)
             exchange.isDown = false
             let lines = exchange.lines.count
             theServerIsBack()
@@ -713,7 +796,7 @@ final class PairReconnectTests: XCTestCase {
             XCTAssertEqual(exchange.lines.count, lines, "too late \(isTooLate)")
             XCTAssertNotNil(bench.savedSeat, "too late \(isTooLate)")
 
-            model.scenePhaseChanged(.active)
+            model.appPhaseChanged(.active)
             if isTooLate {
                 await bench.pass(1)
                 await settle()

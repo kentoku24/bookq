@@ -312,8 +312,20 @@ final class KeepingAppTests: XCTestCase {
         XCTAssertEqual(exchange.lines.count, lines, "nobody reads")
         XCTAssertNotNil(bench.savedSeat)
 
+        // With a window, but behind the screen.
+        bench.model.appPhaseChanged(.background)
+        await settle()
+        XCTAssertEqual(exchange.lines.count, lines, "nobody reads")
+        // The server is asked a moment before the app is in front.
+        let probes = StubURLProtocol.hits(path: "api/v1/version")
+        bench.model.appPhaseChanged(.inactive)
+        let isAsked = await eventually { StubURLProtocol.hits(path: "api/v1/version") > probes }
+        XCTAssertTrue(isAsked)
+        await settle()
+        XCTAssertEqual(exchange.lines.count, lines, "not in front yet")
+        XCTAssertNotNil(bench.savedSeat)
+
         bench.model.appPhaseChanged(.active)
-        bench.model.scenePhaseChanged(.active)
         try await bench.acceptResume()
         let isBack = await eventually { bench.pair.projection?.ref?.name == "p1.png" }
         XCTAssertTrue(isBack)

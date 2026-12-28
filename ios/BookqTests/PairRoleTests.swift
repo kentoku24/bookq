@@ -87,8 +87,8 @@ final class PairRoleTests: XCTestCase {
         XCTAssertFalse(model.showsPairedReader)
 
         // Away and back while choosing.
-        model.scenePhaseChanged(.background)
-        model.scenePhaseChanged(.active)
+        model.appPhaseChanged(.background)
+        model.appPhaseChanged(.active)
         let isSaidAgain = await eventually { self.exchange.activities.count == 4 }
         XCTAssertTrue(isSaidAgain)
         XCTAssertEqual(Array(exchange.activities.dropFirst()),
@@ -145,8 +145,8 @@ final class PairRoleTests: XCTestCase {
         XCTAssertFalse(pair.isBrowsing)
         XCTAssertTrue(model.showsPairedReader)
 
-        model.scenePhaseChanged(.background)
-        model.scenePhaseChanged(.active)
+        model.appPhaseChanged(.background)
+        model.appPhaseChanged(.active)
         let isBack = await eventually { self.exchange.activities.count == 4 }
         XCTAssertTrue(isBack)
         await settle()

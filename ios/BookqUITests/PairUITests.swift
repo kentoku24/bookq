@@ -175,6 +175,13 @@ final class PairUITests: XCTestCase {
         }
         expectPage(1)
 
+        // The leader leaves the app, and comes back.
+        XCUIDevice.shared.press(.home)
+        try otherDevice("the leader is away") { try await $0.reaches("paused") }
+        app.activate()
+        expectPage(1)
+        try otherDevice("the leader reads on") { try await $0.reaches("reading") }
+
         app.terminate()
         UITestSupport.launch(app, reset: false)
         expectPage(1, within: 30)

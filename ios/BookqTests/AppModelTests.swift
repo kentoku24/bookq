@@ -263,11 +263,20 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(model.openReader, .solo(path: "Series/vol1", fromStart: false))
     }
 
-    /// The 同期中 banner re-entry uses an epoch no snapshot can carry.
-    func testReenterPairedReaderClearsSuppression() {
-        let model = AppModel()
+    /// The shared reader that was closed by hand stays away until the shelf's
+    /// pair row is tapped.
+    func testReenterPairedReaderClearsSuppression() async throws {
+        PairBench.stubHTTP()
+        let bench = await PairBench.open()
+        defer { bench.tearDown() }
+        try await bench.startReading(as: .follower)
+        let model = bench.model
+        model.suppressPairedReader()
+        XCTAssertEqual(model.pair.closedMark?.workEpoch, 1)
+        XCTAssertFalse(model.showsPairedReader)
         model.reenterPairedReader()
-        XCTAssertEqual(model.pairSuppressedEpoch, -1)
+        XCTAssertNil(model.pair.closedMark)
+        XCTAssertTrue(model.showsPairedReader)
     }
 
     // MARK: - Order and readings of the shelf
