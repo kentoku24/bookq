@@ -473,12 +473,15 @@ extension Courier: OfflineStoreCarrier {
 
     func downloadStopped(_ path: String) { settle(path) }
 
-    func downloadEnded(_ path: String, hasFailed: Bool) {
-        if !hasFailed {
+    func downloadEnded(_ path: String, failure: (any Error)?) {
+        if let failure {
+            // It was taken up again, and the server is there and refuses. When
+            // nobody answered, the app can be online still: it hears of that
+            // on its own way.
+            if isOnScreen, deps.isOnline(), resumes[path] != nil,
+               !BookqAPI.saysUnreachable(failure) { giveUp(path) }
+        } else {
             settle(path)
-        } else if isOnScreen, deps.isOnline(), resumes[path] != nil {
-            // It was taken up again, and the server is there and refuses.
-            giveUp(path)
         }
         resumeDownloads()
     }

@@ -662,6 +662,9 @@ final class ReaderSession {
     /// downloaded names stood in after the listing failed or timed out).
     private func listing(forLeaf leaf: String,
                          api: BookqAPI) async throws -> (ImagesResponse, fromServer: Bool) {
+        // Behind the screen the caps below would run out without a question
+        // asked, and the saved pages of half a chapter pass for all of it.
+        try await api.mayAsk()
         let downloaded = deps.offline.downloadedNames(leaf: leaf)
         // The short cap holds only when the saved pages are the whole
         // chapter, or the device is offline. A partial download opened
@@ -1550,6 +1553,7 @@ final class ReaderSession {
         keepStripDepth()
         scheduleSave()
         prefetchAround()
+        leaveFarVolumes()
         publishExternal()
         // Entering a chapter asks for the next one's page sizes.
         requestPageSizes()
@@ -1574,6 +1578,19 @@ final class ReaderSession {
         })
         followChapter()
         preparePreviews()
+    }
+
+    /// A chapter is being read for as long as its pages are among those a
+    /// turn from here would prefetch, whichever way it goes. The device may
+    /// need the room of the others. Not while offline: nothing could come in
+    /// their place, and turned back to they could not be read.
+    private func leaveFarVolumes() {
+        guard let work, deps.offline.onlineProvider() else { return }
+        volumes.leave {
+            [PrefetchPlan.Heading.forward, .backward].flatMap {
+                PrefetchPlan.pages(around: currentSpread, in: work, heading: $0)
+            }.compactMap { work.images[safe: $0]?.folder }
+        }
     }
 
     /// The previews of the pages around this one, also those let go of
