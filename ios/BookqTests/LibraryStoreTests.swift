@@ -556,6 +556,25 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertFalse(s.canOffer("Other"), "offline, not on the device")
         s.offline?.testPut(leafRec("Other"))
         XCTAssertTrue(s.canOffer("Other"), "offline, downloaded")
+
+        let damaged: [String: Any] = ["name": "Other", "type": "folder", "archive": true,
+                                      "children": [Any]()]
+        let tree = StubURLProtocol.json(["kind": "tree", "nodes": [damaged, book("Long")],
+                                         "generation": 4])
+        let works = StubURLProtocol.json(["works": [["id": "w", "title": "W", "books": [
+            ["path": "Other", "label": "Other", "kind": "volume", "pages": 0],
+        ]]]])
+        let none = StubURLProtocol.json([:], status: 404)
+        StubURLProtocol.handler = {
+            ["/api/v1/tree": tree, "/api/v1/works": works][$0.url!.path] ?? none
+        }
+        online.reportSuccess()
+        await s.load(force: true)
+        await s.brokenCheck.running?.value
+        XCTAssertTrue(s.canOffer("Other"), "damaged, downloaded")
+        s.offline = offlineStore()
+        XCTAssertFalse(s.canOffer("Other"), "damaged")
+        XCTAssertTrue(s.canOffer("Long"))
     }
 
     // MARK: - Reader presentation pauses the poll (spec 7.1)

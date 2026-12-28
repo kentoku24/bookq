@@ -84,12 +84,14 @@ struct ReaderOfferChecks: ViewModifier {
             .onChange(of: visibility.status) { session.recheckOffers() }
             .onChange(of: online.state) { session.recheckOffers() }
             .onChange(of: offline.recordsRevision) { session.recheckOffers() }
-            .onReceive(treeChanges) { session.recheckOffers() }
+            .onReceive(libraryChanges) { session.recheckOffers() }
     }
 
-    /// A turn later: `$tree` speaks before the store holds the new tree.
-    private var treeChanges: AnyPublisher<Void, Never> {
+    /// Another tree, or volumes found to be damaged. A turn later: the store
+    /// speaks before it holds what is new.
+    private var libraryChanges: AnyPublisher<Void, Never> {
         guard let library else { return Empty().eraseToAnyPublisher() }
-        return library.$tree.map { _ in }.receive(on: DispatchQueue.main).eraseToAnyPublisher()
+        return library.$tree.map { _ in }.merge(with: library.objectWillChange)
+            .receive(on: DispatchQueue.main).eraseToAnyPublisher()
     }
 }

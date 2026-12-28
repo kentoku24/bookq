@@ -659,7 +659,8 @@ final class ReaderSession {
     }
 
     /// The leaf's listing, and whether the server sent it (false: the
-    /// downloaded names stood in after the listing failed or timed out).
+    /// downloaded names stood in after the listing failed, timed out or came
+    /// without a page).
     private func listing(forLeaf leaf: String,
                          api: BookqAPI) async throws -> (ImagesResponse, fromServer: Bool) {
         // Behind the screen the caps below would run out without a question
@@ -678,10 +679,17 @@ final class ReaderSession {
             : (deps.offline.isFullyDownloaded(leaf: leaf) || !deps.offline.onlineProvider())
                 ? Self.offlineListingCap : Self.partialListingCap
         do {
-            if let cap {
-                return (try await Self.cappedListing(leaf, api: api, cap: cap), true)
+            let listing = if let cap {
+                try await Self.cappedListing(leaf, api: api, cap: cap)
+            } else {
+                try await api.imageListing(folder: leaf)
             }
-            return (try await api.imageListing(folder: leaf), true)
+            // The server lists a damaged file without pages; those that are
+            // here can still be read.
+            if listing.images.isEmpty, let names = deps.offline.downloadedNames(leaf: leaf) {
+                return (ImagesResponse(folder: leaf, images: names, sizes: nil), false)
+            }
+            return (listing, true)
         } catch {
             // Re-read: a download may have completed while we waited.
             if let names = deps.offline.downloadedNames(leaf: leaf) ?? downloaded {

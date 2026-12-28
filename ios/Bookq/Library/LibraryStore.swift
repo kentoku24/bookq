@@ -449,19 +449,34 @@ final class LibraryStore: ObservableObject {
 
     private(set) lazy var brokenCheck = BrokenVolumeCheck(
         api: api,
-        // What is on the device can be read whatever happened to the file.
-        candidates: { [weak self] in
-            guard let self else { return [] }
-            return BrokenVolumes.candidates(in: self.tree).filter { !self.subtreeHasDownload($0) }
-        },
+        // Also those the device has a copy of (`isBroken`): it can go at any
+        // time, and then the answer has to be there.
+        candidates: { [weak self] in BrokenVolumes.candidates(in: self?.tree ?? []) },
         showAll: { [weak self] in self?.visibility?.showAll ?? false },
         isHidden: { [weak self] in self?.visibility?.guardPath($0) == .hidden },
         willChange: { [weak self] in self?.objectWillChange.send() })
 
     /// The server says that the file of `path` is damaged. True also for a
     /// folder inside a damaged archive, which the tree no longer has.
+    func isDamaged(_ path: String) -> Bool { brokenCheck.volume(of: path) != nil }
+
+    /// `path` cannot be opened: its file is damaged, and the device has no
+    /// copy to read instead. Pages the user downloaded are one, however many
+    /// there are; of a volume the app keeps by itself it takes every page.
     func isBroken(_ path: String) -> Bool {
-        brokenCheck.volume(of: path).map { !subtreeHasDownload($0) } ?? false
+        guard let volume = brokenCheck.volume(of: path) else { return false }
+        guard let offline else { return true }
+        return !offline.isFullyDownloaded(leaf: path) && !offline.records.contains {
+            !$0.value.isAutomatic && $0.value.cachedCount > 0
+                && ServerPath.isSameOrDescendant($0.key, of: volume)
+        }
+    }
+
+    /// A tap on the folder `node` at `path` opens the reader, not its level.
+    /// So it does for a volume that lost its pages on the server while the
+    /// device still has some: its level would be empty.
+    func opensReader(_ path: String, _ node: TreeNode) -> Bool {
+        !BrowseModel.drillsDown(node) || (BrokenVolumes.isCandidate(node) && readable(path))
     }
 
     // MARK: - Offline predicates (spec §6 — web app.js parity)
@@ -752,7 +767,8 @@ final class LibraryStore: ObservableObject {
     /// or the one to go back to: it is listed, still in the tree, and its
     /// pages can be had.
     func canOffer(_ path: String) -> Bool {
-        isListed(path) && node(at: path) != nil && (!offlineMode || workReadable(path))
+        isListed(path) && node(at: path) != nil && !isBroken(path)
+            && (!offlineMode || workReadable(path))
     }
 
     /// Downloads that write into `key`'s records: the path itself, an

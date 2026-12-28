@@ -14,12 +14,16 @@ public enum BrokenVolumes {
         func walk(_ nodes: [TreeNode], _ parent: String) {
             for node in nodes where node.isFolder {
                 let path = BrowseModel.fullPath(parent, node.name)
-                let children = node.children ?? []
-                if children.isEmpty, node.archive == true || node.pdf == true { out.append(path) }
-                walk(children, path)
+                if isCandidate(node) { out.append(path) }
+                walk(node.children ?? [], path)
             }
         }
         walk(roots, "")
         return out
+    }
+
+    /// `node` is an archive or a PDF the tree lists without a single page.
+    public static func isCandidate(_ node: TreeNode) -> Bool {
+        (node.children ?? []).isEmpty && (node.archive == true || node.pdf == true)
     }
 }

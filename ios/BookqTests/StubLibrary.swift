@@ -3,7 +3,8 @@ import Foundation
 @testable import Bookq
 
 /// A stubbed server with a library of archives, for the volumes that cannot
-/// be opened: what its tree, its list of works and `/api/v1/book` say.
+/// be opened: what its tree, its listings, its list of works and
+/// `/api/v1/book` say.
 struct StubLibrary: Sendable {
     /// The archives in the tree and their page counts, "folder/name.zip",
     /// in tree order.
@@ -37,11 +38,18 @@ struct StubLibrary: Sendable {
         }
     }
 
-    private func answer(_ request: URLRequest) -> StubURLProtocol.Response {
+    func answer(_ request: URLRequest) -> StubURLProtocol.Response {
         let query = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems
         switch request.url?.path {
         case "/api/v1/tree":
             return StubURLProtocol.json(["kind": "tree", "generation": 1, "nodes": nodes])
+        case "/api/v1/images":
+            // A damaged file is no error here: its listing is empty.
+            let path = query?.first { $0.name == "folder" }?.value ?? ""
+            guard let volume = tree.first(where: { $0.path == path }) else {
+                return StubURLProtocol.Response(status: 404, body: Data())
+            }
+            return StubURLProtocol.json(["folder": path, "images": Self.names(volume.pages)])
         case "/api/v1/works":
             guard worksStatus == 200 else {
                 return StubURLProtocol.Response(status: worksStatus, body: Data())
@@ -55,6 +63,8 @@ struct StubLibrary: Sendable {
         }
     }
 
+    static func names(_ pages: Int) -> [String] { (0..<pages).map { "p\($0).jpg" } }
+
     private var nodes: [[String: Any]] {
         var folders: [String] = []
         for volume in tree where !folders.contains(ServerPath.parent(of: volume.path)) {
@@ -64,7 +74,7 @@ struct StubLibrary: Sendable {
             let volumes = tree.filter { ServerPath.parent(of: $0.path) == folder }
             return ["name": folder, "type": "folder", "children": volumes.map { volume in
                 ["name": ServerPath.components(volume.path).last!, "type": "folder", "archive": true,
-                 "children": (0..<volume.pages).map { ["name": "p\($0).jpg", "type": "image"] }]
+                 "children": Self.names(volume.pages).map { ["name": $0, "type": "image"] }]
                     as [String: Any]
             }]
         }
