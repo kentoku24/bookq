@@ -439,6 +439,69 @@ final class ReaderPairingTests: XCTestCase {
         XCTAssertEqual(further, [3, 4])
     }
 
+    /// To the reader a turn that only a regrouping carried out was one: news
+    /// from another device takes nobody away any more, and the way back goes
+    /// with a turn forward. Where nothing new came up, nobody has read on.
+    func testATurnThatTheRegroupingMadeIsReadingOn() async throws {
+        let server = PreviewServer([.init("Book", pages: 8)])
+        server.start()
+        withoutFacts()
+        let app = launch(server)
+        func hear(_ page: Int) throws {
+            app.progress.mergeRemote(path: "Book", page: page, total: 8,
+                                     ts: try XCTUnwrap(app.progress.entries["Book"]?.ts) + 1)
+        }
+        /// Opens at `page`, or is led there from the first one, magnifies it,
+        /// and turns while `change` waits.
+        func turned(_ intent: TapIntent, from page: Int, isLed: Bool = false,
+                    _ change: (ReaderSession) -> Void) async throws -> ReaderSession {
+            notes.set(notes.notes.map { ($0.key, nil) })
+            app.progress.record(path: "Book", page: isLed ? 0 : page, total: 8)
+            let engine = Engine()
+            let session = await open("Book", in: app, engine: engine)
+            if isLed { try hear(page) }
+            XCTAssertEqual(session.currentIdx, page)
+            XCTAssertEqual(session.wayBack != nil, isLed)
+            engine.isMoving = true
+            change(session)
+            XCTAssertTrue(session.isLayoutWaiting)
+            session.turn(intent)
+            return session
+        }
+        func pinning(_ page: String) -> (ReaderSession) -> Void {
+            { _ in self.pin(["Book/\(page)": .together]) }
+        }
+
+        let strip: (ReaderSession) -> Void = { $0.pageDidLoad(3, aspectRatio: 0.07) }
+        for (intent, page, change, face) in [(TapIntent.next, 3, pinning("p03"), [3, 4]),
+                                             (.previous, 2, pinning("p01"), [1, 2]),
+                                             (.next, 3, strip, [3])] {
+            let session = try await turned(intent, from: page, change)
+            XCTAssertEqual(current(session), face)
+            try hear(6)
+            XCTAssertEqual(current(session), face, "taken away")
+            XCTAssertEqual(session.elsewhere?.place.page, 6, "\(face)")
+            session.close()
+        }
+        // There is nothing before the first page.
+        let still = try await turned(.previous, from: 0, pinning("p03"))
+        XCTAssertEqual(current(still), [0])
+        try hear(6)
+        XCTAssertEqual(still.currentIdx, 6)
+        XCTAssertNil(still.elsewhere)
+        still.close()
+
+        for (intent, page, change, face, isLeft) in [
+            (TapIntent.next, 3, pinning("p03"), [3, 4], false),
+            (.previous, 2, pinning("p01"), [1, 2], true), (.next, 3, strip, [3], true),
+        ] {
+            let session = try await turned(intent, from: page, isLed: true, change)
+            XCTAssertEqual(current(session), face)
+            XCTAssertEqual(session.wayBack != nil, isLeft, "\(face)")
+            session.close()
+        }
+    }
+
     /// How deep a long page was read is kept while other pages pair up anew,
     /// also one that was left in a turn that has not landed yet. Once the new
     /// pairs are on screen, that turn is over.
