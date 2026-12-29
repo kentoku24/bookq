@@ -22,7 +22,7 @@ use axum::response::Response;
 use serde_json::{json, Value};
 use tokio::sync::{Notify, Semaphore};
 
-use crate::folders::{ensure_tree_and_index_wait, CacheData};
+use crate::folders::{ensure_tree_and_index_wait, CacheData, IndexState};
 use crate::pages::{self, Facts, Measured};
 use crate::thumbs::sha1hex;
 use crate::works::{self, Book, Work};
@@ -59,6 +59,8 @@ struct Shelf {
     folders: HashMap<String, bool>,
     /// What could not be read when the index was made.
     unread: HashSet<PathBuf>,
+    /// Whether the library was there. If not, nothing is known of the age of its files.
+    is_whole: bool,
 }
 
 /// What is known of a page once somebody has looked at it.
@@ -199,6 +201,7 @@ fn page_version(library: &Path, part: &str, name: &str) -> String {
 
 impl Shelf {
     fn build(library: &Path, data: &CacheData) -> Self {
+        let was_there = is_there(library);
         let unread: HashSet<PathBuf> = data.unread.iter().cloned().collect();
         let works = works::resolve(&data.fs, &data.tree, |path| {
             let file = library.join(path);
@@ -268,6 +271,7 @@ impl Shelf {
             book_at,
             folders,
             unread,
+            is_whole: was_there && is_there(library),
         }
     }
 
@@ -381,9 +385,13 @@ impl Books {
         .await
         .ok()
         .flatten()?;
-        if let Some((of, shelf)) = &*self.shelf.lock().unwrap() {
-            if Arc::ptr_eq(of, &data) {
-                return Some(shelf.clone());
+        let kept = self.shelf.lock().unwrap().clone();
+        if let Some((_, shelf)) = kept.filter(|(of, _)| Arc::ptr_eq(of, &data)) {
+            // The index stays the same when the library is back.
+            let library = st.library.clone();
+            let is_back = move || is_there(&library);
+            if shelf.is_whole || !tokio::task::spawn_blocking(is_back).await.ok()? {
+                return Some(shelf);
             }
         }
         let library = st.library.clone();
@@ -401,6 +409,15 @@ fn unavailable(what: &str) -> Response {
     res.headers_mut()
         .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
     res
+}
+
+/// The answer for what is in a file that could not be read for the index. Its
+/// chapters are not known before that is made again, and a place in it goes by them.
+fn unread(index: &Arc<IndexState>, library: &Path, file: &Path) -> Response {
+    if !serve::is_closed(file) {
+        index.schedule_refresh(library);
+    }
+    unavailable("a chapter cannot be read just now")
 }
 
 /// 200 with a strong tag over the body, or 304.
@@ -524,10 +541,17 @@ async fn asked(st: &AppState, req: Request<Body>) -> Result<Asked, Response> {
     let Some(shelf) = st.books.shelf(st).await else {
         return Err(unavailable("library tree unavailable"));
     };
-    let Some(&at) = shelf.book_at.get(&path) else {
-        return Err(state::detail(StatusCode::NOT_FOUND, "no such book"));
-    };
     let library = st.library.clone();
+    let Some(&at) = shelf.book_at.get(&path) else {
+        // What is in a file is not listed while that cannot be read.
+        let mut around = on_the_way(&path).map(|p| library.join(p));
+        let Some(file) = around.find(|p| shelf.unread.contains(p)) else {
+            return Err(state::detail(StatusCode::NOT_FOUND, "no such book"));
+        };
+        let index = st.index.clone();
+        let refused = tokio::task::spawn_blocking(move || unread(&index, &library, &file)).await;
+        return Err(refused.unwrap_or_else(|_| unavailable("library tree unavailable")));
+    };
     let (index, list_from) = (st.index.clone(), shelf.clone());
     let listed = tokio::task::spawn_blocking(move || {
         let mut refs = Vec::new();
@@ -537,12 +561,7 @@ async fn asked(st: &AppState, req: Request<Body>) -> Result<Asked, Response> {
         for part in parts {
             let file = library.join(&part.path);
             if part.pages == 0 && list_from.unread.contains(&file) {
-                // Its chapters are not known before the index is made again, and a place
-                // in it goes by them.
-                if !serve::is_closed(&file) {
-                    index.schedule_refresh(&library);
-                }
-                return Err(unavailable("a chapter cannot be read just now"));
+                return Err(unread(&index, &library, &file));
             }
             let ask = || serve::page_names(&library, &part.path);
             let mut names = ask();
@@ -2152,6 +2171,184 @@ mod tests {
         std::fs::rename(&away, &st.library).unwrap();
         assert_eq!(listed(&st, "").await, shelf);
         opened(&st, "潮風/第1巻").await;
+    }
+
+    /// Asks until the shelf is `shelf`: an index is made while others read.
+    async fn shelf_becomes(st: &AppState, shelf: &[Value]) {
+        for _ in 0..500 {
+            if listed(st, "").await == shelf {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(listed(st, "").await, shelf);
+    }
+
+    #[tokio::test]
+    async fn a_library_that_is_away_does_not_empty_the_shelf() {
+        let st = server(&[("潮風/第1巻", 2), ("坂", 2)]);
+        let volume = "森 第1巻.zip";
+        let page = [("1.png", small_page())];
+        crate::thumbs::tests::write_zip(&st.library.join(volume), &page);
+        std::fs::write(st.library.join("谷.zip"), "").unwrap();
+        let shelf = listed(&st, "").await;
+        assert_eq!(shelf.len(), 4);
+        let away = st.library.with_extension("away");
+        // What an indexer or somebody else leaves in the folder is no book.
+        let leaves = |with: &[&str]| {
+            std::fs::rename(&st.library, &away).unwrap();
+            std::fs::create_dir(&st.library).unwrap();
+            for name in with {
+                std::fs::write(st.library.join(name), "").unwrap();
+            }
+        };
+        let returns = || {
+            std::fs::remove_dir_all(&st.library).unwrap();
+            std::fs::rename(&away, &st.library).unwrap();
+        };
+        // The drive is failing: first one file cannot be read, then nothing is left.
+        tree::invalidate_archive_listing(&st.library.join(volume));
+        if !close(&st.library.join(volume)) {
+            return;
+        }
+        crate::folders::force_rebuild_detailed(&st.index, &st.library).await;
+        let without = listed(&st, "").await;
+        assert_eq!(without.len(), 4);
+        for left in [&[][..], &["@eaDir", "README.txt"]] {
+            leaves(left);
+            for _ in 0..3 {
+                get(&st, "book", volume, 0).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert_eq!(listed(&st, "").await, without);
+            }
+            returns();
+        }
+        open(&st.library.join(volume));
+        shelf_becomes(&st, &shelf).await;
+
+        // It is away when the server starts. How old a file is cannot be told then.
+        crate::folders::restart(&st.index).await;
+        leaves(&[]);
+        let volumes = |shelf: &[Value]| -> Vec<(Value, Value)> {
+            let books = shelf.iter().flat_map(|w| w["books"].as_array().unwrap());
+            books
+                .map(|b| (b["path"].clone(), b["pages"].clone()))
+                .collect()
+        };
+        let known: Vec<_> = volumes(&shelf).into_iter().filter(|v| v.1 != 0).collect();
+        for _ in 0..3 {
+            assert_eq!(volumes(&listed(&st, "").await), known);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        returns();
+        shelf_becomes(&st, &shelf).await;
+
+        // Whoever has it looked through meanwhile is told what is there.
+        for path in [None, Some("潮風/第1巻")] {
+            leaves(&[]);
+            crate::folders::force_rebuild_detailed(&st.index, &st.library).await;
+            if let Some(path) = path {
+                crate::folders::refresh_path(&st.index, &st.library, path).await;
+            }
+            for _ in 0..2 {
+                assert!(listed(&st, "").await.is_empty());
+                // Also when it starts again meanwhile.
+                crate::folders::restart(&st.index).await;
+            }
+            returns();
+            shelf_becomes(&st, &shelf).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_closed_archive_that_is_deleted_is_gone() {
+        for others in [&[][..], &[("潮風/第1巻", 2)]] {
+            let st = server(others);
+            std::fs::create_dir_all(&st.library).unwrap();
+            let archive = "坂.zip";
+            let pages = ["第1巻/1.png", "第2巻/1.png"].map(|n| (n, small_page()));
+            crate::thumbs::tests::write_zip(&st.library.join(archive), &pages);
+            if !close(&st.library.join(archive)) {
+                return;
+            }
+            assert_eq!(listed(&st, "").await.len(), others.len() + 1);
+            for path in [archive, "坂.zip/第2巻"] {
+                let (status, _) = get(&st, "book", path, 0).await;
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+            }
+            std::fs::remove_file(st.library.join(archive)).unwrap();
+            crate::folders::refresh_path(&st.index, &st.library, archive).await;
+            for path in [archive, "坂.zip/第2巻"] {
+                let (status, _) = get(&st, "book", path, 0).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+            }
+            assert_eq!(listed(&st, "").await.len(), others.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn what_cannot_be_read_is_known_after_a_restart() {
+        let st = server(&[("潮風/第1巻", 2)]);
+        let alone = "短編.zip";
+        let page = [("1.png", small_page())];
+        crate::thumbs::tests::write_zip(&st.library.join(alone), &page);
+        listed(&st, "").await;
+        tree::invalidate_archive_listing(&st.library.join(alone));
+        if !close(&st.library.join(alone)) {
+            return;
+        }
+        crate::folders::force_rebuild_detailed(&st.index, &st.library).await;
+        let shelf = listed(&st, "").await;
+        assert_eq!(shelf.len(), 2);
+        for what in ["works", "book"] {
+            // The first who asks gets what was saved.
+            crate::folders::restart(&st.index).await;
+            if what == "works" {
+                assert_eq!(listed(&st, "").await, shelf);
+            } else {
+                let (status, _) = get(&st, what, alone, 0).await;
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_volume_in_an_archive_that_cannot_be_read_is_waited_for() {
+        let st = server(&[("潮風/第1巻", 2)]);
+        let archive = "坂.zip";
+        let pages = ["第1巻/1.png", "第2巻/1.png"].map(|n| (n, small_page()));
+        crate::thumbs::tests::write_zip(&st.library.join(archive), &pages);
+        let shelf = listed(&st, "").await;
+        let volume = "坂.zip/第2巻";
+        let book = opened(&st, volume).await;
+        tree::invalidate_archive_listing(&st.library.join(archive));
+        if !close(&st.library.join(archive)) {
+            return;
+        }
+        crate::folders::force_rebuild_detailed(&st.index, &st.library).await;
+        for what in ["book", "book-previews"] {
+            let (status, _) = get(&st, what, volume, 0).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{what}");
+            for other in ["坂.zip2/第2巻", "坂", "潮風/第2巻"] {
+                let (status, _) = get(&st, what, other, 0).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{what} {other}");
+            }
+        }
+        open(&st.library.join(archive));
+        // Asking for it is enough to have it back.
+        let mut status = StatusCode::SERVICE_UNAVAILABLE;
+        for _ in 0..500 {
+            status = get(&st, "book", volume, 20_000).await.0;
+            if status != StatusCode::SERVICE_UNAVAILABLE {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(opened(&st, volume).await, book);
+        assert_eq!(listed(&st, "").await, shelf);
+        let (status, _) = get(&st, "book", "坂.zip/第3巻", 0).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     /// `潮風` in Shift JIS, which nothing in the archive says, was read as this.
