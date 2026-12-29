@@ -36,6 +36,10 @@ final class SpreadView: UIView {
     private var style = Style(horizontalInset: 0, frameColor: UIColor(white: 0.12, alpha: 1),
                               displayScale: 1)
     private var pageViews: [PageImageView] = []
+    /// Made already, for a spread of more pages than this one.
+    private var sparePageViews: [PageImageView] = []
+    /// Every one there is, in use or not.
+    var allPageViews: [PageImageView] { pageViews + sparePageViews }
     private(set) var stripView: LongStripView?
 
     override init(frame: CGRect) {
@@ -48,6 +52,11 @@ final class SpreadView: UIView {
     required init?(coder: NSCoder) {
         super.init(coder: coder)
         backgroundColor = .clear
+    }
+
+    /// Has the views at hand that `configure` needs for `pages`.
+    func makeReady(forPages pages: Int) {
+        while allPageViews.count < pages { sparePageViews.append(PageImageView()) }
     }
 
     /// Show `content`. Re-configuring the same spread keeps the page views
@@ -71,7 +80,7 @@ final class SpreadView: UIView {
         self.style = style
         let shown = content.strip == nil ? pages.count : 0
         while pageViews.count < shown {
-            let view = PageImageView()
+            let view = sparePageViews.popLast() ?? PageImageView()
             pageViews.append(view)
             addSubview(view)
         }
@@ -79,6 +88,7 @@ final class SpreadView: UIView {
             let view = pageViews.removeLast()
             view.prepareForReuse()
             view.removeFromSuperview()
+            sparePageViews.append(view)
         }
         for (i, view) in pageViews.enumerated() {
             let page = pages[i]

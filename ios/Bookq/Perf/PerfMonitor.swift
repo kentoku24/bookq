@@ -109,7 +109,8 @@ final class PerfMonitor {
 
     private var displayLink: CADisplayLink?
     private var observers: [NSObjectProtocol] = []
-    private var hud: PerfHUD?
+    /// Set by `start`, or by a test.
+    var hud: PerfHUD?
     private var lastHUD: CFTimeInterval = 0
     private var lastLog: CFTimeInterval = 0
     private var hudRevision = -1
@@ -248,7 +249,8 @@ final class PerfMonitor {
     /// One display-link callback: judge the frame, close the spans that
     /// became ready before it (they are shown with this frame — at
     /// `targetTimestamp`, or the next refresh after now when the callback
-    /// is late), and refresh the HUD and the log now and then.
+    /// is late), and refresh the HUD and the log now and then — the HUD not
+    /// while a page slides: drawing it would cost the frames being counted.
     func tick(timestamp: CFTimeInterval, targetTimestamp: CFTimeInterval) {
         if let frame = detector.observe(timestamp: timestamp, targetTimestamp: targetTimestamp) {
             frameInterval = frame.expected
@@ -261,7 +263,7 @@ final class PerfMonitor {
         finish(recorder.frame(start: timestamp,
                               presentedAt: Self.presentation(timestamp: timestamp,
                                                              targetTimestamp: targetTimestamp)))
-        if let hud, timestamp - lastHUD >= Self.hudInterval {
+        if let hud, !stripMoving, timestamp - lastHUD >= Self.hudInterval {
             lastHUD = timestamp
             if recorder.revision != hudRevision || !hud.isShowing {
                 hudRevision = recorder.revision

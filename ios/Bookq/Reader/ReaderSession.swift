@@ -28,6 +28,9 @@ protocol ReaderEngine: AnyObject {
     /// A finger, a turn or a zoom has the strip of spreads: regrouping it
     /// now would tear it away. A settle follows (`engineDidSettle`).
     var isMoving: Bool { get }
+    /// Something slides before the reader's eyes, and every frame counts. A
+    /// zoomed page does not, unless it is pushed about.
+    var isSliding: Bool { get }
     /// A finger has the strip of spreads, and may still take it back.
     var isStripHeld: Bool { get }
     /// A finger has the long page being read, or it glides on or slides to
@@ -49,6 +52,7 @@ protocol ReaderEngine: AnyObject {
 extension ReaderEngine {
     func scrollStrip(to offset: CGFloat, animated: Bool) {}
     var isMoving: Bool { false }
+    var isSliding: Bool { isMoving }
     var isStripHeld: Bool { false }
     var isLongStripMoving: Bool { false }
     func previewsChanged() {}
@@ -123,6 +127,9 @@ final class ReaderSession {
     /// Debounce between landing on a page and recording it — a burst of
     /// turns writes (and pushes) once.
     nonisolated static let saveDelay: Duration = .milliseconds(500)
+    /// How long a book has to lie still for the shelf under it to be brought
+    /// up to date.
+    nonisolated static let shelfDelay: Duration = .seconds(2)
     /// The chapter banner stays longer when it also says which volumes were
     /// passed over.
     nonisolated static func bannerDuration(skipping volumes: Int) -> Duration {
@@ -1549,6 +1556,9 @@ final class ReaderSession {
         regroup()
     }
 
+    /// The chapter `StripDepthStore` has no note of (`keepStripDepth`).
+    @ObservationIgnored var chapterWithoutDepth: String?
+
     // MARK: - Landing side effects
 
     /// Effects of coming to rest on the current position: save (debounced),
@@ -1568,6 +1578,26 @@ final class ReaderSession {
         publishExternal()
         // Entering a chapter asks for the next one's page sizes.
         requestPageSizes()
+    }
+
+    @ObservationIgnored private var shelfTask: Task<Void, Never>?
+
+    /// To be called with everything that leads to a save. The shelf hears
+    /// nothing of the pages read while the book covers it
+    /// (`ReadingProgressStore.isShelfCovered`). It catches up behind a page
+    /// that lies still, not only as the book is closed (`flush`): the places
+    /// there have changed by then, and the volume has come onto the device.
+    private func tellShelfAtRest() {
+        shelfTask?.cancel()
+        shelfTask = Task { [weak self] in
+            while true {
+                try? await Task.sleep(for: Self.shelfDelay)
+                guard !Task.isCancelled, let self else { return }
+                if self.engine?.isSliding == true { continue }
+                self.deps.progress.tellShelf()
+                return
+            }
+        }
     }
 
     /// A `scheduleTurnStartEffects` hop is queued.
@@ -1679,7 +1709,9 @@ final class ReaderSession {
     private func scheduleSave() {
         // Closed: `close` made the last save; a turn reaching a closing
         // reader (a key during the dismissal) must not write after it.
-        guard !closed, saveTask == nil else { return }
+        guard !closed else { return }
+        tellShelfAtRest()
+        guard saveTask == nil else { return }
         let sleep = deps.sleep
         saveTask = Task { [weak self] in
             try? await sleep(Self.saveDelay)
@@ -1987,6 +2019,9 @@ final class ReaderSession {
             saveNow()
             keepStripDepth()
         }
+        // The book is on its way back to its place there, or the app is
+        // leaving and what is still to be fetched goes by it.
+        deps.progress.tellShelf()
         deps.progress.sync?.flush()
     }
 
@@ -2003,6 +2038,7 @@ final class ReaderSession {
         closed = true
         loadGeneration += 1
         bannerTask?.cancel()
+        shelfTask?.cancel()
         news = nil
         noteChanges = nil
         display = nil

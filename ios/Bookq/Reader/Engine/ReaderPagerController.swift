@@ -83,7 +83,8 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     /// catches the strip on its way keeps this until it drags the strip.
     private var landing: Int?
     private(set) var spreadViews: [Int: SpreadView] = [:]
-    private var spreadPool: [SpreadView] = []
+    /// Not in use now. Internal for the tests, as the scroll views are.
+    private(set) var spreadPool: [SpreadView] = []
     private var frameColor = UIColor(white: 0.12, alpha: 1)
     private var isCovered = false
 
@@ -345,10 +346,12 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     }
 
     /// Not the running strip only: a regrouping also undoes a zoom.
-    var isMoving: Bool {
-        chase != nil || zoomed || zoomScrollView.isZooming
-            || pagerScrollView.isDragging || pagerScrollView.isDecelerating
-            || isLongStripMoving
+    var isMoving: Bool { isSliding || zoomed }
+
+    var isSliding: Bool {
+        chase != nil || pagerScrollView.isDragging || pagerScrollView.isDecelerating
+            || zoomScrollView.isZooming || zoomScrollView.isDragging
+            || zoomScrollView.isDecelerating || isLongStripMoving
     }
 
     /// Nothing to look at yet counts as loading: a strip that is still to be
@@ -441,6 +444,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         spreadViews.removeAll()
         reportedSpread = target
         updateVisibleSpreads()
+        fillPool()
         updateCurtains()
         updateZoomLimit()
         updateAccessibility()
@@ -629,7 +633,24 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     private func recycle(_ view: SpreadView) {
         view.prepareForReuse()
         view.removeFromSuperview()
-        if spreadPool.count < 6 { spreadPool.append(view) }
+        if spreadPool.count < Self.mostSpreads { spreadPool.append(view) }
+    }
+
+    /// As many as there are at once: between two spreads, those and two on
+    /// either side (`PagerStrip.materializedSpreads`).
+    private static let mostSpreads = 6
+
+    /// Makes the views a turn will need while the strip is built. At the first
+    /// spread only half of them are in use, and the others were made during
+    /// the first turns, out of their slides. Any of them can come to show a
+    /// pair of pages, whatever it shows now.
+    private func fillPool() {
+        while spreadViews.count + spreadPool.count < min(strip.count, Self.mostSpreads) {
+            spreadPool.append(SpreadView())
+        }
+        let pages = session.work?.pageMode == .single ? 1 : 2
+        for view in spreadViews.values { view.makeReady(forPages: pages) }
+        for view in spreadPool { view.makeReady(forPages: pages) }
     }
 
     /// The spread the reader is on or heading to.

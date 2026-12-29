@@ -294,6 +294,60 @@ final class ReaderPagerControllerTests: XCTestCase {
         }
     }
 
+    /// The first turns bring in spreads for which there were no views yet.
+    /// Making one takes a good part of a frame, in the middle of a slide.
+    func testNoViewIsMadeDuringATurn() async throws {
+        for size in [Self.portrait, Self.landscape] {
+            let (session, controller) = try await openReader(page: 0, size: size)
+            try expectNoViewIsMade(session, controller, "\(size)")
+        }
+    }
+
+    /// A page that stands alone and a book turned to its side have pairs
+    /// shown by views that had one page before.
+    func testNoViewIsMadeForAPairAfterASinglePage() async throws {
+        let (turned, turnedController) = try await openReader(page: 0, size: Self.portrait)
+        resize(turned, turnedController, through: Self.toLandscape, viewportFirst: true)
+        XCTAssertEqual(turned.work?.spreads.first?.count, 2)
+        try expectNoViewIsMade(turned, turnedController, "turned to its side")
+
+        // Five wide pages and two pairs. More spreads than there are views:
+        // those of the first come back with the last.
+        for page in 0..<9 {
+            pipeline.recordPixelSize(CGSize(width: page < 5 ? 160 : 60, height: 80),
+                                     for: try XCTUnwrap(turned.pageURL(page)),
+                                     generation: pipeline.aspectRatioGeneration)
+        }
+        let (session, controller) = try await openReader(page: 0, size: Self.landscape)
+        XCTAssertEqual(session.work?.spreads.map(\.count), [1, 1, 1, 1, 1, 2, 2])
+        try expectNoViewIsMade(session, controller, "wide pages first")
+    }
+
+    /// Through the book, back, and through it again.
+    private func expectNoViewIsMade(_ session: ReaderSession, _ controller: ReaderPagerController,
+                                    _ what: String, file: StaticString = #filePath,
+                                    line: UInt = #line) throws {
+        func views() -> Set<ObjectIdentifier> {
+            Set((Array(controller.spreadViews.values) + controller.spreadPool).flatMap { view in
+                [ObjectIdentifier(view)] + view.allPageViews.map(ObjectIdentifier.init)
+            })
+        }
+        let made = views()
+        let pager = controller.pagerScrollView
+        let pitch = pager.bounds.width
+        let turns = try XCTUnwrap(session.work?.spreads.count) - 1
+        XCTAssertGreaterThan(turns, 3, what, file: file, line: line)
+        for direction in [-1, 1, -1] as [CGFloat] {
+            for turn in 1...turns {
+                // On the way, both ends' neighbours are up at once.
+                pager.contentOffset.x += direction * pitch / 2
+                pager.contentOffset.x += direction * pitch / 2
+                XCTAssertEqual(views().subtracting(made), [], "\(what), turn \(turn)",
+                               file: file, line: line)
+            }
+        }
+    }
+
     /// The strip grows under the last page, which stays where it is until
     /// the turn. (In a right-to-left book every offset moves.)
     func testTheStripGoesOnIntoAVolumeThatCameMeanwhile() async throws {

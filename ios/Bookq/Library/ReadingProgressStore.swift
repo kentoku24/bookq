@@ -48,7 +48,31 @@ final class ReadingProgressStore: ObservableObject {
         }
     }
 
-    @Published private(set) var entries: ServerPathMap<Entry> = [:]
+    private(set) var entries: ServerPathMap<Entry> = [:] {
+        didSet {
+            isShelfBehind = true
+            if !isShelfCovered { tellShelf() }
+        }
+    }
+    /// `entries` as of the last `tellShelf`. It is published for the views that
+    /// draw positions and for `AutoKeeper`; they read `entries`.
+    @Published private(set) var shelfEntries: ServerPathMap<Entry> = [:]
+    /// A reader lies over the shelf. Every page read is stored half a second
+    /// after its turn: while the next one slides, when somebody reads on fast.
+    /// To draw the shelf again for each, where nobody sees it, took two frames
+    /// out of that slide.
+    var isShelfCovered = false {
+        didSet { if !isShelfCovered { tellShelf() } }
+    }
+    private var isShelfBehind = false
+
+    /// Has the shelf catch up, covered or not.
+    func tellShelf() {
+        guard isShelfBehind else { return }
+        isShelfBehind = false
+        shelfEntries = entries
+    }
+
     /// The server's positions this store just took, after `entries` has
     /// them: an open reader follows or offers them.
     let adopted = PassthroughSubject<[ProgressSync.Record], Never>()
@@ -131,6 +155,8 @@ final class ReadingProgressStore: ObservableObject {
     }
 
     func load() {
+        // They may be somebody else's now.
+        defer { tellShelf() }
         let defaults = UserDefaults.standard
         if let data = defaults.data(forKey: scopedKey) {
             var loaded: ServerPathMap<Entry> = [:]

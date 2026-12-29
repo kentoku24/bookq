@@ -175,12 +175,22 @@ final class PageImageView: UIView {
         }
     }
 
+    /// Few pages ever fail. The words join the view and are laid out with the
+    /// first failure: every page that came in during a turn paid for them out
+    /// of its slide.
     private func showOrHideFailure() {
         failureStack.isHidden = shownFailure == nil || !tellsFailure
+        guard !failureStack.isHidden else { return }
+        if failureStack.superview == nil { addSubview(failureStack) }
+        applyFrameColor()
+        setNeedsLayout()
     }
 
     var frameColor: UIColor = UIColor(white: 0.12, alpha: 1) {
-        didSet { applyFrameColor() }
+        didSet {
+            if frameColor != oldValue { colourWords() }
+            applyFrameColor()
+        }
     }
 
     override init(frame: CGRect) {
@@ -241,8 +251,8 @@ final class PageImageView: UIView {
             failureStack.addArrangedSubview(part)
         }
         failureStack.isHidden = true
-        addSubview(failureStack)
 
+        colourWords()
         applyFrameColor()
         NotificationCenter.default.addObserver(
             self, selector: #selector(networkReturned),
@@ -259,6 +269,7 @@ final class PageImageView: UIView {
         super.layoutSubviews()
         fitImage()
         spinner.center = CGPoint(x: bounds.midX, y: bounds.midY)
+        guard !failureStack.isHidden else { return }
         // Half a landscape spread can be narrower than the words.
         var size = failureStack.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
         let widest = max(bounds.width - 16, 0)
@@ -610,19 +621,23 @@ final class PageImageView: UIView {
         backgroundColor = shownURL == nil && backdrop == nil ? frameColor : .clear
         layer.contents = shownURL == nil ? backdrop?.image.cgImage : nil
         layer.contentsRect = backdrop?.part ?? CGRect(x: 0, y: 0, width: 1, height: 1)
-        let words = Self.wordColor(on: frameColor)
-        spinner.color = words.withAlphaComponent(0.67)
-        failureNumber.textColor = words
-        failureMessage.textColor = words
-        retryButton.configuration?.baseForegroundColor = words
-        retryButton.configuration?.background.strokeColor = words.withAlphaComponent(0.5)
+        guard !failureStack.isHidden else { return }
         // Over a preview, whose colours can be any, the words bring the
         // ground they are made for.
         let isOverPreview = showsPreview || backdrop != nil
         failureStack.backgroundColor = isOverPreview ? frameColor.withAlphaComponent(0.88) : nil
         failureStack.directionalLayoutMargins = isOverPreview
             ? NSDirectionalEdgeInsets(top: 14, leading: 14, bottom: 14, trailing: 14) : .zero
-        if isShowingFailure { setNeedsLayout() }
+        setNeedsLayout()
+    }
+
+    private func colourWords() {
+        let words = Self.wordColor(on: frameColor)
+        spinner.color = words.withAlphaComponent(0.67)
+        failureNumber.textColor = words
+        failureMessage.textColor = words
+        retryButton.configuration?.baseForegroundColor = words
+        retryButton.configuration?.background.strokeColor = words.withAlphaComponent(0.5)
     }
 
     /// Black or white, whichever is further from `ground`. Night paper lies

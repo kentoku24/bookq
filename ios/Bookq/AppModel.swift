@@ -785,6 +785,7 @@ final class AppModel: ObservableObject {
     /// while someone reads and resumes on dismiss (spec 7.1).
     func setReaderPresented(_ presented: Bool) {
         isReaderPresented = presented
+        progress.isShelfCovered = presented
         library?.pollingSuspended = presented
         readerPresentedChanges.send(presented)
         if !presented { autoKeeper?.replan(atOnce: true) }
