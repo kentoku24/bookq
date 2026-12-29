@@ -166,10 +166,8 @@ final class PairRoleTests: XCTestCase {
 
         model.appPhaseChanged(.background)
         model.appPhaseChanged(.active)
-        let isBack = await eventually { self.exchange.activities.count == 4 }
-        XCTAssertTrue(isBack)
-        await settle()
-        XCTAssertEqual(Array(exchange.activities.dropFirst(2)), ["suspended", "active"])
+        for _ in 0..<2 { await exchange.accept(try await exchange.next("SET_ACTIVITY")) }
+        await assertSaid(["selecting", "active", "suspended", "active"])
         XCTAssertTrue(model.showsPairedReader)
     }
 
@@ -212,11 +210,13 @@ final class PairRoleTests: XCTestCase {
 
     private func assertTheNextIsOpen(_ what: String, file: StaticString = #filePath,
                                      line: UInt = #line) async {
-        let isOpen = await eventually {
+        let isOpen = {
             self.model.showsPairedReader && self.pair.projection?.ref
                 == PairPageRef(folder: Self.next.folder, name: "p1.png")
         }
-        XCTAssertTrue(isOpen, what, file: file, line: line)
+        _ = await eventually(isOpen)
+        await settle()
+        XCTAssertTrue(isOpen(), what, file: file, line: line)
         XCTAssertFalse(pair.isBrowsing, what, file: file, line: line)
         XCTAssertEqual(exchange.activities.filter { $0 == "selecting" }.count, 1, what,
                        file: file, line: line)
@@ -260,7 +260,6 @@ final class PairRoleTests: XCTestCase {
                     await bench.pass(1)
                     try await bench.acceptResume(.reading, Self.next)
                 }
-                await settle()
                 await assertTheNextIsOpen(what)
 
                 if lineBreaks {
@@ -269,10 +268,8 @@ final class PairRoleTests: XCTestCase {
                     try await bench.acceptResume(.paused, Self.next)
                     let isBack = await eventually { self.pair.isLive }
                     XCTAssertTrue(isBack, what)
-                    await settle()
                 } else {
                     await leaveAndComeBack()
-                    await settle()
                 }
                 await assertTheNextIsOpen("\(what), afterwards")
             }
@@ -295,7 +292,6 @@ final class PairRoleTests: XCTestCase {
         await exchange.state(.paused, Self.next, leader: "suspended")
         for said in exchange.heard("SET_ACTIVITY").suffix(2) { await exchange.accept(said) }
         await exchange.state(.reading, Self.next)
-        await settle()
         await assertTheNextIsOpen("stopped")
     }
 
@@ -333,7 +329,8 @@ final class PairRoleTests: XCTestCase {
     /// and is said only if nothing opened.
     func testAWorkPickedRightAfterComingBackStaysOpen() async throws {
         for outcome in Outcome.allCases {
-            let what = "\(outcome)", asked = ["selecting", "suspended", "active"]
+            let what = "\(outcome)"
+            var asked = ["selecting", "suspended", "active"]
             await startOver()
             try await lookForTheNext()
             _ = try await exchange.next("SET_ACTIVITY")
@@ -351,6 +348,15 @@ final class PairRoleTests: XCTestCase {
                 await exchange.accept(pick)
                 await exchange.state(.loading)
                 await assertSaid(asked, "\(what): loading")
+
+                // Away once more, which hides the loading for a while.
+                await leaveAndComeBack()
+                await exchange.accept(try await exchange.next("SET_ACTIVITY"))
+                await exchange.state(.paused, leader: "suspended")
+                await exchange.accept(try await exchange.next("SET_ACTIVITY"))
+                await exchange.state(.loading)
+                asked += ["suspended", "active"]
+                await assertSaid(asked, "\(what): still loading")
             }
             switch outcome {
             case .opened:
