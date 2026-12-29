@@ -168,7 +168,7 @@ struct FolderLevelView: View {
     /// Work taps go straight to `AppModel.openWork`, which runs the same
     /// gate (one guard per action, not two).
     private func onFolderTap(path: String, node: TreeNode) {
-        guard !library.opensReader(path, node) else {
+        guard BrowseModel.drillsDown(node) else {
             model.openWork(path, sourceID: "tile:\(path)")
             return
         }

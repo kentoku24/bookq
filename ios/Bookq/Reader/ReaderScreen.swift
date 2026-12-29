@@ -98,6 +98,7 @@ struct ReaderSessionView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.displayScale) private var displayScale
+    @State private var panelTop: CGFloat?
 
     var body: some View {
         let background = session.prefs.background
@@ -118,8 +119,9 @@ struct ReaderSessionView: View {
                 }
             ReaderEndLayer(session: session)
             ReaderChrome(session: session, onClose: close)
+                .onPreferenceChange(ReaderPanelTop.self) { [$panelTop] in $panelTop.wrappedValue = $0 }
             ReaderOfferLayer(session: session)
-            ReaderTransientLayer(session: session, onClose: close)
+            ReaderTransientLayer(session: session, panelTop: panelTop, onClose: close)
             if session.overviewPresented {
                 OverviewView(session: session)
                     .transition(.opacity)

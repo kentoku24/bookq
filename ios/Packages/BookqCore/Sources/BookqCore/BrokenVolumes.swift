@@ -26,4 +26,19 @@ public enum BrokenVolumes {
     public static func isCandidate(_ node: TreeNode) -> Bool {
         (node.children ?? []).isEmpty && (node.archive == true || node.pdf == true)
     }
+
+    /// Gives the candidate at `path` its pages back, by their names: from
+    /// here on it is a volume like any other.
+    public static func fill(_ path: String, with names: [String], in nodes: inout [TreeNode],
+                            under parent: String = "") {
+        for i in nodes.indices where nodes[i].isFolder {
+            let folder = BrowseModel.fullPath(parent, nodes[i].name)
+            if ServerPath.same(folder, path), isCandidate(nodes[i]) {
+                nodes[i].children = names.map { TreeNode(name: $0, type: "image") }
+                nodes[i].thumb = names.first
+            } else if ServerPath.isDescendant(path, of: folder), nodes[i].children != nil {
+                fill(path, with: names, in: &nodes[i].children!, under: folder)
+            }
+        }
+    }
 }

@@ -32,6 +32,19 @@ struct SpokenElement {
         walk(window)
         return found
     }
+
+    /// The first element, or container of others, with this identifier.
+    static func named(_ identifier: String, in window: UIWindow) -> SpokenElement? {
+        func search(_ object: NSObject) -> SpokenElement? {
+            let one = SpokenElement(object: object)
+            if one.identifier == identifier { return one }
+            let elements = object.accessibilityElements as? [NSObject] ?? []
+            let inside = elements.isEmpty ? (object as? UIView)?.subviews.filter { !$0.isHidden } ?? []
+                : elements
+            return inside.lazy.compactMap(search).first
+        }
+        return search(window)
+    }
 }
 
 /// SwiftUI names its buttons and texts to VoiceOver only while something

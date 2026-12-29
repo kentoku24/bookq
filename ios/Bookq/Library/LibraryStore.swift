@@ -23,8 +23,11 @@ final class LibraryStore: ObservableObject {
         didSet {
             parentIndexCache = nil
             browseCache = nil
+            pageless = BrokenVolumes.candidates(in: tree)
         }
     }
+    /// The volumes `tree` lists without a page.
+    private var pageless: [String] = []
     @Published private(set) var generation: Int = 0
     @Published private(set) var loading = false
     @Published private(set) var error: String?
@@ -308,16 +311,17 @@ final class LibraryStore: ObservableObject {
     /// whose `BrowseIndex` / `ensureDerived` memo the same thing).
     ///
     /// Dropped when `tree` changes, when `offline` / `online` are
-    /// replaced, and when the online/offline gate flips. While offline a
-    /// change of the download records rebuilds it only when the surface
+    /// replaced, and when the online/offline gate flips. While `records`
+    /// count, a change of them rebuilds it only when the surface
     /// can see it (`offlineTreeInputsChanged`) — opening a chapter stamps
     /// `lastReadAt` (`touchRead`) and leaves it as it was.
     private struct BrowseCache {
         /// Built for the offline surface.
         var offline: Bool
-        /// `OfflineStore.recordsRevision` it was checked against (0 online).
+        /// `OfflineStore.recordsRevision` it was checked against (0 when no
+        /// record can show).
         var recordsRevision: Int
-        /// The records the offline surface was built from ([:] online).
+        /// The records it was built from (`shownRecords`).
         var records: ServerPathMap<OfflineStore.LeafRecord>
         var index: BrowseIndex
         /// `leafPaths(under:)` answers, per path.
@@ -330,23 +334,36 @@ final class LibraryStore: ObservableObject {
     /// The current browse surface, rebuilt first when an input changed.
     private var browse: BrowseIndex {
         let offlineNow = offlineMode
-        let revision = offlineNow ? (offline?.recordsRevision ?? 0) : 0
+        let revision = offlineNow || !pageless.isEmpty ? (offline?.recordsRevision ?? 0) : 0
         if let cache = browseCache, cache.offline == offlineNow {
             if cache.recordsRevision == revision { return cache.index }
-            let records = offline?.records ?? [:]
+            let records = shownRecords
             if !Self.offlineTreeInputsChanged(from: cache.records, to: records) {
                 browseCache?.recordsRevision = revision
                 browseCache?.records = records
                 return cache.index
             }
         }
-        let records = offlineNow ? (offline?.records ?? [:]) : [:]
-        let index = BrowseIndex(roots: offlineNow ? displayTree(records: records) : tree)
+        let records = shownRecords
+        let index = BrowseIndex(roots: displayTree(records: records))
         browseCache = BrowseCache(offline: offlineNow, recordsRevision: revision,
                                   records: records, index: index)
         browseBuilds += 1
         titles.follow(index.roots)
         return index
+    }
+
+    /// The records that show in the browse surface: offline all of them,
+    /// online those of volumes the server lists without a page while every
+    /// page is here: with only some it is no book (`isBroken`).
+    private var shownRecords: ServerPathMap<OfflineStore.LeafRecord> {
+        guard let offline else { return [:] }
+        if offlineMode { return offline.records }
+        var whole: ServerPathMap<OfflineStore.LeafRecord> = [:]
+        for path in pageless where offline.isFullyDownloaded(leaf: path) {
+            whole[path] = offline.records[path]
+        }
+        return whole
     }
 
     /// Whether the offline surface built from `old` could differ from one
@@ -388,9 +405,9 @@ final class LibraryStore: ObservableObject {
         return shared || zip(a, b).allSatisfy { ServerPath.same($0, $1) }
     }
 
-    /// Offline browse surface — `tree` plus synthesized nodes for download
-    /// records missing from the snapshot (spec §8's works-record union;
-    /// web `_mergeOfflineTree`). Online the surface is `tree` itself.
+    /// The browse surface: `tree`, with their pages in the volumes it lists
+    /// without any, plus synthesized nodes for download records missing from
+    /// the snapshot (spec §8's works-record union; web `_mergeOfflineTree`).
     private func displayTree(records recs: ServerPathMap<OfflineStore.LeafRecord>) -> [TreeNode] {
         var merged = tree
         for (_, rec) in recs where rec.cachedCount > 0 && !rec.folder.isEmpty {
@@ -398,8 +415,12 @@ final class LibraryStore: ObservableObject {
             // the tree. node(at:) resolves flattened names by composed path,
             // so a record on an existing flattened leaf (`a`→`b/c`) is
             // skipped — synthesizing would double a `a/b` folder beside it.
-            if BrowseModel.node(at: rec.folder, in: merged) == nil {
+            guard let node = BrowseModel.node(at: rec.folder, in: merged) else {
                 ensureSynthPath(&merged, rec)
+                continue
+            }
+            if BrokenVolumes.isCandidate(node) {
+                BrokenVolumes.fill(rec.folder, with: rec.names, in: &merged)
             }
         }
         return merged
@@ -451,7 +472,7 @@ final class LibraryStore: ObservableObject {
         api: api,
         // Also those the device has a copy of (`isBroken`): it can go at any
         // time, and then the answer has to be there.
-        candidates: { [weak self] in BrokenVolumes.candidates(in: self?.tree ?? []) },
+        candidates: { [weak self] in self?.pageless ?? [] },
         showAll: { [weak self] in self?.visibility?.showAll ?? false },
         isHidden: { [weak self] in self?.visibility?.guardPath($0) == .hidden },
         willChange: { [weak self] in self?.objectWillChange.send() })
@@ -460,23 +481,12 @@ final class LibraryStore: ObservableObject {
     /// folder inside a damaged archive, which the tree no longer has.
     func isDamaged(_ path: String) -> Bool { brokenCheck.volume(of: path) != nil }
 
-    /// `path` cannot be opened: its file is damaged, and the device has no
-    /// copy to read instead. Pages the user downloaded are one, however many
-    /// there are; of a volume the app keeps by itself it takes every page.
+    /// `path` cannot be opened: its file is damaged, and not every page is on
+    /// the device. Offline some are enough, as for any other volume.
     func isBroken(_ path: String) -> Bool {
-        guard let volume = brokenCheck.volume(of: path) else { return false }
-        guard let offline else { return true }
-        return !offline.isFullyDownloaded(leaf: path) && !offline.records.contains {
-            !$0.value.isAutomatic && $0.value.cachedCount > 0
-                && ServerPath.isSameOrDescendant($0.key, of: volume)
-        }
-    }
-
-    /// A tap on the folder `node` at `path` opens the reader, not its level.
-    /// So it does for a volume that lost its pages on the server while the
-    /// device still has some: its level would be empty.
-    func opensReader(_ path: String, _ node: TreeNode) -> Bool {
-        !BrowseModel.drillsDown(node) || (BrokenVolumes.isCandidate(node) && readable(path))
+        guard isDamaged(path) else { return false }
+        return offlineMode ? !subtreeHasDownload(path)
+            : offline?.isFullyDownloaded(leaf: path) != true
     }
 
     // MARK: - Offline predicates (spec §6 — web app.js parity)
