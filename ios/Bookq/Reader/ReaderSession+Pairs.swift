@@ -31,7 +31,8 @@ extension ReaderSession {
     /// because the groups were about to change: where the turn goes is
     /// decided only after the regrouping. True when that alone has brought up
     /// what comes next — a page that was not on screen, or a long strip at a
-    /// width to read it at. That is as far as the turn goes then.
+    /// width to read it at. That is as far as the turn goes then, and to the
+    /// reader it was one, or the first step down that strip.
     func regroupBeforeTurn(_ intent: TapIntent) -> Bool {
         guard intent == .next || intent == .previous, isLayoutWaiting, let old = work,
               let seen = old.spreads[safe: currentSpread] else { return false }
@@ -40,9 +41,14 @@ extension ReaderSession {
         guard let work, let now = work.spreads[safe: currentSpread],
               let last = now.last, let lastSeen = seen.last,
               let first = now.first, let firstSeen = seen.first else { return false }
-        if intent == .previous { return first < firstSeen }
-        return last > lastSeen
-            || work.longStrips.contains(currentIdx) && !old.longStrips.contains(currentIdx)
+        if intent == .next ? last > lastSeen : first < firstSeen {
+            offers.turned(forward: intent == .next)
+            return true
+        }
+        guard intent == .next, work.longStrips.contains(currentIdx),
+              !old.longStrips.contains(currentIdx) else { return false }
+        offers.readOn()
+        return true
     }
 
     // MARK: Corrections

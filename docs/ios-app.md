@@ -293,6 +293,12 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 空けておくので、「明るさ」ではパネルの高さが変わらない。絵を並べる「見開きの組み」は 1 段より
 高いので、そこでも上へ伸びる。
 
+読み込みの失敗や空の本を知らせるカード（`ReaderMessageCard`）は画面の中央に出す。横向きの
+スマートフォンのようにパネルと重なる大きさでは、上の安全領域とパネルの間の中央へ動かす
+（`ReaderPanelLayout.cardMiddle`、パネルの上端は `ReaderPanelTop`）。そこにも収まらない大きな文字では
+パネルに重ね、画面に収まらない文はボタンの上でスクロールする。ボタンの名前は切らず、並べて入らなければ
+縦に積む。
+
 ### ページ送り
 
 - ページングは UIKit のネイティブ `UIScrollView`（`isPagingEnabled`）。スワイプは
@@ -734,7 +740,9 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   替わったら全部捨てる。
   めくりは、タップ・キー・ジャンプは始めた時点で数える。指で引いたものは、着地した面（着地の
   前に次の指・操作・回転が入ったら、そのときの面）が元と違うときだけ、何面動いても 1 回と
-  数える。指の替わり目は `scrollViewWillBeginDragging` が伝える。札と「戻る」は画面の
+  数える。指の替わり目は `scrollViewWillBeginDragging` が伝える。待っていた組み直しだけで新しいページが
+  出て終わった「次へ」「前へ」（`regroupBeforeTurn`）も 1 回と数える。いまのページが縦長になっただけなら
+  段の移動と同じ（`readOn`）、何も出なければ数えない。札と「戻る」は画面の
   上端に置き（操作は下端のパネル）、出た直後のタップは `TapBurstGuard` で無視する（札の
   2 度目のタップが、同じ場所に出た「戻る」に当たるため）。
 - 外部ディスプレイへは、アニメーションするめくりを始めた時点（カウンタとほぼ同時。入力を
