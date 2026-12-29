@@ -263,6 +263,26 @@ final class PageImageViewTests: XCTestCase {
         XCTAssertTrue(view.bounds.contains(words), "\(words)")
     }
 
+    /// Hardly any page fails, but every one that comes in is laid out.
+    func testAPageCarriesNoWordsUntilItFails() async {
+        let server = Server()
+        let pipeline = pipeline(server) { _ in throw APIError.status(404) }
+        let view = PageImageView(frame: CGRect(x: 0, y: 0, width: 300, height: 400))
+        view.frameColor = .white
+        view.layoutIfNeeded()
+        XCTAssertFalse(view.retryButton.isDescendant(of: view))
+
+        view.setRequest(ImageRequest(url: pageURL, target: oneX), pipeline: pipeline,
+                        priority: .high)
+        await waitUntil { view.failed }
+        view.layoutIfNeeded()
+        XCTAssertTrue(view.retryButton.isDescendant(of: view))
+        XCTAssertEqual(view.failureMessage.textColor, .black, "the colour from before the failure")
+        let words = view.failureMessage.convert(view.failureMessage.bounds, to: view)
+        XCTAssertEqual(words.midX, 150, accuracy: 1)
+        XCTAssertGreaterThan(words.width, 0)
+    }
+
     func testAPageFixedByTheSecondAskIsShown() async {
         let server = Server()
         let png = Self.makePNG(width: 60, height: 80)

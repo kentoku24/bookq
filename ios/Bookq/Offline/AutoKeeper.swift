@@ -93,8 +93,10 @@ final class AutoKeeper {
     init(_ deps: Dependencies) {
         self.deps = deps
         deps.device.changed = { [weak self] in self?.replan(atOnce: true) }
-        // A reader goes on from volume to volume without closing.
-        frontWatch = deps.progress.$entries.map(Front.init).removeDuplicates().dropFirst()
+        // A reader goes on from volume to volume without closing. Not of each
+        // page stored on the way: what is begun for a new volume has the shelf
+        // drawn again, too.
+        frontWatch = deps.progress.$shelfEntries.map(Front.init).removeDuplicates().dropFirst()
             .sink { [weak self] _ in self?.replan(atOnce: true) }
     }
 

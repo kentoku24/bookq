@@ -83,7 +83,8 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     /// catches the strip on its way keeps this until it drags the strip.
     private var landing: Int?
     private(set) var spreadViews: [Int: SpreadView] = [:]
-    private var spreadPool: [SpreadView] = []
+    /// Not in use now. Internal for the tests, as the scroll views are.
+    private(set) var spreadPool: [SpreadView] = []
     private var frameColor = UIColor(white: 0.12, alpha: 1)
     private var isCovered = false
 
@@ -441,6 +442,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         spreadViews.removeAll()
         reportedSpread = target
         updateVisibleSpreads()
+        fillPool()
         updateCurtains()
         updateZoomLimit()
         updateAccessibility()
@@ -629,7 +631,21 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     private func recycle(_ view: SpreadView) {
         view.prepareForReuse()
         view.removeFromSuperview()
-        if spreadPool.count < 6 { spreadPool.append(view) }
+        if spreadPool.count < Self.mostSpreads { spreadPool.append(view) }
+    }
+
+    /// As many as there are at once: between two spreads, those and two on
+    /// either side (`PagerStrip.materializedSpreads`).
+    private static let mostSpreads = 6
+
+    /// Makes the views a turn will need while the book opens. At its first
+    /// spread only half of them are in use, and the others were made during
+    /// the first turns, out of their slides.
+    private func fillPool() {
+        let pages = session.work?.pageMode == .single ? 1 : 2
+        while spreadViews.count + spreadPool.count < min(strip.count, Self.mostSpreads) {
+            spreadPool.append(SpreadView(pages: pages))
+        }
     }
 
     /// The spread the reader is on or heading to.

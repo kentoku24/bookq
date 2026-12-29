@@ -294,6 +294,29 @@ final class ReaderPagerControllerTests: XCTestCase {
         }
     }
 
+    /// The first turns bring in spreads for which there were no views yet.
+    /// Making one takes a good part of a frame, in the middle of a slide.
+    func testNoViewIsMadeDuringATurn() async throws {
+        for size in [Self.portrait, Self.landscape] {
+            let (session, controller) = try await openReader(page: 0, size: size)
+            func views() -> Set<ObjectIdentifier> {
+                Set((Array(controller.spreadViews.values) + controller.spreadPool).flatMap { view in
+                    [ObjectIdentifier(view)]
+                        + view.subviews.filter { $0 is PageImageView }.map(ObjectIdentifier.init)
+                })
+            }
+            let made = views()
+            let pager = controller.pagerScrollView
+            let pitch = pager.bounds.width
+            for spread in 1..<(try XCTUnwrap(session.work?.spreads.count)) {
+                // On the way, both ends' neighbours are up at once.
+                pager.contentOffset.x -= pitch / 2
+                pager.contentOffset.x -= pitch / 2
+                XCTAssertEqual(views().subtracting(made), [], "\(size), to spread \(spread)")
+            }
+        }
+    }
+
     /// The strip grows under the last page, which stays where it is until
     /// the turn. (In a right-to-left book every offset moves.)
     func testTheStripGoesOnIntoAVolumeThatCameMeanwhile() async throws {

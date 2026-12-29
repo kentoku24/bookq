@@ -48,8 +48,11 @@ struct Fingers {
         let move = NSSelectorFromString("moveToPoint:atOffset:"), lift = NSSelectorFromString("liftUpAtOffset:")
         let event = try XCTUnwrap(record.perform(alloc)?.takeUnretainedValue()
             .perform(NSSelectorFromString("initWithName:"), with: "fingers")?.takeUnretainedValue())
-        // The glass does not turn with the app.
-        let size = XCUIApplication().frame.size
+        // The glass does not turn with the app. Its size is asked for only
+        // where it counts: the answer takes a snapshot of the whole screen,
+        // on the app's main thread, and the page still sliding from the tap
+        // before stands still for it (`PerfUITests`).
+        lazy var size = XCUIApplication().frame.size
         func glass(_ p: CGPoint) -> CGPoint {
             switch XCUIDevice.shared.orientation {
             case .landscapeLeft: CGPoint(x: size.height - p.y, y: p.x)

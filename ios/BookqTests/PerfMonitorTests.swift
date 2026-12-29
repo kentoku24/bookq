@@ -173,6 +173,19 @@ final class PerfMonitorTests: XCTestCase {
         XCTAssertEqual(monitor.recorder.droppedTotal(.readerOpen), 0)
     }
 
+    /// Drawing the summary would cost the turn frames of its own.
+    func testTheHUDWaitsForThePageToLand() {
+        let hud = PerfHUD()
+        monitor.hud = hud
+        defer { monitor.hud = nil }
+        monitor.stripMoved()
+        tick()
+        XCTAssertNil(hud.summary)
+        monitor.stripRested()
+        tick()
+        XCTAssertNotNil(hud.summary)
+    }
+
     /// A turn at the last spread goes nowhere: nothing is measured.
     func testTurnThatDoesNotMoveIsNotMeasured() async throws {
         let (session, _) = try await openReader()

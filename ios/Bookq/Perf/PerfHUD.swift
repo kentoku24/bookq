@@ -15,6 +15,8 @@ final class PerfHUD {
     private let label = UILabel()
 
     var isShowing: Bool { window?.isHidden == false }
+    /// The machine-readable one on show.
+    var summary: String? { label.accessibilityValue }
 
     init() {
         label.numberOfLines = 0

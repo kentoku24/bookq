@@ -219,18 +219,27 @@ extension ReaderSession {
         if isChapterSaved { keepStripDepth(ofPage: restingIdx) }
     }
 
-    /// Notes how deep the reader is in `page`, or was as they left it.
+    private func forgetDepth(inLeaf leaf: String, _ store: StripDepthStore) {
+        store.forget(leaf: leaf)
+        chapterWithoutDepth = leaf
+    }
+
+    /// Notes how deep the reader is in `page`, or was as they left it. In a
+    /// chapter that has no note and no strip on `page` there is nothing to
+    /// look up, with every page anew.
     func keepStripDepth(ofPage page: Int) {
         guard let store = deps.stripDepths, let image = work?.images[safe: page] else { return }
         if let depth = strips.depth(ofPage: page), let onPage = strips.depthOnPage(ofPage: page) {
             if depth > 0 {
                 store.keep(onPage, leaf: image.folder, page: image.name)
+                chapterWithoutDepth = nil
             } else {
-                store.forget(leaf: image.folder)
+                forgetDepth(inLeaf: image.folder, store)
             }
-        } else if store.depth(leaf: image.folder, page: image.name) == nil {
+        } else if chapterWithoutDepth.map({ ServerPath.same($0, image.folder) }) != true,
+                  store.depth(leaf: image.folder, page: image.name) == nil {
             // The note, if any, is of a page left since.
-            store.forget(leaf: image.folder)
+            forgetDepth(inLeaf: image.folder, store)
         }
     }
 }

@@ -60,7 +60,10 @@ jobs:
     # 26.x-only, and no macos-27 image is planned under GitHub's
     # per-Xcode-major image model.
     runs-on: xcode-27
-    timeout-minutes: 60
+    # The suite itself needs about 80 minutes on a hosted runner (12 to
+    # build, 12 for the unit tests, 45 for the UI tests, 10 for the Release
+    # check), and a slow runner half as much again.
+    timeout-minutes: 120
     env:
       # Workspace-local DerivedData so actions/cache can persist it —
       # the default ~/Library path is outside the checkout.

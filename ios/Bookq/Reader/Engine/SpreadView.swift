@@ -50,6 +50,18 @@ final class SpreadView: UIView {
         backgroundColor = .clear
     }
 
+    /// With the views of its pages ready, for `configure` to fill.
+    convenience init(pages: Int) {
+        self.init(frame: .zero)
+        for _ in 0..<pages { addPageView() }
+    }
+
+    private func addPageView() {
+        let view = PageImageView()
+        pageViews.append(view)
+        addSubview(view)
+    }
+
     /// Show `content`. Re-configuring the same spread keeps the page views
     /// (and their bitmaps) and only updates what changed. `onLoading`: a page
     /// began or ended loading.
@@ -70,11 +82,7 @@ final class SpreadView: UIView {
         placement = content.placement
         self.style = style
         let shown = content.strip == nil ? pages.count : 0
-        while pageViews.count < shown {
-            let view = PageImageView()
-            pageViews.append(view)
-            addSubview(view)
-        }
+        while pageViews.count < shown { addPageView() }
         while pageViews.count > shown {
             let view = pageViews.removeLast()
             view.prepareForReuse()

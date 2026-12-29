@@ -123,6 +123,9 @@ final class ReaderSession {
     /// Debounce between landing on a page and recording it — a burst of
     /// turns writes (and pushes) once.
     nonisolated static let saveDelay: Duration = .milliseconds(500)
+    /// How long a book has to lie still for the shelf under it to be brought
+    /// up to date.
+    nonisolated static let shelfDelay: Duration = .seconds(2)
     /// The chapter banner stays longer when it also says which volumes were
     /// passed over.
     nonisolated static func bannerDuration(skipping volumes: Int) -> Duration {
@@ -1549,6 +1552,9 @@ final class ReaderSession {
         regroup()
     }
 
+    /// The chapter `StripDepthStore` has no note of (`keepStripDepth`).
+    @ObservationIgnored var chapterWithoutDepth: String?
+
     // MARK: - Landing side effects
 
     /// Effects of coming to rest on the current position: save (debounced),
@@ -1568,6 +1574,26 @@ final class ReaderSession {
         publishExternal()
         // Entering a chapter asks for the next one's page sizes.
         requestPageSizes()
+        tellShelfAtRest()
+    }
+
+    @ObservationIgnored private var shelfTask: Task<Void, Never>?
+
+    /// The shelf hears nothing of the pages read while the book covers it
+    /// (`ReadingProgressStore.isShelfCovered`). It catches up behind a page
+    /// that lies still, not only as the book is closed (`flush`): the places
+    /// there have changed by then, and the volume has come onto the device.
+    private func tellShelfAtRest() {
+        shelfTask?.cancel()
+        shelfTask = Task { [weak self] in
+            while true {
+                try? await Task.sleep(for: Self.shelfDelay)
+                guard !Task.isCancelled, let self else { return }
+                if self.engine?.isMoving == true { continue }
+                self.deps.progress.tellShelf()
+                return
+            }
+        }
     }
 
     /// A `scheduleTurnStartEffects` hop is queued.
@@ -1987,6 +2013,9 @@ final class ReaderSession {
             saveNow()
             keepStripDepth()
         }
+        // The book is on its way back to its place there, or the app is
+        // leaving and what is still to be fetched goes by it.
+        deps.progress.tellShelf()
         deps.progress.sync?.flush()
     }
 
@@ -2003,6 +2032,7 @@ final class ReaderSession {
         closed = true
         loadGeneration += 1
         bannerTask?.cancel()
+        shelfTask?.cancel()
         news = nil
         noteChanges = nil
         display = nil
