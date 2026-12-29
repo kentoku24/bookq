@@ -97,6 +97,7 @@ final class KeepingHarness {
         var isReady = true
         var limit = KeepingHarness.limit
         var refresh: () async -> Void = {}
+        var outageNews: AsyncGate?
         var asked = 0
         var refreshing = 0
 
@@ -144,6 +145,11 @@ final class KeepingHarness {
         get { state.refresh }
         set { state.refresh = newValue }
     }
+    /// Awaited before the app hears that a request was not answered.
+    var outageNews: AsyncGate? {
+        get { state.outageNews }
+        set { state.outageNews = newValue }
+    }
     /// Set like in the settings: what is too much goes at once.
     var limit: Int64 {
         get { state.limit }
@@ -177,7 +183,12 @@ final class KeepingHarness {
             },
             reporter: ConnectivityReporter(
                 success: { Task { @MainActor in online.reportSuccess() } },
-                unreachable: { Task { @MainActor in online.reportFail() } }))
+                unreachable: {
+                    Task { @MainActor in
+                        await state.outageNews?.wait()
+                        online.reportFail()
+                    }
+                }))
         self.api = api
         state.api = api
         let scope = { state.scope }
