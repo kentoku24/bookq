@@ -1106,6 +1106,53 @@ final class ReaderTrimTests: XCTestCase {
         XCTAssertEqual(asks(), 2)
     }
 
+    // MARK: - Behind the bars
+
+    /// The page is as large as the screen lets it be, and stays that while the
+    /// bars come and go with the controls.
+    func testThePageFillsTheScreenBehindTheBars() async throws {
+        var volume = PreviewServer.Volume("Book", pages: 1)
+        volume.sizes = [0: Self.pageSize]
+        let (server, app) = launch([volume])
+        server.set("/view/Book", .image(TestPicture.fields(size: Self.pageSize)))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }.first)
+        for (screen, bars) in [
+            (CGSize(width: 1032, height: 1376), UIEdgeInsets(top: 32, left: 0, bottom: 20, right: 0)),
+            (CGSize(width: 874, height: 402), UIEdgeInsets(top: 0, left: 62, bottom: 20, right: 62)),
+        ] {
+            let session = app.makeSession("Book", withPreviews: false)
+            defer { session.close() }
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(origin: .zero, size: screen)
+            let host = UIHostingController(
+                rootView: ReaderSessionView(session: session).environmentObject(ExternalDisplayStore()))
+            window.rootViewController = host
+            window.isHidden = false
+            windows.append(window)
+            window.layoutIfNeeded()
+            let own = host.view.safeAreaInsets
+            func page() -> PageImageView? { pageViews(of: session.pageURL(0), in: window).first }
+
+            for insets in [bars, .zero, bars] {
+                host.additionalSafeAreaInsets = UIEdgeInsets(
+                    top: insets.top - own.top, left: insets.left - own.left,
+                    bottom: insets.bottom - own.bottom, right: insets.right - own.right)
+                window.layoutIfNeeded()
+                XCTAssertEqual(host.view.safeAreaInsets, insets)
+                let isUp = await eventually(within: 20) { page()?.showsOwnImage == true }
+                XCTAssertTrue(isUp, "\(screen), \(insets)")
+                await settle()
+                XCTAssertEqual(session.viewport, screen, "\(insets)")
+                let view = try XCTUnwrap(page())
+                let frame = view.convert(view.bounds, to: window)
+                XCTAssertEqual(frame.minY, 0, accuracy: 0.5, "\(screen), \(insets)")
+                XCTAssertEqual(frame.height, screen.height, accuracy: 0.5, "\(screen), \(insets)")
+                XCTAssertEqual(frame.midX, screen.width / 2, accuracy: 0.5, "\(screen), \(insets)")
+            }
+        }
+    }
+
     // MARK: - Two windows
 
     private func pageViews(of url: URL?, in view: UIView) -> [PageImageView] {

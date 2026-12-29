@@ -109,14 +109,16 @@ struct ReaderSessionView: View {
                              isCovered: session.overviewPresented || session.settingsPresented
                                  || session.endReached,
                              onClose: close)
-                .ignoresSafeArea()
                 // Full-screen geometry: pages fit the whole display, the
-                // chrome above keeps its own safe-area insets.
+                // chrome above keeps its own safe-area insets. Read inside of
+                // `ignoresSafeArea`: outside of it the size is what the bars
+                // leave, and every page would grow and shrink with them.
                 .onGeometryChange(for: CGSize.self) { proxy in
                     proxy.size
                 } action: { size in
                     session.viewportChanged(size)
                 }
+                .ignoresSafeArea()
             ReaderEndLayer(session: session)
             ReaderChrome(session: session, onClose: close)
                 .onPreferenceChange(ReaderPanelTop.self) { [$panelTop] in $panelTop.wrappedValue = $0 }
