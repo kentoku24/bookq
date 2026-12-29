@@ -65,12 +65,16 @@ final class ReaderNewsTests: XCTestCase {
          "children": (1...3).map { ["name": "p\($0).png", "type": "image"] }]
     }
 
-    /// The server from now on. `hidden` nil: it cannot say.
-    private func serve(hidden: [String]?, otherReadAt ts: Int, nodes: [[String: Any]]? = nil) {
+    /// The server from now on. `hidden` nil: it cannot say. `pictures` lie
+    /// at the top of the library.
+    private func serve(hidden: [String]?, otherReadAt ts: Int, nodes: [[String: Any]]? = nil,
+                       pictures: [String] = []) {
+        let books = nodes ?? [book("Long"), book("Other")]
         let answers = [
             "/api/v1/version": StubURLProtocol.json(["version": "1"]),
             "/api/v1/tree": StubURLProtocol.json(
-                ["kind": "tree", "nodes": nodes ?? [book("Long"), book("Other")], "generation": 1]),
+                ["kind": "tree", "generation": 1,
+                 "nodes": books + pictures.map { ["name": $0, "type": "image"] }]),
             // Asked about archives that hold no page.
             "/api/v1/works": StubURLProtocol.json(["works": [["id": "w", "title": "W", "books": [
                 ["path": "S/B.zip", "label": "B", "kind": "volume", "pages": 0],
@@ -83,11 +87,17 @@ final class ReaderNewsTests: XCTestCase {
                 ["positions": [["folder": "Other", "page": 1, "total": 3, "ts": ts]]]),
         ]
         let none = StubURLProtocol.json([:], status: 404)
+        let listing = StubURLProtocol.json(["folder": "", "images": pictures])
         let slow = Self.visibilityPath
         StubURLProtocol.asyncHandler = { request in
             let path = request.url?.path ?? ""
             // Positions asked for at the same time would be here first.
             if path == slow { try? await Task.sleep(for: .milliseconds(100)) }
+            if path == "/api/v1/images", !pictures.isEmpty, let url = request.url,
+               let asked = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+               asked.contains(where: { $0.name == "folder" && $0.value?.isEmpty != false }) {
+                return listing
+            }
             return answers[path] ?? none
         }
     }
@@ -203,6 +213,45 @@ final class ReaderNewsTests: XCTestCase {
         for _ in 0..<3 { other.turn(.next) }
         XCTAssertEqual(other.ending?.title, "Fまで読みました")
         other.close()
+    }
+
+    /// The pictures at the top of the library have the empty path, which no
+    /// node of the tree has. They are led away from and back to like any book.
+    func testThePicturesAtTheTopAreLedBackTo() async throws {
+        serve(hidden: [], otherReadAt: 1, pictures: ["a.png", "b.png", "c.png"])
+        let library = try XCTUnwrap(model.library)
+        await library.load(force: true)
+        model.openReader = .solo(path: "", fromStart: false)
+        let s = try await presented()
+        XCTAssertEqual(s.counterText, "1 / 3")
+        s.turn(.next)
+        // In the same book, too, the offers say where they lead.
+        model.progress.mergeRemote(path: "", page: 2, total: 3, ts: 4000)
+        XCTAssertEqual(s.elsewhere?.text, "別の端末の続き: このフォルダを読む 3ページへ")
+        s.followElsewhere()
+        XCTAssertEqual(s.wayBack?.text, "このフォルダを読む 2ページへ戻る")
+        s.goBack()
+        XCTAssertEqual(s.counterText, "2 / 3")
+
+        model.progress.mergeRemote(path: "Other", page: 1, total: 3, ts: 5000)
+        XCTAssertEqual(s.elsewhere?.text, "別の端末の続き: Other 2ページへ")
+        s.followElsewhere()
+        XCTAssertEqual(model.openReader, .solo(path: "Other", fromStart: false))
+        let other = try await presented()
+        XCTAssertEqual(other.wayBack?.text, "このフォルダを読む 2ページへ戻る")
+        other.recheckOffers()
+        XCTAssertNotNil(other.wayBack)
+
+        // Read on elsewhere meanwhile: back is still the page left here.
+        model.progress.mergeRemote(path: "", page: 0, total: 3, ts: 6000)
+        other.goBack()
+        XCTAssertEqual(model.openReader, .solo(path: "", fromStart: false))
+        let back = try await presented()
+        XCTAssertEqual(back.counterText, "2 / 3")
+        XCTAssertNil(back.wayBack)
+        back.close()
+        XCTAssertEqual(model.progress.entries[""]?.page, 1)
+        XCTAssertGreaterThan(try XCTUnwrap(model.progress.entries[""]?.ts), 6000)
     }
 
     /// The session ends in a later volume than the one that was opened. The

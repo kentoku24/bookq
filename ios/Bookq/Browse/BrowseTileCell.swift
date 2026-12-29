@@ -199,7 +199,7 @@ struct SelfTileCell: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("このフォルダを読む")
+            .accessibilityLabel(WorkTitle.ownPages)
             .accessibilityHint(unavailable ? "ダウンロードしていないため、オフラインでは読めません" : "")
             .accessibilityIdentifier("selfTile:\(path)")
             .accessibilityAddTraits(.isButton)
@@ -244,7 +244,7 @@ struct SelfTileView: View {
                         }
                         .overlay(alignment: .bottomLeading) { glyph }
                         .readerZoomSource("self:\(path)")
-                    Text("このフォルダを読む")
+                    Text(WorkTitle.ownPages)
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(2)
                 }
@@ -256,7 +256,7 @@ struct SelfTileView: View {
                         .overlay { cover }
                         .clipShape(RoundedRectangle(cornerRadius: Theme.coverCorner * 0.6))
                         .readerZoomSource("self:\(path)")
-                    Text("このフォルダを読む").font(.body.weight(.semibold))
+                    Text(WorkTitle.ownPages).font(.body.weight(.semibold))
                     Spacer(minLength: 0)
                 }
                 .padding(.vertical, 6)

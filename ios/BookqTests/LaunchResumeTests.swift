@@ -327,6 +327,22 @@ final class LaunchResumeTests: XCTestCase {
         XCTAssertNil(model.takeReaderHop(to: "Series/vol2"))
     }
 
+    /// The page the way back promised was for that one opening: whoever signs
+    /// in again after it goes on from where the reading has got to since.
+    func testThePromisedPageIsNotOpenedAgainAfterASignIn() async throws {
+        let model = try await appReading()
+        model.online.reportSuccess()
+        XCTAssertTrue(model.openBook(ReaderHop(path: "Series/vol2", page: 2)))
+        XCTAssertEqual(model.takeReaderHop(to: "Series/vol2")?.page, 2)
+        model.auth.logout()
+        model.sessionDidExpire()
+        XCTAssertEqual(model.phase, .login)
+        model.auth.testSeed(Self.pair(Self.me))
+        model.didLogin()
+        XCTAssertEqual(model.openReader, .solo(path: "Series/vol2", fromStart: false))
+        XCTAssertNil(model.takeReaderHop(to: "Series/vol2"))
+    }
+
     /// A tap that reaches a reader on its way out opens nothing.
     func testAClosedReaderLeadsNowhere() async throws {
         let model = try await appReading()

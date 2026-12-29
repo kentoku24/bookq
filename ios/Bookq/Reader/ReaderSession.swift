@@ -1940,7 +1940,9 @@ final class ReaderSession {
     }
 
     private func name(of place: ReadingPlace, in work: ReaderWork) -> String {
-        work.chapterIndex(ofLeaf: place.path).map { work.chapters[$0].name } ?? ""
+        let name = work.chapterIndex(ofLeaf: place.path).map { work.chapters[$0].name } ?? ""
+        // The chapter of the pictures at the top of the library has none.
+        return name.isEmpty ? deps.fullTitle(place.path) : name
     }
 
     /// Another book takes this reader's place. Closed at once, not when the
