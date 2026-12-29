@@ -39,9 +39,6 @@ final class AppModel: ObservableObject {
     /// How the reader being opened starts when another reader opened it
     /// (`openBook`), until its session takes it (`takeReaderHop`).
     private var readerHop: ReaderHop?
-    /// workEpoch of the shared work whose reader the user closed by hand: it
-    /// is not auto-presented again until another work (#216). -1 = none.
-    var pairSuppressedEpoch: Int? { pair.closedMark?.workEpoch ?? -1 }
     /// Page of the shared work the server does not have (404).
     @Published private(set) var missingPairPage: String?
     /// Transient one-line feedback (offline-unreadable, showAll toggle).
@@ -761,17 +758,13 @@ final class AppModel: ObservableObject {
         missingPairPage = ref.key
     }
 
-    /// The scene moved. Reported from the root, so the other device hears of
-    /// a reader who leaves from any screen.
-    func scenePhaseChanged(_ phase: ScenePhase) {
-        pair.scenePhase(phase)
-    }
-
     /// The app came or went: the phase of all its windows together, which a
-    /// launch without one never reports.
+    /// launch without one never reports. Nobody has left the pair while one
+    /// window is still up.
     func appPhaseChanged(_ phase: ScenePhase) {
-        // One started behind the screen has not left it.
         guard phase != .background else {
+            pair.scenePhase(.background)
+            // One started behind the screen has not left it.
             if screenGate.isOpen { courier?.leave() }
             return
         }

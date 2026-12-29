@@ -261,7 +261,7 @@ final class PairBench {
     /// screen — and started again, up to the end of its first `boot()`. Only
     /// what it had saved by then is left.
     func relaunch(afterACrash: Bool = false, isOnScreen: Bool = true) async {
-        if !afterACrash { model.scenePhaseChanged(.background) }
+        if !afterACrash { model.appPhaseChanged(.background) }
         await settle(0.05)
         let key = pair.savedMemberKey, seat = UserDefaults.standard.data(forKey: key)
         model.library?.stopPolling()
