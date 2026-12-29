@@ -617,8 +617,9 @@ final class AppModel: ObservableObject {
         // Opt-in measurement: the open is timed from the tap, gates included.
         let tappedAt = PerfMonitor.shared.map { _ in CACurrentMediaTime() }
         // Before anything else: neither the partner nor a connection can
-        // open a damaged file.
-        if refusesBroken(path) { return }
+        // open a damaged file. What this device has of it does not help the
+        // partner.
+        if refusesBroken(path, isShared: pair.leadsBook && online.isOnline) { return }
         // Paired + leader: a work pick is a shared OPEN_WORK intent, never
         // a local solo open (pairController navHandler equivalent). The
         // follower's tap stays local — the pair survives its own browse. So
@@ -659,8 +660,9 @@ final class AppModel: ObservableObject {
 
     /// A volume whose file is damaged says so instead of opening — unless it
     /// is hidden, in which case nothing may tell that it is there.
-    private func refusesBroken(_ path: String) -> Bool {
-        guard library?.isBroken(path) == true else { return false }
+    private func refusesBroken(_ path: String, isShared: Bool) -> Bool {
+        guard let library,
+              isShared ? library.isDamaged(path) : library.isBroken(path) else { return false }
         let mayTell = {
             self.visibility.failOpen(isOnline: self.online.isOnline)
                 || self.visibility.guardPath(path) == .allow

@@ -222,7 +222,7 @@ final class AutoKeeper {
         guard let library = deps.library() else { return [] }
         return targets.compactMap { leaf in
             guard isVisible(leaf), !exhausted.contains(leaf), !marks.deleted.contains(leaf),
-                  !marks.tooLarge.contains(leaf), !library.isBroken(leaf) else { return nil }
+                  !marks.tooLarge.contains(leaf), !library.isDamaged(leaf) else { return nil }
             if let record = offline.records[leaf],
                !record.isAutomatic || record.cachedCount >= record.pageCount { return nil }
             let names = (library.node(at: leaf)?.children ?? []).filter(\.isImage).map(\.name)

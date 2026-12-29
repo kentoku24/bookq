@@ -639,6 +639,27 @@ final class AutoKeeperTests: XCTestCase {
         XCTAssertEqual(harness.offline.downloadedNames(leaf: "a/1"), KeepingHarness.names(2))
     }
 
+    /// Out of the server's reach a few pages can be read, but the rest of a
+    /// damaged file is not there to be fetched later.
+    func testADamagedVolumeIsNotToBeFinished() async throws {
+        let harness = KeepingHarness([], isServed: false)
+        harnesses.append(harness)
+        harness.device.isExpensive = true
+        StubLibrary.shelf(["S/1.zip", "T/1.zip"], broken: ["S/1.zip"]).serve()
+        harness.showEverything()
+        for leaf in ["S/1.zip", "T/1.zip"] {
+            harness.read(leaf, of: 2, at: 1000)
+            try harness.save(leaf, 1, of: 2, automatic: true)
+        }
+        await harness.library.loadAndCheck()
+        XCTAssertTrue(harness.library.isBroken("S/1.zip"))
+        StubURLProtocol.failWith = .notConnectedToInternet
+        harness.online.reportFail()
+        harness.keeper.replan()
+        XCTAssertFalse(harness.library.isBroken("S/1.zip"))
+        XCTAssertEqual(harness.keeper.unfinished().volumes.map(\.leaf), ["T/1.zip"])
+    }
+
     func testDownloadingAnAutomaticVolumeOnlyMarksIt() async throws {
         let harness = device([(path: "book", pages: 3), (path: "s/1", pages: 3), (path: "s/2", pages: 3)])
         await harness.library.load()

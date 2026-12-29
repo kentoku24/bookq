@@ -684,12 +684,16 @@ final class ReaderSession {
             } else {
                 try await api.imageListing(folder: leaf)
             }
-            // The server lists a damaged file without pages; those that are
-            // here can still be read.
-            if listing.images.isEmpty, let names = deps.offline.downloadedNames(leaf: leaf) {
+            // The server lists a damaged file without pages. Some of them
+            // would open as a shorter book, and its place be saved.
+            if listing.images.isEmpty, let names = deps.offline.wholeCopy(of: leaf) {
                 return (ImagesResponse(folder: leaf, images: names, sizes: nil), false)
             }
             return (listing, true)
+        } catch APIError.status(404) where Self.isArchiveLeaf(leaf)
+                    && deps.offline.wholeCopy(of: leaf) == nil {
+            // What it says of a folder inside a damaged archive.
+            throw APIError.status(404)
         } catch {
             // Re-read: a download may have completed while we waited.
             if let names = deps.offline.downloadedNames(leaf: leaf) ?? downloaded {

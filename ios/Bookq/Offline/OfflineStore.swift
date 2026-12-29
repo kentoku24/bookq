@@ -711,8 +711,11 @@ final class OfflineStore {
                     return try await api.images(folder: leaf)
                 }
                 if isCurrent(job) { carrier?.requestAnswered(path) }
-                leafFiles[leaf] = names
-                totalFiles += names.count
+                // A damaged file is listed without pages: a whole copy of it
+                // needs no more than to be the user's.
+                let pages = names.isEmpty ? wholeCopy(of: leaf) ?? [] : names
+                leafFiles[leaf] = pages
+                totalFiles += pages.count
             }
             try checkAbort(job)
             listing.remove(path)
@@ -941,6 +944,12 @@ final class OfflineStore {
     func isFullyDownloaded(leaf: String) -> Bool {
         guard let rec = records[leaf] else { return false }
         return rec.pageCount > 0 && rec.cachedCount >= rec.pageCount
+    }
+
+    /// The page names of `leaf` when every page is here: enough to read it
+    /// without a listing, at the same places as before.
+    func wholeCopy(of leaf: String) -> [String]? {
+        isFullyDownloaded(leaf: leaf) ? records[leaf]?.names : nil
     }
 
     /// Cached image names for offline reading — listing ∩ existing files.
