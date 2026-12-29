@@ -554,10 +554,14 @@ final class CourierTests: XCTestCase {
     }
 
     /// A download that is taken up again fails because nobody answers, and
-    /// the app has not heard of that yet: this is no refusal.
+    /// the app has not heard of that yet: this is no refusal. Nor is it one
+    /// when the sign-in has run out and nobody answers its renewal.
     func testABrokenLineIsNoRefusal() async throws {
         let volumes = [(path: "mine", pages: 2)]
-        for status in [503, 404] {
+        // nil: no answer at all.
+        for status in [nil, 503, 401, 403, 404] {
+            let what = status.map(String.init) ?? "no answer"
+            let isRefusal = status == 403 || status == 404
             let gone = device(volumes)
             gone.showEverything()
             await gone.library.load()
@@ -573,22 +577,29 @@ final class CourierTests: XCTestCase {
             let news = AsyncGate(), isFirst = OSAllocatedUnfairLock(initialState: true)
             harness.outageNews = news
             let answer = KeepingHarness.answers(volumes)
-            StubURLProtocol.asyncHandler = { request in
-                guard request.url!.path == "/api/v1/images",
-                      isFirst.withLock({ first in
-                          defer { first = false }
-                          return first
-                      }) else { return answer(request) }
-                return .init(status: status, body: Data())
+            let isFailing = { @Sendable (request: URLRequest) -> Bool in
+                request.url!.path == "/api/v1/images" && isFirst.withLock { first in
+                    defer { first = false }
+                    return first
+                }
+            }
+            if let status {
+                StubURLProtocol.asyncHandler = { request in
+                    isFailing(request) ? .init(status: status, body: Data()) : answer(request)
+                }
+            } else {
+                KeepingHarness.serve(volumes)
+                StubURLProtocol.isUnanswered = isFailing
             }
             harness.showEverything()
             harness.courier.comeForward()
             let isOver = await eventually { harness.offline.toast != nil }
-            XCTAssertTrue(isOver, "\(status)")
-            XCTAssertTrue(harness.online.isOnline, "\(status)")
-            XCTAssertEqual(harness.offline.toast, status == 503 ? "DL完了" : "DL失敗")
-            XCTAssertEqual(harness.isWhole("mine"), status == 503)
-            XCTAssertEqual(noted(harness), [], "\(status)")
+            XCTAssertTrue(isOver, what)
+            XCTAssertTrue(harness.online.isOnline, what)
+            XCTAssertEqual(harness.offline.toast, isRefusal ? "DL失敗" : "DL完了", what)
+            XCTAssertEqual(harness.isWhole("mine"), !isRefusal, what)
+            XCTAssertEqual(noted(harness), [], what)
+            StubURLProtocol.isUnanswered = nil
             news.resume()
             listing.resume()
         }
