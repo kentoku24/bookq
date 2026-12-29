@@ -162,24 +162,33 @@ final class ReaderPreviewTests: XCTestCase {
         XCTAssertFalse(page.showsPreview)
     }
 
-    func testThePageReplacesThePreviewInPlace() async throws {
-        let server = bookServer()
+    /// For `testThePageReplacesThePreviewInPlace`. `trim`: the margins of
+    /// every page, which the device knows of.
+    private func checkThePageReplacesItsPreview(trim: [Double]? = nil) async throws {
+        var book = PreviewServer.Volume("Book", pages: 9)
+        if let trim { book.trim = trim }
+        let server = PreviewServer([book])
+        server.start()
         // The same drawing, small and full size.
         let small = TestPicture.fields(size: CGSize(width: 240, height: 348))
         let pack = TestPicture.pack(Array(repeating: small, count: 9))
         server.answerPreviews { _, _ in .init(status: 200, body: pack) }
         let monitor = PerfMonitor()
         PerfMonitor.shared = monitor
+        defer { PerfMonitor.shared = nil }
         func tick() {
             let now = CACurrentMediaTime()
             monitor.tick(timestamp: now, targetTimestamp: now + 1.0 / 120)
         }
 
-        let app = launch(server)
+        let app = launch(server, on: device.appendingPathComponent("cut \(trim != nil)"))
+        if trim != nil { await app.keepFacts("Book") }
         monitor.readerOpenBegan(at: CACurrentMediaTime())
         let (session, controller) = try await app.openReader("Book")
         let page = try XCTUnwrap(app.pageView(0, session, controller))
         let spread = try XCTUnwrap(page.superview as? SpreadView)
+        let crop = try XCTUnwrap(page.request?.target.crop)
+        XCTAssertEqual(crop == .whole, trim == nil)
         let previewed = await eventually { page.showsPreview }
         XCTAssertTrue(previewed)
         controller.view.layoutIfNeeded()
@@ -217,9 +226,9 @@ final class ReaderPreviewTests: XCTestCase {
         // Every point but those on a seam between two fields.
         var moved: [String] = []
         for y in stride(from: 2, to: after.height, by: 9) {
-            for x in stride(from: 2, to: after.width, by: 9) {
-                let column = CGFloat(x) * 3 / CGFloat(after.width)
-                let row = CGFloat(y) * 4 / CGFloat(after.height)
+            for x in stride(from: 2, to: after.width, by: 4) {
+                let column = (crop.x + crop.width * Double(x) / Double(after.width)) * 3
+                let row = (crop.y + crop.height * Double(y) / Double(after.height)) * 4
                 guard abs(column - column.rounded()) > 0.05 || column < 0.05 || column > 2.95,
                       abs(row - row.rounded()) > 0.05 || row < 0.05 || row > 3.95 else { continue }
                 if !after.isAt(x, y, before[x, y], within: 6) {
@@ -228,8 +237,14 @@ final class ReaderPreviewTests: XCTestCase {
             }
         }
         XCTAssertEqual(moved, [], "another part of the page is shown")
+    }
 
-        PerfMonitor.shared = nil
+    func testThePageReplacesThePreviewInPlace() async throws {
+        try await checkThePageReplacesItsPreview()
+        // Without its margins the page fills the frame with less of it, and so
+        // does the preview.
+        try await checkThePageReplacesItsPreview(trim: [0.08, 0.06, 0.08, 0.06])
+
         // On night paper both are printed: white is the paper's own colour.
         let night = bookServer()
         let white = [255, 255, 255], paper = [130, 113, 89]
