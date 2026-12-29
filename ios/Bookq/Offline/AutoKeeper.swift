@@ -254,7 +254,9 @@ final class AutoKeeper {
     /// Fetches what `volume` lacks. False: nothing more may be fetched now.
     private func keep(_ volume: OfflineVolume, _ run: Int) async -> Bool {
         let root = offline.directory
-        let saved = await Task.detached(priority: .utility) { volume.saved(in: root) }.value
+        // Not at a low priority: a busy device leaves that lying, and all of
+        // this waits for it.
+        let saved = await Task.detached(priority: .userInitiated) { volume.saved(in: root) }.value
         guard isCurrent(run) else { return false }
         fetch = Fetch(volume: volume, count: saved.count, bytes: saved.values.reduce(0, +))
         var room = measure()

@@ -44,7 +44,9 @@ final class SystemDevice: DeviceState {
     deinit { monitor.cancel() }
 
     func freeSpace() async -> Int64 {
-        await Task.detached(priority: .utility) {
+        // Awaited before every page, and in the last seconds in which pages
+        // can be handed to the system.
+        await Task.detached(priority: .userInitiated) {
             let values = try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(
                 forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
             // The first counts what the system would clear away for it, and

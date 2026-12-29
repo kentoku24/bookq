@@ -1,4 +1,6 @@
 import BookqCore
+import Combine
+import os
 import XCTest
 @testable import Bookq
 
@@ -691,6 +693,98 @@ final class LibraryStoreTests: XCTestCase {
             XCTAssertFalse(s.tree.isEmpty)
             XCTAssertNil(s.error)
         }
+    }
+
+    /// The 3 s poll mostly learns nothing new, and then nothing is told: what
+    /// is told redraws the shelf, and that makes the items of an open
+    /// long-press menu anew under the finger.
+    func testAPollThatLearnsNothingRedrawsNothing() async throws {
+        let answers = OSAllocatedUnfairLock(initialState: (tree: 200, seen: 200, roots: ["Secret"]))
+        let tree = StubURLProtocol.json(envelope(1))
+        StubURLProtocol.handler = { request in
+            let now = answers.withLock { $0 }
+            guard request.url?.path == "/api/v1/tree" else {
+                return StubURLProtocol.json(
+                    ["owner": "o", "revision": now.roots.count, "hiddenRoots": now.roots],
+                    status: now.seen)
+            }
+            return now.tree == 200 ? tree : .init(status: now.tree, body: Data())
+        }
+        let cache = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: cache) }
+        let api = api()
+        let visibility = VisibilityStore(apiProvider: { api }, cacheDir: cache)
+        let s = LibraryStore(api: api)
+        s.visibility = visibility
+        var told: [String] = []
+        let watches = [s.objectWillChange.sink { told.append("library") },
+                       visibility.objectWillChange.sink { told.append("visibility") }]
+        defer { watches.forEach { $0.cancel() } }
+        func poll() async -> Set<String> {
+            told = []
+            await s.load()
+            // The one that `load` starts is joined or made up for.
+            await visibility.refresh(afterChange: true)
+            return Set(told)
+        }
+
+        var first = await poll()
+        XCTAssertEqual(first, ["library", "visibility"], "the first answers")
+        XCTAssertFalse(s.tree.isEmpty)
+        XCTAssertEqual(visibility.status, .ready)
+
+        for (tree, seen) in [(304, 200), (500, 500), (503, 401)] {
+            answers.withLock { ($0.tree, $0.seen) = (tree, seen) }
+            first = await poll()
+            XCTAssertEqual(first.isEmpty, tree == 304, "\(tree) \(seen): the first time")
+            let asked = StubURLProtocol.requests.count
+            for _ in 0..<2 {
+                let again = await poll()
+                XCTAssertEqual(again, [], "\(tree) \(seen): and again")
+            }
+            XCTAssertGreaterThanOrEqual(StubURLProtocol.requests.count, asked + 4)
+        }
+
+        answers.withLock { ($0.tree, $0.seen, $0.roots) = (304, 200, ["Secret", "Other"]) }
+        let changed = await poll()
+        XCTAssertEqual(changed, ["library", "visibility"], "the errors are over, another is hidden")
+        XCTAssertNil(s.error)
+        XCTAssertTrue(visibility.isHidden("Other"))
+        // The other spelling of a name is another folder.
+        for name in ["\u{304C}", "\u{304B}\u{3099}"] {
+            answers.withLock { $0.roots = [name] }
+            let spelled = await poll()
+            XCTAssertEqual(spelled, ["visibility"])
+            XCTAssertEqual(visibility.hiddenRoots.first.map { Array($0.utf8) }, Array(name.utf8))
+        }
+    }
+
+    /// While there is no tree, that one is on its way does show, and that it
+    /// is over: with an empty library nothing else says so.
+    func testLoadingIsToldWhileThereIsNoTree() async {
+        let status = OSAllocatedUnfairLock(initialState: 500)
+        let empty = StubURLProtocol.json(["kind": "tree", "generation": 1, "nodes": [Any]()])
+        StubURLProtocol.handler = { _ in
+            let status = status.withLock { $0 }
+            return status == 200 ? empty : .init(status: status, body: Data())
+        }
+        let s = LibraryStore(api: api())
+        // Each one speaks before it is changed.
+        var told: [Bool] = []
+        let watch = s.objectWillChange.sink { told.append(s.loading) }
+        defer { watch.cancel() }
+        await s.load()
+        XCTAssertEqual(told, [false, true, true], "it begins, the error, it is over")
+        XCTAssertFalse(s.loading)
+
+        status.withLock { $0 = 200 }
+        await s.load()
+        XCTAssertNil(s.error)
+        status.withLock { $0 = 304 }
+        told = []
+        await s.load()
+        XCTAssertEqual(told, [false, true], "it begins, it is over")
+        XCTAssertFalse(s.loading)
     }
 
     /// Without a connection there is no server to ask for a scan: the pull

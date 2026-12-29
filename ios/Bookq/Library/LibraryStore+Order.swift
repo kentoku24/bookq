@@ -48,7 +48,7 @@ extension LibraryStore {
 }
 
 /// The order each browse level was last put in. A level is drawn far more
-/// often than its order changes (every poll, every saved page), and with
+/// often than its order changes (every saved page), and with
 /// thousands of works putting it in order takes longer than a frame.
 @MainActor
 final class LevelOrders {

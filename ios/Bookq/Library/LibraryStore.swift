@@ -29,7 +29,13 @@ final class LibraryStore: ObservableObject {
     /// The volumes `tree` lists without a page.
     private var pageless: [String] = []
     @Published private(set) var generation: Int = 0
-    @Published private(set) var loading = false
+    /// Told only while there is no tree, when it shows as 読み込み中…: the 3 s
+    /// poll must not redraw a shelf that stays as it is. Among the rest, that
+    /// makes the items of an open long-press menu anew, and a tap that is on
+    /// its way to one of them is lost (削除 did nothing).
+    private(set) var loading = false {
+        willSet { if tree.isEmpty { objectWillChange.send() } }
+    }
     @Published private(set) var error: String?
 
     /// Hidden-root judgment lives in VisibilityStore (server-owned,
@@ -121,8 +127,10 @@ final class LibraryStore: ObservableObject {
         }
         // Assign only on change: every @Published write re-renders the
         // whole browse grid, and a healthy 3 s poll would otherwise pay
-        // for an error→nil write that changes nothing.
-        if error != nil { error = nil }
+        // for an error→nil write that changes nothing. With a tree the last
+        // error stays until an answer comes: it is not shown then, and each
+        // poll of a server that fails would take it back and tell it again.
+        if error != nil, tree.isEmpty { error = nil }
         do {
             let result: TreeResult
             if loadedOnce && !force {
@@ -130,6 +138,7 @@ final class LibraryStore: ObservableObject {
             } else {
                 result = try await api.tree()
             }
+            if error != nil { error = nil }
             var treeChanged = false
             switch result {
             case .nodes(_, let tree, let gen, let etag):
@@ -150,7 +159,8 @@ final class LibraryStore: ObservableObject {
                 onTreeChanged()
             }
         } catch {
-            self.error = error.localizedDescription
+            let words = error.localizedDescription
+            if self.error != words { self.error = words }
         }
     }
 

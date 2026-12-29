@@ -163,6 +163,69 @@ final class PageImageViewTests: XCTestCase {
         XCTAssertTrue(view.displayedImage === shown)
     }
 
+    /// The request went out before the network came back and fails only
+    /// after: the signal has passed by then, so the page is asked for once
+    /// more. Not without end: a page that fails makes the app look for the
+    /// server, and that signal comes while the next request is under way.
+    func testAPageOnItsWayWhenTheNetworkReturnsIsAskedForAgain() async throws {
+        let server = Server()
+        let gates = (0..<4).map { _ in AsyncGate() }
+        let png = Self.makePNG(width: 600, height: 800)
+        let pipeline = pipeline(server) { n in
+            if n > gates.count { return png }
+            await gates[n - 1].wait()
+            throw URLError(.networkConnectionLost)
+        }
+        let view = PageImageView(frame: CGRect(x: 0, y: 0, width: 300, height: 400))
+        view.setRequest(ImageRequest(url: pageURL, target: oneX), pipeline: pipeline,
+                        priority: .high)
+        // Also the second time, when it is loaded for a signal that came
+        // after the failure was shown.
+        for first in [1, 3] {
+            await waitUntil { server.pages.withLock { $0 } == first }
+            ImageRetry.shared.networkReturned()
+            gates[first - 1].resume()
+            await waitUntil { server.pages.withLock { $0 } == first + 1 }
+            XCTAssertFalse(view.isShowingFailure, "\(first)")
+            ImageRetry.shared.networkReturned()
+            gates[first].resume()
+            await waitUntil { view.isShowingFailure || server.pages.withLock { $0 } > first + 1 }
+            XCTAssertTrue(view.isShowingFailure, "\(first)")
+            XCTAssertFalse(view.isLoading, "\(first)")
+            XCTAssertEqual(server.pages.withLock { $0 }, first + 1)
+
+            ImageRetry.shared.networkReturned()
+        }
+        await waitUntil { view.displayedImage != nil }
+        XCTAssertFalse(view.isShowingFailure)
+        XCTAssertEqual(server.pages.withLock { $0 }, 5)
+    }
+
+    /// A signal that came for one page does not count for the next one in
+    /// the same view.
+    func testTheNetworkCameBackForThePageThatWasOnItsWay() async throws {
+        let server = Server()
+        let first = AsyncGate(), second = AsyncGate()
+        let pipeline = pipeline(server) { n in
+            await (n == 1 ? first : second).wait()
+            throw URLError(.networkConnectionLost)
+        }
+        let view = PageImageView(frame: CGRect(x: 0, y: 0, width: 300, height: 400))
+        view.setRequest(ImageRequest(url: pageURL, target: oneX), pipeline: pipeline,
+                        priority: .high)
+        await waitUntil { server.pages.withLock { $0 } == 1 }
+        ImageRetry.shared.networkReturned()
+        let next = URL(string: "https://x.example/view/Series/vol1/p02.png")!
+        view.setRequest(ImageRequest(url: next, target: oneX), pipeline: pipeline,
+                        priority: .high)
+        await waitUntil { server.pages.withLock { $0 } == 2 }
+        first.resume()
+        second.resume()
+        await waitUntil { view.isShowingFailure }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(server.pages.withLock { $0 }, 2)
+    }
+
     /// A finger that magnifies a failed page, or lets go of it, does not ask
     /// for it. When something does, it comes in the detail wanted by then.
     func testAFailedPageIsNotAskedForWhenItIsMagnified() async throws {

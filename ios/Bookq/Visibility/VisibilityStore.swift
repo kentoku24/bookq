@@ -230,7 +230,10 @@ final class VisibilityStore: ObservableObject {
         let newSig = sig(revision, list)
         let changed = newSig != appliedSig
         self.revision = revision
-        hiddenRoots = Set(list)
+        // Written only when it differs, like `settle`. By bytes: NFC and NFD
+        // spellings are two folders on the server.
+        let hidden = Set(list)
+        if ServerPathSet(hidden) != ServerPathSet(hiddenRoots) { hiddenRoots = hidden }
         hiddenNorm = [:]
         for r in list {
             let k = normKey(r)
@@ -286,9 +289,18 @@ final class VisibilityStore: ObservableObject {
         await task.value
     }
 
+    /// How the last GET ended. Written only where it differs: the 3 s poll
+    /// asks each time, and every @Published write redraws the shelf
+    /// (`LibraryStore.loading`).
+    private func settle(_ status: Status, readOnly: Bool? = nil, error: LastError?) {
+        if self.status != status { self.status = status }
+        if let readOnly, self.readOnly != readOnly { self.readOnly = readOnly }
+        if lastError != error { lastError = error }
+    }
+
     /// One GET of the snapshot, adopted when it lands.
     private func performRefresh() async {
-        guard let api = apiProvider() else { status = .error; lastError = .fetch; return }
+        guard let api = apiProvider() else { return settle(.error, error: .fetch) }
         let cached = owner.flatMap { readCache(owner: $0) }
         let prevStatus = status
         let epoch = accountEpoch
@@ -311,7 +323,7 @@ final class VisibilityStore: ObservableObject {
             guard saves == saveGeneration else { refreshQueued = true; return }
 
             let downrev = (snap.owner == owner) && (snap.revision < revision)
-            status = .ready; readOnly = false; lastError = nil
+            settle(.ready, readOnly: false, error: nil)
             applySnapshot(owner: snap.owner, revision: snap.revision,
                           roots: snap.hiddenRoots,
                           force: snap.owner != owner, allowDownrev: true)
@@ -324,7 +336,7 @@ final class VisibilityStore: ObservableObject {
         } catch let e as APIError {
             guard epoch == accountEpoch else { return }
             if case .unauthorized = e {
-                status = .error; lastError = .auth
+                settle(.error, error: .auth)
             } else { resolveFetchFailure(cached: cached) }
         } catch {
             guard epoch == accountEpoch else { return }
@@ -336,14 +348,14 @@ final class VisibilityStore: ObservableObject {
     private func resolveFetchFailure(cached: CacheEnv?) {
         if let cached {
             // same-owner snapshot → read-only fallback (fail-closed data kept)
-            status = .readonly; readOnly = true; lastError = nil
+            settle(.readonly, readOnly: true, error: nil)
             applySnapshot(owner: cached.owner, revision: cached.revision,
                           roots: cached.hiddenRoots, cache: false)
         } else {
             // No snapshot at all: do NOT assume empty hidden set (would
             // expose everything) and NOT denied-by-default either — grid
             // shows the blocked state with retry.
-            status = .error; lastError = .fetch
+            settle(.error, error: .fetch)
         }
     }
 
