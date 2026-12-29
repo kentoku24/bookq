@@ -355,8 +355,7 @@ final class LibraryStore: ObservableObject {
 
     /// The records that show in the browse surface: offline all of them,
     /// online those of volumes the server lists without a page while every
-    /// page is here. With only some it would be a shorter book, and the place
-    /// in it would be saved over the one in the real book.
+    /// page is here: with only some it is no book (`isBroken`).
     private var shownRecords: ServerPathMap<OfflineStore.LeafRecord> {
         guard let offline else { return [:] }
         if offlineMode { return offline.records }

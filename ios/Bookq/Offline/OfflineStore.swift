@@ -952,6 +952,14 @@ final class OfflineStore {
         isFullyDownloaded(leaf: leaf) ? records[leaf]?.names : nil
     }
 
+    /// Every page name of `leaf`, as it was listed for the download, when at
+    /// least one of its pages is here. The others are missing in their
+    /// places: of the names that are here alone the reader would make a
+    /// shorter book, and save its place and length over the real ones.
+    func keptListing(of leaf: String) -> [String]? {
+        downloadedNames(leaf: leaf) == nil ? nil : records[leaf]?.names
+    }
+
     /// Cached image names for offline reading — listing ∩ existing files.
     func downloadedNames(leaf: String) -> [String]? {
         guard let rec = records[leaf] else { return nil }

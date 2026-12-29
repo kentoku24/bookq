@@ -232,6 +232,37 @@ final class ReaderSessionTests: XCTestCase {
         whole.close()
     }
 
+    /// The server does not answer and only the first 40 of 200 pages are here,
+    /// not the one being read: the book keeps its length and its place.
+    func testPartOfADownloadKeepsTheLengthOfTheBook() async throws {
+        let names = (1...200).map { String(format: "%03d.jpg", $0) }
+        try FileManager.default.createDirectory(at: offline.dirURL(for: "Loose"),
+                                                withIntermediateDirectories: true)
+        for name in names.prefix(40) {
+            try Data([0xFF]).write(to: offline.fileURL(folder: "Loose", name: name))
+        }
+        offline.testPut(.init(folder: "Loose", pageCount: 200, cachedCount: 40, bytes: 40,
+                              thumb: names[0], names: names, addedAt: 1, lastReadAt: 1))
+        StubURLProtocol.handler = { _ in StubURLProtocol.json([:], status: 503) }
+        for (n, failure) in [URLError.Code.timedOut, nil].enumerated() {
+            StubURLProtocol.failWith = failure
+            progress.record(path: "Loose", page: 150, total: 200)
+            let s = await loaded("Loose")
+            XCTAssertEqual(s.loadState, .ready, "\(n)")
+            XCTAssertEqual(s.counterText, "151 / 200", "\(n)")
+            XCTAssertEqual(s.work?.images.map(\.name), names, "\(n)")
+            s.turn(.next)
+            s.close()
+            XCTAssertEqual(progress.entries["Loose"]?.page, 151, "\(n)")
+            XCTAssertEqual(progress.entries["Loose"]?.total, 200, "\(n)")
+        }
+
+        // A record none of whose pages is here is no download.
+        try FileManager.default.removeItem(at: offline.dirURL(for: "Loose"))
+        let s = await loaded("Loose")
+        XCTAssertEqual(s.loadState, .failed("サーバーエラー (HTTP 503)"))
+    }
+
     func testListingFailureWithoutDownloadFails() async {
         StubURLProtocol.handler = { _ in StubURLProtocol.json([:], status: 404) }
         let s = await loaded("Loose")

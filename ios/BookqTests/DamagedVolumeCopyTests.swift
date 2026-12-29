@@ -1,5 +1,6 @@
 import BookqCore
 import os
+import UIKit
 import XCTest
 @testable import Bookq
 
@@ -209,6 +210,30 @@ final class DamagedVolumeCopyTests: XCTestCase {
             model.closeSoloReader()
         }
         XCTAssertFalse(model.online.isOnline)
+    }
+
+    /// Its card and its tile show the first page, from the device: the server
+    /// has no picture of it any more.
+    func testAWholeCopyKeepsItsCover() async throws {
+        try save(20, automatic: true)
+        try UIGraphicsImageRenderer(size: CGSize(width: 40, height: 60)).pngData {
+            UIColor.blue.setFill()
+            $0.fill(CGRect(x: 0, y: 0, width: 40, height: 60))
+        }.write(to: model.offline.fileURL(folder: Self.volume, name: Self.pages[0]))
+        let node = try XCTUnwrap(library.node(at: Self.volume)), size = CGSize(width: 40, height: 60)
+        for url in [
+            ContinueShelf.coverURL(Self.volume, node: node, api: model.api, widthClass: .compact,
+                                   scale: 2),
+            BrowseCover.folderURL(path: Self.volume, node: node, api: model.api, thumbWidth: 400),
+        ] {
+            let url = try XCTUnwrap(url)
+            XCTAssertEqual(url.path, "/thumb/\(Self.volume)/\(Self.pages[0])")
+            let request = try XCTUnwrap(BrowseCover.request(url: url, coverSize: size, scale: 1))
+            _ = try await ImagePipeline.shared.image(request)
+        }
+        XCTAssertFalse(StubURLProtocol.requests.contains {
+            $0.request.url?.path.hasPrefix("/thumb/") == true
+        })
     }
 
     /// Between its neighbours, in the header of the series, and as the volume

@@ -129,7 +129,7 @@ final class ReaderSession {
         volumes == 0 ? .milliseconds(1500) : .seconds(4)
     }
     /// A downloaded work never waits longer than this for a fresh listing
-    /// before opening from the downloaded page names.
+    /// before opening from the one kept with it.
     nonisolated static let offlineListingCap: Duration = .seconds(4)
     /// Ceiling on the listing wait for a partly downloaded chapter opened
     /// online (see `listing(forLeaf:)`).
@@ -658,24 +658,23 @@ final class ReaderSession {
         return work.spreads.first?.first ?? 0
     }
 
-    /// The leaf's listing, and whether the server sent it (false: the
-    /// downloaded names stood in after the listing failed, timed out or came
+    /// The leaf's listing, and whether the server sent it (false: the one
+    /// kept with the download stood in after it failed, timed out or came
     /// without a page).
     private func listing(forLeaf leaf: String,
                          api: BookqAPI) async throws -> (ImagesResponse, fromServer: Bool) {
         // Behind the screen the caps below would run out without a question
-        // asked, and the saved pages of half a chapter pass for all of it.
+        // asked, and the pages that are not here be missing without need.
         try await api.mayAsk()
-        let downloaded = deps.offline.downloadedNames(leaf: leaf)
+        let kept = deps.offline.keptListing(of: leaf)
         // The short cap holds only when the saved pages are the whole
         // chapter, or the device is offline. A partial download opened
-        // online waits for the real listing: capped at 4 s, a slow server
-        // opened a short chapter of only the saved pages, without a word,
-        // and saved that short total with the reading position. It still
-        // has a ceiling (`partialListingCap`): a network that died before
-        // the status noticed would otherwise hold the open for the
-        // request's own 60 s timeout before the saved pages stood in.
-        let cap: Duration? = downloaded == nil ? nil
+        // online waits for the real listing: its other pages can be read
+        // only while the server answers. It still has a ceiling
+        // (`partialListingCap`): a network that died before the status
+        // noticed would otherwise hold the open for the request's own 60 s
+        // timeout before the saved pages could be read.
+        let cap: Duration? = kept == nil ? nil
             : (deps.offline.isFullyDownloaded(leaf: leaf) || !deps.offline.onlineProvider())
                 ? Self.offlineListingCap : Self.partialListingCap
         do {
@@ -684,8 +683,8 @@ final class ReaderSession {
             } else {
                 try await api.imageListing(folder: leaf)
             }
-            // The server lists a damaged file without pages. Some of them
-            // would open as a shorter book, and its place be saved.
+            // The server lists a damaged file without pages. What is not here
+            // of it will never come: only a whole copy is a book.
             if listing.images.isEmpty, let names = deps.offline.wholeCopy(of: leaf) {
                 return (ImagesResponse(folder: leaf, images: names, sizes: nil), false)
             }
@@ -696,7 +695,7 @@ final class ReaderSession {
             throw APIError.status(404)
         } catch {
             // Re-read: a download may have completed while we waited.
-            if let names = deps.offline.downloadedNames(leaf: leaf) ?? downloaded {
+            if let names = deps.offline.keptListing(of: leaf) ?? kept {
                 return (ImagesResponse(folder: leaf, images: names, sizes: nil), false)
             }
             throw error
