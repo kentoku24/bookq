@@ -259,10 +259,22 @@ final class PageImageView: UIView {
             name: ImageRetry.networkReturnedNotification, object: nil)
     }
 
+    /// The network came back while the page was on its way. That request may
+    /// have gone out before: if it fails, the page is asked for once more.
+    /// Only once until it is here or has failed for the reader to see: a
+    /// request that gets no answer makes the app look for the server, so on
+    /// a line that drops only the pages every one would come with a signal.
+    private enum Return { case none, whileLoading, askedAgain }
+    private var networkReturn = Return.none
+
     /// The app found the server again (`AppModel.onlineRecovered`: a
     /// request got through, or the app came back to the foreground).
     @objc private func networkReturned() {
-        if failure == .temporary { load() }
+        if failure == .temporary {
+            load()
+        } else if loadTask != nil, networkReturn == .none {
+            networkReturn = .whileLoading
+        }
     }
 
     override func layoutSubviews() {
@@ -311,6 +323,10 @@ final class PageImageView: UIView {
             setPriority(priority)
             return
         }
+        // The same page in another size can join the bytes that are out.
+        if request?.url != self.request?.url || pipeline !== self.pipeline {
+            networkReturn = .none
+        }
         self.pipeline = pipeline
         self.priority = priority
         self.request = request
@@ -349,6 +365,7 @@ final class PageImageView: UIView {
 
     func prepareForReuse() {
         cancelLoad()
+        networkReturn = .none
         request = nil
         activeRequest = nil
         resolutionFactor = 1
@@ -454,6 +471,7 @@ final class PageImageView: UIView {
                     let fade = self.shownURL != target.url && self.backdrop == nil
                         && self.isCovered?() != true
                     self.loadTask = nil
+                    self.networkReturn = .none
                     self.present(image, as: target, url: target.url, fade: fade)
                     self.onLoading?()
                     return
@@ -462,6 +480,11 @@ final class PageImageView: UIView {
                 } catch {
                     guard !Task.isCancelled, let self, self.activeRequest == target else { return }
                     let failure = PageFailure(error)
+                    if failure == .temporary, self.networkReturn == .whileLoading {
+                        self.networkReturn = .askedAgain
+                        // Not another pass of this loop: those are counted.
+                        return self.load()
+                    }
                     if failure == .unreadable, self.asksAgain, !askedAgain,
                        pipeline.allowsSecondAsk(for: target.url) {
                         askedAgain = true
@@ -551,6 +574,7 @@ final class PageImageView: UIView {
         // coarse one. Its preview stays: it is all there is to read, and
         // the ⚠ goes on top of it.
         if showsPlaceholder, !showsPreview { clearImage() }
+        networkReturn = .none
         self.failure = failure
         stopSpinner()
         if shownURL == nil, let url = request?.url, let preview = preview?() {

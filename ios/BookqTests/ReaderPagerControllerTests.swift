@@ -604,7 +604,7 @@ final class ReaderPagerControllerTests: XCTestCase {
         prefs.landscapePeek = true
         try usePages([5: CGSize(width: 300, height: 200)])
         let (session, controller) = try await openReader(page: 4, size: Self.landscape)
-        await waitUntil { session.pageAR[5] != nil }
+        await waitUntil { session.pageAR[5] != nil && controller.tellsFailure(ofPage: 4) }
         controller.view.layoutIfNeeded()
         XCTAssertNil(session.pageAR[4])
 
