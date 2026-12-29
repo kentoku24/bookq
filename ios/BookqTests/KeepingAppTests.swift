@@ -404,32 +404,29 @@ final class KeepingAppTests: XCTestCase {
     func testTheAppIsHereUntilItIsBehindTheScreen() async throws {
         let app = try await start(isOnScreen: false)
         let api = try XCTUnwrap(app.model.api)
-        func asks() async -> Bool {
+        func check(asks: Bool, line: UInt = #line) async {
             StubURLProtocol.requests = []
             let listing = Task { try await api.imageListing(folder: "book") }
-            await settle()
             defer { listing.cancel() }
-            return paths.contains("/api/v1/images")
+            if !asks { await settle() }
+            let isAsked = await eventually(within: asks ? 5 : 0) { paths.contains("/api/v1/images") }
+            XCTAssertEqual(isAsked, asks, line: line)
         }
         app.model.appPhaseChanged(.inactive)
         await leave(app)
-        let isAsked = await asks()
-        XCTAssertFalse(isAsked)
+        await check(asks: false)
         app.model.appPhaseChanged(.inactive)
         app.model.appPhaseChanged(.active)
         app.model.appPhaseChanged(.inactive)
         await settle()
-        let asksInactive = await asks()
-        XCTAssertTrue(asksInactive)
+        await check(asks: true)
         // Back before it was done with leaving, and gone again.
         app.model.appPhaseChanged(.background)
         app.model.appPhaseChanged(.inactive)
         await settle()
-        let asksOnceBack = await asks()
-        XCTAssertTrue(asksOnceBack)
+        await check(asks: true)
         await leave(app)
-        let asksGone = await asks()
-        XCTAssertFalse(asksGone)
+        await check(asks: false)
     }
 
     /// The refresh tokens that were used.
@@ -717,6 +714,7 @@ final class KeepingAppTests: XCTestCase {
             XCTAssertTrue(isUnderway, goes)
             app.model.appPhaseChanged(.background)
             XCTAssertEqual(app.owed, ["mine"], goes)
+            XCTAssertTrue(app.model.screenGate.isOpen, "\(goes): it still hands over")
             switch goes {
             case "sign-out": app.model.logout()
             case "expiry":
@@ -727,6 +725,7 @@ final class KeepingAppTests: XCTestCase {
                 app.model.serverURLChanged()
             }
             XCTAssertFalse(app.hasNote, goes)
+            XCTAssertFalse(app.model.screenGate.isOpen, goes)
             // Leaving once more, before the download has noticed.
             app.model.appPhaseChanged(.active)
             app.model.appPhaseChanged(.background)

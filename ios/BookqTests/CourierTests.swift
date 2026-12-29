@@ -479,13 +479,10 @@ final class CourierTests: XCTestCase {
             stuck.isSaving = true
             if ends == "late" { stuck.time.left = 14 }
             stuck.courier.leave()
-            if ends == "late" {
-                await settle(0.05)
-            } else {
-                stuck.time.runOut()
-            }
+            if ends == "runs out" { stuck.time.runOut() }
+            let isOver = await eventually { !stuck.time.isRunning }
+            XCTAssertTrue(isOver, ends)
             XCTAssertEqual(stuck.shuts.first, true, ends)
-            XCTAssertFalse(stuck.time.isRunning, ends)
         }
 
         // Nor does it fetch on by itself when it is woken after that.
@@ -524,8 +521,8 @@ final class CourierTests: XCTestCase {
             let answer = AsyncGate()
             harness.refresh = { await answer.wait() }
             harness.courier.leave()
-            await settle(0.05)
-            XCTAssertEqual(harness.renewals, 1)
+            let isAsked = await eventually { harness.renewals == 1 }
+            XCTAssertTrue(isAsked)
             // Stopped before the answer, and woken.
             harness.time.left = 0.5
             let isOver = await eventually { !harness.time.isRunning }

@@ -195,6 +195,8 @@ final class DamagedVolumeCopyTests: XCTestCase {
 
     /// The same few pages can be read without the server, in their places.
     func testOfflineSomePagesAreEnough() async throws {
+        let found = library.folderMatches("第2巻")
+        XCTAssertEqual(found.count, 1)
         StubURLProtocol.failWith = .notConnectedToInternet
         model.online.reportFail()
         XCTAssertFalse(model.online.isOnline)
@@ -203,6 +205,10 @@ final class DamagedVolumeCopyTests: XCTestCase {
             try save(count, automatic: automatic)
             XCTAssertEqual(card, "p.16 / 20", what)
             XCTAssertEqual(tiles.map(\.isBroken), [false, false], what)
+            // Also in the results of a search from before.
+            let results = SearchResultsView.localItems(found, besides: [], in: library)
+            XCTAssertEqual(results.map(\.isBroken), [false], what)
+            XCTAssertEqual(results.map { BrowseModel.drillsDown($0.node) }, [false], what)
             model.openWork(Self.volume)
             let session = try await presented()
             XCTAssertEqual(session.counterText, "16 / 20", what)
