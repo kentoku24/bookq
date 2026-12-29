@@ -15,8 +15,10 @@
 #       2 the library is not the fixture
 #       3 the Mac stayed too busy to measure
 #
-# The simulator is used as it is: never created, erased or shut down. The
-# server is the script's own; it needs the port to be free.
+# The simulator is used as it is: booted if need be, never created, erased or
+# shut down. The Bookq on it is replaced, though, and starts over: its sign-in,
+# server, settings and downloads are gone afterwards. The server is the
+# script's own; it needs the port to be free.
 # Env: BOOKQ_PERF_PORT (8080), DERIVED_DATA_PATH, CARGO_TARGET_DIR.
 set -euo pipefail
 
@@ -89,7 +91,9 @@ cargo build --manifest-path rust/Cargo.toml -p viewer-rs
 VIEWER="${CARGO_TARGET_DIR:-rust/target}/debug/viewer-rs"
 
 # --- a quiet Mac ---------------------------------------------------------
-# The simulator shares the CPU: on a busy Mac every number is the load's.
+# The simulator shares the CPU: on a busy Mac every number is the load's. Its
+# own start is part of that, so it is up before the wait.
+xcrun simctl bootstatus "$UDID" -b > /dev/null
 CORES="$(sysctl -n hw.ncpu)"
 load() { sysctl -n vm.loadavg | awk '{ print $2 }'; }
 quiet() { awk -v load="$(load)" -v cores="$CORES" 'BEGIN { exit !(load <= cores) }'; }
