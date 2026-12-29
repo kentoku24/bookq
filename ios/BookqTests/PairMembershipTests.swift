@@ -272,6 +272,73 @@ final class PairMembershipTests: XCTestCase {
         XCTAssertEqual(pair.status, .ended(reason: "left"))
     }
 
+    /// The line takes the seat, but breaks under the LEAVE. The other device
+    /// has heard nothing, so it is said again on the next line.
+    func testALeaveThatDidNotGetOutIsSaidAgain() async throws {
+        for lost in ["RESUME", "LEAVE"] {
+            await startOver()
+            try await bench.startReading(as: .leader)
+            exchange.isDown = true
+            await bench.cut()
+            let before = exchange.lines.count
+            pair.leave()
+            let isTried = await eventually { self.exchange.lines.count == before + 1 }
+            XCTAssertTrue(isTried, lost)
+            exchange.isDown = false
+            exchange.losesNext = lost
+            await bench.pass(2)
+            if lost == "LEAVE" {
+                await exchange.accept(try await exchange.next("RESUME"), PairExchange.seat(.leader))
+            }
+            let isGivenUp = await eventually {
+                self.exchange.heard.last?.type == "CLOSED"
+                    && self.exchange.heard.last?.line == before + 1
+            }
+            XCTAssertTrue(isGivenUp, lost)
+            XCTAssertEqual(exchange.heard("LEAVE").count, 0, lost)
+
+            await bench.pass(3)
+            let resume = try await exchange.next("RESUME")
+            XCTAssertEqual(resume.line, before + 2, lost)
+            await exchange.accept(resume, PairExchange.seat(.leader))
+            let isLeft = await eventually {
+                self.exchange.heard.filter { $0.line == resume.line }.map(\.type)
+                    == ["RESUME", "LEAVE", "CLOSED"]
+            }
+            XCTAssertTrue(isLeft, lost)
+            await bench.pass(30)
+            XCTAssertEqual(exchange.lines.count, before + 3, "\(lost): said once")
+        }
+    }
+
+    /// The LEAVE of the last pair is still on its way when the next pair
+    /// begins. It must not end that one.
+    func testALateLeaveSparesTheNextPair() async throws {
+        try await bench.startReading(as: .leader)
+        let old = try XCTUnwrap(exchange.lines.last)
+        await old.hold("LEAVE")
+        pair.leave()
+        await settle()
+        let isHeld = await old.isHolding
+        XCTAssertTrue(isHeld)
+
+        try await bench.enterPair(as: .leader)
+        await exchange.state(.selecting, nil)
+        let isPaired = await eventually { self.pair.isLive && self.pair.paired }
+        XCTAssertTrue(isPaired)
+        await old.letGo()
+        let isLeft = await eventually {
+            self.exchange.heard.filter { $0.line == 0 }.suffix(2).map(\.type) == ["LEAVE", "CLOSED"]
+        }
+        XCTAssertTrue(isLeft)
+        await settle()
+        XCTAssertTrue(pair.isLive)
+        XCTAssertEqual(pair.status, .paired)
+        XCTAssertNotNil(bench.savedSeat)
+        XCTAssertEqual(exchange.heard.filter { $0.line == 1 && $0.type == "CLOSED" }.count, 0)
+        XCTAssertNil(model.notice)
+    }
+
     func testLeavingGivesUpAfterFiveMinutes() async throws {
         try await bench.startReading(as: .follower)
         exchange.isDown = true

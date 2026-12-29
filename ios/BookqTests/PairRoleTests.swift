@@ -169,6 +169,150 @@ final class PairRoleTests: XCTestCase {
         XCTAssertTrue(model.showsPairedReader)
     }
 
+    // MARK: The next work
+
+    private static let next = PairExchange.Book(folder: "作品B/第1話", epoch: 2)
+
+    private func startOver() async {
+        bench.tearDown()
+        PairBench.stubHTTP()
+        bench = await PairBench.open()
+    }
+
+    /// The leader closes the shared book and picks another one. The server
+    /// has not opened it yet.
+    private func pickTheNext(file: StaticString = #filePath, line: UInt = #line) async throws {
+        try await bench.startReading(as: .leader)
+        model.suppressPairedReader()
+        let isSaid = await eventually { self.exchange.activities == ["selecting"] }
+        XCTAssertTrue(isSaid, file: file, line: line)
+        await exchange.state(.selecting)
+        let isSelecting = await eventually { self.pair.phase == .selecting }
+        XCTAssertTrue(isSelecting, file: file, line: line)
+        model.openWork(Self.next.folder)
+        _ = try await exchange.next("OPEN_WORK", file: file, line: line)
+    }
+
+    private func assertTheNextIsOpen(_ what: String, file: StaticString = #filePath,
+                                     line: UInt = #line) async {
+        let isOpen = await eventually {
+            self.model.showsPairedReader && self.pair.projection?.ref
+                == PairPageRef(folder: Self.next.folder, name: "p1.png")
+        }
+        XCTAssertTrue(isOpen, what, file: file, line: line)
+        XCTAssertFalse(pair.isBrowsing, what, file: file, line: line)
+        XCTAssertEqual(exchange.activities.filter { $0 == "selecting" }.count, 1, what,
+                       file: file, line: line)
+    }
+
+    private func leaveAndComeBack() async {
+        let said = exchange.activities.count
+        model.appPhaseChanged(.background)
+        model.appPhaseChanged(.active)
+        let isSaid = await eventually { self.exchange.activities.count >= said + 2 }
+        XCTAssertTrue(isSaid)
+        await settle()
+    }
+
+    private enum Meanwhile: CaseIterable { case follower, leader, line }
+
+    /// The work was opened while somebody was away. However the leader comes
+    /// back after that, "selecting" would take both out of it again.
+    func testAWorkOpenedWhileSomebodyIsAwayStaysOpen() async throws {
+        for away in Meanwhile.allCases {
+            for lineBreaks in [false, true] {
+                let what = "\(away) away, then the \(lineBreaks ? "line" : "app")"
+                await startOver()
+                try await pickTheNext()
+                switch away {
+                case .follower:
+                    await exchange.state(.paused, follower: "suspended")
+                    let isPaused = await eventually { self.pair.phase == .paused }
+                    XCTAssertTrue(isPaused, what)
+                    XCTAssertTrue(pair.isBrowsing, "\(what): nothing is open yet")
+                    await exchange.table(Self.next)
+                    await exchange.state(.paused, Self.next, follower: "suspended")
+                case .leader:
+                    model.appPhaseChanged(.background)
+                    await exchange.table(Self.next)
+                    await exchange.state(.paused, Self.next, leader: "suspended")
+                    let isHeard = await eventually { self.pair.lastState?.workEpoch == 2 }
+                    XCTAssertTrue(isHeard, what)
+                    model.appPhaseChanged(.active)
+                case .line:
+                    await bench.cut()
+                    await bench.pass(1)
+                    try await bench.acceptResume(.reading, Self.next)
+                }
+                await settle()
+                await assertTheNextIsOpen(what)
+
+                if lineBreaks {
+                    await bench.cut()
+                    await bench.pass(1)
+                    try await bench.acceptResume(.paused, Self.next)
+                    let isBack = await eventually { self.pair.isLive }
+                    XCTAssertTrue(isBack, what)
+                    await settle()
+                } else {
+                    await leaveAndComeBack()
+                }
+                await assertTheNextIsOpen("\(what), afterwards")
+            }
+        }
+    }
+
+    /// The process was stopped when the server opened the work: that is
+    /// heard only after the app is back in front.
+    func testAWorkOpenedWhileTheAppWasStoppedStaysOpen() async throws {
+        try await pickTheNext()
+        await exchange.lines.last?.leaveActivityToTheTest()
+        model.appPhaseChanged(.background)
+        model.appPhaseChanged(.active)
+        let isSaid = await eventually {
+            self.exchange.activities == ["selecting", "suspended", "active"]
+        }
+        XCTAssertTrue(isSaid)
+        await settle()
+        await exchange.table(Self.next)
+        await exchange.state(.paused, Self.next, leader: "suspended")
+        for said in exchange.heard("SET_ACTIVITY").suffix(2) { await exchange.accept(said) }
+        await exchange.state(.reading, Self.next)
+        await settle()
+        await assertTheNextIsOpen("stopped")
+    }
+
+    /// The work could not be opened, so the leader is still looking for one.
+    func testAWorkThatDoesNotOpenKeepsTheChoice() async throws {
+        try await pickTheNext()
+        await exchange.say(["type": "ERROR", "sessionId": "s1", "code": "not_found"])
+        await exchange.state(.selecting)
+        await settle()
+        XCTAssertTrue(pair.isBrowsing)
+
+        await leaveAndComeBack()
+        XCTAssertEqual(exchange.activities, ["selecting", "suspended", "active", "selecting"])
+
+        // The server was not told of a line that broke: it still knows.
+        for (phase, isRepeated) in [(PairPhase.selecting, false), (.paused, true)] {
+            let said = exchange.activities.count
+            await bench.cut()
+            await bench.pass(1)
+            await exchange.accept(try await exchange.next("RESUME"), PairExchange.seat(.leader))
+            await settle()
+            XCTAssertEqual(exchange.activities.count, said, "\(phase): too early to tell")
+            await exchange.state(phase)
+            let isBack = await eventually { self.pair.isLive }
+            XCTAssertTrue(isBack, "\(phase)")
+            await settle()
+            XCTAssertEqual(Array(exchange.activities.dropFirst(said)),
+                           isRepeated ? ["selecting"] : [], "\(phase)")
+            XCTAssertTrue(pair.isBrowsing, "\(phase)")
+        }
+    }
+
+    // MARK: -
+
     func testAClosedReaderIgnoresAShift() async throws {
         try await bench.startReading(as: .follower)
         model.suppressPairedReader()
