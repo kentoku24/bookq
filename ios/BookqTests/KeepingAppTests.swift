@@ -272,6 +272,10 @@ final class KeepingAppTests: XCTestCase {
         await load.value
         XCTAssertEqual(session.loadState, .ready)
         XCTAssertEqual(session.work?.images.map(\.name), names)
+        // The image pipeline is everybody's: what the reader has asked it for
+        // must be over before the next test.
+        session.close()
+        await settle()
     }
 
     // MARK: - Behind the screen
