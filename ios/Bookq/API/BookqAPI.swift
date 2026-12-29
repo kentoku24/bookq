@@ -151,6 +151,8 @@ final class BookqAPI: Sendable {
         // replay the request with the rotated Bearer (refresh rotation is
         // serialized inside AuthManager, so parallel 401s coalesce).
         if http.statusCode == 401, let tokenRefresher {
+            // The app can have left since the request went out.
+            try await mayAsk()
             // The first leg can come back after the app rebuilt its client
             // (server switch, re-login). Don't start a refresh for a scope
             // that is gone — it would rotate the replacement session's

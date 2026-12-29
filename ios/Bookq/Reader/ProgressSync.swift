@@ -38,6 +38,8 @@ final class ProgressSync {
     /// sign-in, which brings a new `ProgressSync`.
     private var unauthorized = false
     private var inFlight = false
+    /// A record is on its way to the server.
+    var isSending: Bool { inFlight }
     private var timer: Task<Void, Never>?
     private var sendTask: Task<Void, Never>?
     private var lastSentKey: String?

@@ -208,8 +208,9 @@ final class AppModel: ObservableObject {
     /// after the app has left the screen. From the first server on.
     private(set) var autoKeeper: AutoKeeper?
     private(set) var courier: Courier?
-    /// Open once the app, all its windows together, has been on the screen.
-    private let screenGate: ScreenGate
+    /// Open while the app, all its windows together, is on the screen, and
+    /// until it is done with leaving it (`Courier.leave`).
+    let screenGate: ScreenGate
     /// `boot()` waits for that with its probe.
     private var isProbeDue = false
     /// The chapter the shared reader came from and the one it is in.
@@ -362,8 +363,12 @@ final class AppModel: ObservableObject {
             isReady: { [weak self] in self?.phase == .ready },
             isOnline: { [weak self] in self?.online.isOnline ?? false },
             isShown: { [weak self] in self?.visibility.guardPath($0) == .allow },
-            refresh: { [weak self] in _ = await self?.auth.refreshAccessToken() },
+            refresh: { [weak self] in _ = await self?.renewSignIn() },
             isRefreshing: { [weak self] in self?.auth.isRefreshing ?? false },
+            isSaving: { [weak self] in
+                self?.progress.sync?.isSending == true || self?.notes.sync?.isBusy == true
+            },
+            shut: { [weak self] in self?.screenGate.close() },
             originalImages: { [weak self] in self?.config.originalImages ?? false }))
         if screenGate.isOpen { courier?.comeForward() }
         courier?.follow(online)
@@ -560,7 +565,17 @@ final class AppModel: ObservableObject {
     /// `AuthManager` fixes the refresh target: a client retired while its
     /// 401 hopped over must not rotate the replacement session's token.
     func refreshAccessToken(for lease: CredentialScope.Lease) async -> String? {
-        guard lease.isCurrent else { return nil }
+        await renewSignIn { lease.isCurrent }
+    }
+
+    /// Every renewal of the sign-in goes this way: none begins behind the
+    /// screen (`ScreenGate`). `isWanted` is asked in the turn in which it
+    /// begins.
+    private func renewSignIn(isWanted: () -> Bool = { true }) async -> String? {
+        while !screenGate.isOpen {
+            guard (try? await screenGate.pass()) != nil else { return nil }
+        }
+        guard isWanted() else { return nil }
         return await auth.refreshAccessToken()
     }
 
@@ -755,23 +770,20 @@ final class AppModel: ObservableObject {
     /// The app came or went: the phase of all its windows together, which a
     /// launch without one never reports.
     func appPhaseChanged(_ phase: ScenePhase) {
-        // It comes on the screen before it is active.
-        if phase != .background {
-            screenGate.open()
-            if isProbeDue, let api {
-                isProbeDue = false
-                Task { await probe(api) }
-            }
+        // One started behind the screen has not left it.
+        guard phase != .background else {
+            if screenGate.isOpen { courier?.leave() }
+            return
         }
-        switch phase {
-        case .active:
-            pair.scenePhase(.active)
-            courier?.comeForward()
-        case .background:
-            courier?.leave()
-        default:
-            break
+        // It comes on the screen before it is active, and can leave again
+        // without having been.
+        screenGate.open()
+        if isProbeDue, let api {
+            isProbeDue = false
+            Task { await probe(api) }
         }
+        if phase == .active { pair.scenePhase(.active) }
+        if phase == .active || courier?.isAway == true { courier?.comeForward() }
     }
 
     /// The presentation host reports cover on/off — the tree poll pauses
@@ -838,7 +850,7 @@ final class AppModel: ObservableObject {
             return (last.path, ref)
         }
         pair.mayMove = { [weak self] in self?.pairWork == .shown }
-        pair.renewToken = { [weak self] in _ = await self?.auth.refreshAccessToken() }
+        pair.renewToken = { [weak self] in _ = await self?.renewSignIn() }
         pair.onLive = { [weak self] in
             guard let self, let alone = self.pairPicks.lineIsBack() else { return }
             self.openWork(alone.folder, fromStart: alone.fromStart)
@@ -1115,7 +1127,7 @@ final class AppModel: ObservableObject {
     func foregrounded() {
         guard phase == .ready else { return }
         Task {
-            _ = await auth.refreshAccessToken()
+            _ = await renewSignIn()
             // A refresh rejected just now already moved to .login: the
             // signed-out scope (host|anon) must not purge the decoded
             // pages a same-account re-login re-presents.

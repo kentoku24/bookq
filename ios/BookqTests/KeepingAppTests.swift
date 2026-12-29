@@ -118,9 +118,11 @@ final class KeepingAppTests: XCTestCase {
     override func tearDown() async throws { StubURLProtocol.reset() }
 
     private func start(isOnScreen: Bool = true, owed: [String] = [],
-                       hidden: [String]? = [], hasShelf: Bool = false) async throws -> KeepingApp {
+                       hidden: [String]? = [], hasShelf: Bool = false,
+                       refreshToken: String = "") async throws -> KeepingApp {
         let app = try await KeepingApp(Self.volumes, isOnScreen: isOnScreen, owed: owed,
-                                       hidden: hidden, hasShelf: hasShelf)
+                                       hidden: hidden, hasShelf: hasShelf,
+                                       refreshToken: refreshToken)
         addTeardownBlock { @MainActor in app.end() }
         return app
     }
@@ -233,9 +235,6 @@ final class KeepingAppTests: XCTestCase {
             XCTAssertTrue(isKnown)
             XCTAssertEqual(app.model.auth.user?.email, isTaken ? KeepingApp.me : nil)
             // A sign-in is good for one renewal.
-            let renewals = StubURLProtocol.requests.compactMap {
-                StubURLProtocol.decodedBody($0)?["refresh_token"] as? String
-            }
             XCTAssertEqual(renewals.filter { $0 == "r1" }.count, 1)
             _ = await (book.result, page.result)
             await settle()
@@ -275,6 +274,167 @@ final class KeepingAppTests: XCTestCase {
         XCTAssertEqual(session.work?.images.map(\.name), names)
     }
 
+    // MARK: - Behind the screen
+
+    /// The app leaves the screen, and is done with it.
+    private func leave(_ app: KeepingApp, line: UInt = #line) async {
+        app.model.appPhaseChanged(.background)
+        let isQuiet = await eventually { !app.model.screenGate.isOpen }
+        XCTAssertTrue(isQuiet, line: line)
+    }
+
+    /// Hours later the line is there and the sign-in has run out.
+    private func signInRunsOut() {
+        let answer = Self.signInRanOut(isTaken: true)
+        StubURLProtocol.isUnanswered = nil
+        StubURLProtocol.asyncHandler = { answer($0) }
+        StubURLProtocol.requests = []
+    }
+
+    private var paths: [String] { StubURLProtocol.requests.map { $0.request.url!.path } }
+
+    /// The app stays in memory, and the system wakes it when the transfers
+    /// are over. What was to be tried again long ago is due then, maybe
+    /// before the app hears of the transfers.
+    func testARetryDueBehindTheScreenKeepsTheSignIn() async throws {
+        let app = try await start(refreshToken: "r1")
+        let sync = try XCTUnwrap(app.model.progress.sync), due = AsyncGate()
+        sync.sleep = { _ in await due.wait() }
+        StubURLProtocol.isUnanswered = { $0.httpMethod == "PUT" }
+        app.model.progress.record(path: "mine", page: 1, total: 3)
+        await leave(app)
+        sync.flush()
+        XCTAssertTrue(sync.isSending)
+        await settle()
+        XCTAssertFalse(paths.contains("/api/v1/reading-positions"), "that was too late")
+        app.model.appPhaseChanged(.active)
+        let isTried = await eventually {
+            self.paths.contains("/api/v1/reading-positions") && !sync.isSending
+        }
+        XCTAssertTrue(isTried)
+        await leave(app)
+
+        signInRunsOut()
+        due.resume()
+        let pair = Task { await app.model.pair.renewToken?() }
+        await settle()
+        XCTAssertTrue(sync.isSending, "it was due")
+        var replies = 0
+        app.model.courier?.woken { replies += 1 }
+        app.transfers.receiver?.transfersDelivered()
+        XCTAssertEqual(replies, 1)
+        await settle()
+        XCTAssertEqual(paths, [])
+
+        // Opened at last: it goes out by itself, and the sign-in holds.
+        app.model.appPhaseChanged(.inactive)
+        let isSaved = await eventually { app.model.progress.entries["mine"]?.unsent != true }
+        XCTAssertTrue(isSaved)
+        await pair.value
+        XCTAssertEqual(app.model.auth.user?.email, KeepingApp.me)
+        XCTAssertEqual(renewals.filter { $0 == "r1" }.count, 1)
+    }
+
+    /// The answer to a request from before can come after the app has left.
+    func testALateAnswerBehindTheScreenKeepsTheSignIn() async throws {
+        let app = try await start(refreshToken: "r1")
+        let api = try XCTUnwrap(app.model.api), late = AsyncGate()
+        signInRunsOut()
+        let answer = Self.signInRanOut(isTaken: true)
+        StubURLProtocol.asyncHandler = { request in
+            if request.url!.path == "/api/v1/images" { await late.wait() }
+            return answer(request)
+        }
+        let listing = Task { try await api.imageListing(folder: "book") }
+        let isOut = await eventually { StubURLProtocol.hits(path: "api/v1/images") == 1 }
+        XCTAssertTrue(isOut)
+        await leave(app)
+        late.resume()
+        await settle()
+        XCTAssertEqual(paths, ["/api/v1/images"])
+
+        app.model.appPhaseChanged(.active)
+        let names = try await listing.value.images
+        XCTAssertEqual(names, KeepingHarness.names(2))
+        XCTAssertEqual(renewals, ["r1"])
+    }
+
+    /// What the app sends as it leaves still goes, with a new sign-in when it
+    /// takes one: the page being read, and a note of a moment ago.
+    func testWhatIsSentOnLeavingStillGoes() async throws {
+        for what in ["page", "note"] {
+            let app = try await start(refreshToken: "r1")
+            signInRunsOut()
+            let answer = Self.signInRanOut(isTaken: true)
+            StubURLProtocol.asyncHandler = { request in
+                // Longer than the app takes to leave.
+                if ["/api/v1/reading-positions", "/api/v1/reader-state"].contains(request.url!.path) {
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                }
+                return answer(request)
+            }
+            if what == "page" { app.model.progress.record(path: "mine", page: 1, total: 3) }
+            if what == "note" {
+                app.model.notes.sync?.sleep = { _ in try await Task.sleep(nanoseconds: 300_000_000) }
+                let page = PageRef(name: "p0.jpg", folder: "mine")
+                app.model.notes.set([(PageNote.bookmark.key(for: page), .object([:]))])
+            }
+            app.model.appPhaseChanged(.background)
+            // The reader hears of it on its own.
+            if what == "page" { app.model.progress.sync?.flush() }
+            let isQuiet = await eventually { !app.model.screenGate.isOpen }
+            XCTAssertTrue(isQuiet, what)
+            XCTAssertEqual(renewals, ["r1"], what)
+            if what == "page" {
+                XCTAssertNotEqual(app.model.progress.entries["mine"]?.unsent, true)
+            } else {
+                XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/reader-state"), 3,
+                               "refused, asked again and sent")
+            }
+            app.end()
+        }
+    }
+
+    /// The control centre does not make the app leave. Opened and closed
+    /// again before it was active, it has left all the same.
+    func testTheAppIsHereUntilItIsBehindTheScreen() async throws {
+        let app = try await start(isOnScreen: false)
+        let api = try XCTUnwrap(app.model.api)
+        func asks() async -> Bool {
+            StubURLProtocol.requests = []
+            let listing = Task { try await api.imageListing(folder: "book") }
+            await settle()
+            defer { listing.cancel() }
+            return paths.contains("/api/v1/images")
+        }
+        app.model.appPhaseChanged(.inactive)
+        await leave(app)
+        let isAsked = await asks()
+        XCTAssertFalse(isAsked)
+        app.model.appPhaseChanged(.inactive)
+        app.model.appPhaseChanged(.active)
+        app.model.appPhaseChanged(.inactive)
+        await settle()
+        let asksInactive = await asks()
+        XCTAssertTrue(asksInactive)
+        // Back before it was done with leaving, and gone again.
+        app.model.appPhaseChanged(.background)
+        app.model.appPhaseChanged(.inactive)
+        await settle()
+        let asksOnceBack = await asks()
+        XCTAssertTrue(asksOnceBack)
+        await leave(app)
+        let asksGone = await asks()
+        XCTAssertFalse(asksGone)
+    }
+
+    /// The refresh tokens that were used.
+    private var renewals: [String] {
+        StubURLProtocol.requests.compactMap {
+            StubURLProtocol.decodedBody($0)?["refresh_token"] as? String
+        }
+    }
+
     /// The access token is no longer good. `isTaken`: the server renews it.
     private static func signInRanOut(isTaken: Bool)
         -> @Sendable (URLRequest) -> StubURLProtocol.Response {
@@ -291,6 +451,10 @@ final class KeepingAppTests: XCTestCase {
                 return .init(status: 401, body: Data())
             case "/api/v1/version":
                 return StubURLProtocol.json(["version": "test", "api": "v1"])
+            case "/api/v1/reading-positions" where request.httpMethod == "PUT":
+                return StubURLProtocol.json(["status": "ok"])
+            case "/api/v1/reader-state":
+                return StubURLProtocol.json(["rev": 1, "items": [Any]()])
             default:
                 return others(request)
             }
@@ -582,7 +746,7 @@ final class KeepingAppTests: XCTestCase {
         XCTAssertEqual(app.model.offline.records["book"]?.isAutomatic, true)
 
         KeepingHarness.serve(Self.volumes, isReachable: false)
-        await app.model.online.reportFail()?.value
+        _ = await app.model.online.reportFail()?.value
         XCTAssertFalse(app.model.online.isOnline)
         StubURLProtocol.requests = []
         let suite = "keeping-app-\(UUID().uuidString)"

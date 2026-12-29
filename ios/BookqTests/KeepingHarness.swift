@@ -80,8 +80,18 @@ final class StubTransfers: PageTransfers {
 final class StubTime: AwayTime {
     var left: TimeInterval = 28
     private(set) var isRunning = false
-    func begin() { isRunning = true }
+    private var ranOut: () -> Void = {}
+    func begin(_ ranOut: @escaping @MainActor () -> Void) {
+        isRunning = true
+        self.ranOut = ranOut
+    }
     func end() { isRunning = false }
+
+    /// The system takes back what is left of it.
+    func runOut() {
+        ranOut()
+        end()
+    }
 }
 
 /// The stores of one account on a device of its own, wired as `AppModel`
@@ -100,6 +110,8 @@ final class KeepingHarness {
         var outageNews: AsyncGate?
         var asked = 0
         var refreshing = 0
+        var isSaving = false
+        var shuts: [Bool] = []
 
         func renew() async {
             asked += 1
@@ -150,6 +162,13 @@ final class KeepingHarness {
         get { state.outageNews }
         set { state.outageNews = newValue }
     }
+    /// What the app sent as it left is still out.
+    var isSaving: Bool {
+        get { state.isSaving }
+        set { state.isSaving = newValue }
+    }
+    /// How often the app went quiet, and whether it still had time then.
+    var shuts: [Bool] { state.shuts }
     /// Set like in the settings: what is too much goes at once.
     var limit: Int64 {
         get { state.limit }
@@ -211,6 +230,7 @@ final class KeepingHarness {
         online.reportSuccess()
 
         let library = library, visibility = visibility, device = device, clock = clock
+        let time = time
         keeper = AutoKeeper(.init(
             api: { api }, library: { library }, offline: offline, progress: progress,
             visibility: visibility, facts: facts, previews: previews, device: device,
@@ -222,6 +242,7 @@ final class KeepingHarness {
             transfers: transfers, time: time, isReady: { state.isReady },
             isOnline: { online.isOnline }, isShown: { visibility.guardPath($0) == .allow },
             refresh: { await state.renew() }, isRefreshing: { state.refreshing > 0 },
+            isSaving: { state.isSaving }, shut: { state.shuts.append(time.isRunning) },
             originalImages: { false },
             sleep: { _ in try? await Task.sleep(nanoseconds: 1_000_000) }))
         courier.follow(online)

@@ -458,6 +458,93 @@ final class CourierTests: XCTestCase {
         XCTAssertEqual(idle.renewals, 0)
     }
 
+    /// The system can stop the app once it has left, and wake it at any
+    /// moment. It is quiet by then, and not before all is sent.
+    func testTheAppIsQuietBeforeItIsStopped() async throws {
+        let harness = try await waiting(pages: 3)
+        harness.isSaving = true
+        harness.courier.leave()
+        let isHandedOver = await eventually { harness.transfers.all.count == 3 }
+        XCTAssertTrue(isHandedOver)
+        await settle(0.05)
+        XCTAssertEqual(harness.shuts, [], "the page being read is not saved yet")
+        harness.isSaving = false
+        let isOver = await eventually { !harness.time.isRunning }
+        XCTAssertTrue(isOver)
+        XCTAssertEqual(harness.shuts, [true], "once, and while it had time")
+
+        // There may never be an answer, nor the time that was promised.
+        for ends in ["late", "runs out"] {
+            let stuck = try await waiting(pages: 3)
+            stuck.isSaving = true
+            if ends == "late" { stuck.time.left = 14 }
+            stuck.courier.leave()
+            if ends == "late" {
+                await settle(0.05)
+            } else {
+                stuck.time.runOut()
+            }
+            XCTAssertEqual(stuck.shuts.first, true, ends)
+            XCTAssertFalse(stuck.time.isRunning, ends)
+        }
+
+        // Nor does it fetch on by itself when it is woken after that.
+        let volumes = [(path: "mine", pages: 4)], first = AsyncGate()
+        let cut = device(volumes)
+        cut.showEverything()
+        KeepingHarness.serve(volumes, hold: { _ in await first.wait() })
+        cut.offline.download(path: "mine", leaves: ["mine"])
+        let isUnderway = await eventually { cut.hits("mine") == 1 }
+        XCTAssertTrue(isUnderway)
+        cut.courier.leave()
+        await settle(0.05)
+        cut.time.runOut()
+        first.resume()
+        await settle()
+        XCTAssertEqual(cut.hits("mine"), 1)
+
+        // Back in time, it goes on.
+        let back = try await waiting(pages: 3)
+        back.isSaving = true
+        back.courier.leave()
+        await settle(0.05)
+        back.courier.comeForward()
+        back.isSaving = false
+        await settle(0.05)
+        XCTAssertEqual(back.shuts, [])
+        back.time.runOut()
+        XCTAssertEqual(back.shuts, [])
+    }
+
+    /// The system stops the app again as soon as it hears that the app is
+    /// done with the transfers.
+    func testTheSystemWaitsForTheAnswerToARenewal() async throws {
+        for isAnswered in [true, false] {
+            let harness = try await waiting(pages: 3)
+            let answer = AsyncGate()
+            harness.refresh = { await answer.wait() }
+            harness.courier.leave()
+            await settle(0.05)
+            XCTAssertEqual(harness.renewals, 1)
+            // Stopped before the answer, and woken.
+            harness.time.left = 0.5
+            let isOver = await eventually { !harness.time.isRunning }
+            XCTAssertTrue(isOver)
+            harness.time.left = 28
+            var replies = 0
+            harness.courier.woken { replies += 1 }
+            harness.transfers.receiver?.transfersDelivered()
+            await settle(0.05)
+            XCTAssertEqual(replies, 0)
+            if isAnswered { answer.resume() } else { harness.time.left = 0.5 }
+            let isTold = await eventually { replies == 1 }
+            XCTAssertTrue(isTold, "answered: \(isAnswered)")
+            harness.transfers.receiver?.transfersDelivered()
+            XCTAssertEqual(replies, 1)
+            answer.resume()
+        }
+    }
+
     /// A page can wait for a new sign-in itself, and then it does not end
     /// when it is taken back. The others go all the same.
     func testARequestThatDoesNotEndKeepsNothingBack() async throws {
@@ -520,7 +607,7 @@ final class CourierTests: XCTestCase {
 
             KeepingHarness.serve(volumes, isReachable: false)
             // Something the user asked for has failed.
-            await harness.online.reportFail()?.value
+            _ = await harness.online.reportFail()?.value
             XCTAssertEqual(harness.online.state, .offline)
             if change == "hidden" {
                 harness.visibility.testApply(owner: "o", revision: 2, roots: ["book"])
@@ -543,7 +630,7 @@ final class CourierTests: XCTestCase {
         let pages = harness.transfers.pages
         XCTAssertEqual(pages.count, 3)
         KeepingHarness.serve([(path: "book", pages: 3)], isReachable: false)
-        await harness.online.reportFail()?.value
+        _ = await harness.online.reportFail()?.value
         XCTAssertEqual(harness.online.state, .offline)
         harness.courier.comeForward()
         let isCalledOff = await eventually { harness.transfers.active.isEmpty }
@@ -732,7 +819,7 @@ final class CourierTests: XCTestCase {
 
         harness.courier.comeForward()
         KeepingHarness.serve(volumes)
-        await harness.online.retry().value
+        _ = await harness.online.retry().value
         let isThere = await eventually { harness.isWhole("mine") }
         XCTAssertTrue(isThere)
         XCTAssertEqual(harness.offline.toast, "DL完了")
@@ -795,7 +882,7 @@ final class CourierTests: XCTestCase {
                 KeepingHarness.serve(volumes, isReachable: false)
                 harness.showEverything()
                 harness.time.left = 28
-                await harness.online.reportFail()?.value
+                _ = await harness.online.reportFail()?.value
                 XCTAssertEqual(harness.online.state, .offline)
                 harness.courier.comeForward()
                 let isBack = await eventually {

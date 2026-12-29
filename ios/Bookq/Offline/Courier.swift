@@ -7,7 +7,8 @@ import UIKit
 @MainActor
 protocol AwayTime: AnyObject {
     var left: TimeInterval { get }
-    func begin()
+    /// `ranOut`: the system takes it back before `end()`.
+    func begin(_ ranOut: @escaping @MainActor () -> Void)
     func end()
 }
 
@@ -16,9 +17,10 @@ final class BackgroundTime: AwayTime {
 
     var left: TimeInterval { UIApplication.shared.backgroundTimeRemaining }
 
-    func begin() {
+    func begin(_ ranOut: @escaping @MainActor () -> Void) {
         end()
         task = UIApplication.shared.beginBackgroundTask(withName: "pages") { [weak self] in
+            ranOut()
             self?.end()
         }
     }
@@ -57,6 +59,11 @@ final class Courier {
         var refresh: () async -> Void
         /// Somebody has asked for that, and there is no answer yet.
         var isRefreshing: () -> Bool
+        /// Something the app sends as it leaves, like the page being read,
+        /// is still to be answered.
+        var isSaving: () -> Bool = { false }
+        /// Nothing goes out any more until the app is back (`ScreenGate`).
+        var shut: () -> Void = {}
         var originalImages: () -> Bool
         var sleep: (TimeInterval) async -> Void = {
             try? await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000))
@@ -110,7 +117,7 @@ final class Courier {
     private let deps: Dependencies
     private var offline: OfflineStore { deps.offline }
 
-    private var isAway = false
+    private(set) var isAway = false
     /// The app has been on the screen. The system can start it for the
     /// transfers alone, and stops it again as soon as it has heard of them:
     /// what began then would be cut off.
@@ -187,23 +194,38 @@ final class Courier {
 
     // MARK: - Leaving
 
-    /// The app is in the background.
+    /// The app is in the background. One that has not come forward has
+    /// nothing to hand over, but may have asked for something.
     func leave() {
-        guard isOnScreen else { return }
+        guard !isAway else { return }
         isAway = true
         isHandingOver = false
         turn += 1
-        let turn = turn
-        note()
-        deps.time.begin()
-        renewSignIn()
+        let turn = turn, wasForward = hasComeForward
+        if wasForward { note() }
+        deps.time.begin { [weak self] in self?.goQuiet(turn) }
+        if wasForward { renewSignIn() }
         Task {
-            await recall?.value
-            await wait(turn, until: Self.lastCall) { isFetching }
-            if self.turn == turn { await handOver(turn) }
+            if wasForward {
+                await recall?.value
+                await wait(turn, until: Self.lastCall) { isFetching }
+                if self.turn == turn { await handOver(turn) }
+            }
+            // The windows can hear a moment later that they are gone.
+            await deps.sleep(Self.look)
+            await wait(turn, until: Self.renewAt) { deps.isSaving() }
+            goQuiet(turn)
             await wait(turn, until: Self.atTheEnd) { isRenewing }
             if self.turn == turn { deps.time.end() }
         }
+    }
+
+    /// The system may stop the app from here on, and wake it for a moment at
+    /// any time: nothing begins before it is back.
+    private func goQuiet(_ turn: Int) {
+        guard self.turn == turn else { return }
+        isHandingOver = true
+        deps.shut()
     }
 
     /// Waits while `isOpen`, and until only `last` seconds are left.
@@ -403,6 +425,7 @@ final class Courier {
         deps.keeper.stop()
         order = nil
         _ = callOff()
+        if isAway { deps.shut() }
         deps.time.end()
     }
 
@@ -547,6 +570,12 @@ extension Courier: PageTransfersReceiver {
         guard let reply else { return }
         self.reply = nil
         offline.flushPendingWrites()
-        reply()
+        guard isRenewing else { return reply() }
+        // The app is stopped once it has replied.
+        let turn = turn
+        Task {
+            await wait(turn, until: Self.atTheEnd) { isRenewing }
+            reply()
+        }
     }
 }
