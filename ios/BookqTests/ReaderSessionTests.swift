@@ -2755,6 +2755,45 @@ final class ReaderSessionTests: XCTestCase {
         XCTAssertGreaterThan(try XCTUnwrap(progress.entries["Long"]?.ts), 9000)
     }
 
+    /// The page promised is the second of two: they open together, not the
+    /// two of the saved page, and it is the one that is saved.
+    func testAPromisedPageOpensInItsSpread() async throws {
+        progress.nowMs = { 1500 }
+        progress.mergeRemote(path: "Long", page: 8, total: 10, ts: 1000)
+        let saved = try await reading("Long", viewport: Self.landscape)
+        let pairs = try XCTUnwrap(saved.work).spreads
+        XCTAssertEqual(pairs[safe: saved.currentSpread]?.contains(8), true)
+        saved.close()
+        let pair = try XCTUnwrap(pairs.dropFirst().first { $0.count == 2 && !$0.contains(8) })
+
+        let s = try await reading("Long", hop: ReaderHop(path: "Long", page: pair[1]),
+                                  viewport: Self.landscape)
+        XCTAssertEqual(s.work?.spreads[safe: s.currentSpread], pair)
+        XCTAssertEqual(s.currentIdx, pair[1])
+        s.close()
+        XCTAssertEqual(progress.entries["Long"]?.page, pair[1])
+        XCTAssertGreaterThan(try XCTUnwrap(progress.entries["Long"]?.ts), 1000)
+    }
+
+    /// The page on screen was picked from the page list: nobody has gone on
+    /// from it, and the reader still goes where the reading did.
+    func testPickingThePageOnScreenIsNoTurn() async throws {
+        for (viewport, ts) in [(Self.portrait, 1000), (Self.landscape, 3000)] {
+            progress.mergeRemote(path: "Long", page: 2, total: 10, ts: ts)
+            let s = try await reading("Long", viewport: viewport)
+            XCTAssertEqual(s.currentIdx, 2)
+            // As `OverviewView` does.
+            s.goTo(page: 2, animated: false)
+            XCTAssertEqual(s.currentIdx, 2)
+            progress.mergeRemote(path: "Long", page: 7, total: 10, ts: ts + 1000)
+            XCTAssertEqual(s.currentIdx, 7)
+            XCTAssertNil(s.elsewhere)
+            XCTAssertEqual(s.wayBack?.text, "Long 3ページへ戻る")
+            s.close()
+            XCTAssertEqual(progress.entries["Long"]?.ts, ts + 1000, "nor a reading of its own")
+        }
+    }
+
     /// The chapter that was left still has its record, older than the one
     /// of the chapter that was turned down: going back must outdo that one.
     func testGoingBackToAChapterMakesItsRecordTheNewest() async throws {
