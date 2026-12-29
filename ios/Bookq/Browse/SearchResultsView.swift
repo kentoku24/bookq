@@ -109,12 +109,14 @@ struct SearchResultsView: View {
     /// returned is not listed twice (two cells with one `tile:` identifier
     /// would also be ambiguous). By bytes: the NFD sibling of a returned
     /// NFC folder still shows. The matches were found when the search ran:
-    /// a folder hidden since then is left out here.
+    /// a folder hidden since then is left out here, and a damaged volume has
+    /// the pages the device can show of it now.
     static func localItems(_ matches: [FolderMatch], besides serverPaths: ServerPathSet,
                            in library: LibraryStore) -> [BrowseGridItem] {
         matches
             .filter { !serverPaths.contains($0.path) && library.isListed($0.path) }
-            .map { BrowseGridItem(kind: .folder, path: $0.path, node: $0.node,
+            .map { BrowseGridItem(kind: .folder, path: $0.path,
+                                  node: library.node(at: $0.path) ?? $0.node,
                                   meta: $0.node.metadata, chain: $0.chain,
                                   isBroken: library.isBroken($0.path)) }
     }
