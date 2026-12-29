@@ -311,6 +311,17 @@ final class PairMembershipTests: XCTestCase {
         }
     }
 
+    /// That takes a line that says so. Closed before the LEAVE it has no
+    /// connection either, and must not keep quiet about it.
+    func testNothingIsSentOnAClosedLine() async {
+        let line = PairSocket()
+        await line.closeSocket()
+        do {
+            try await line.send("{}")
+            XCTFail("sent")
+        } catch {}
+    }
+
     /// The LEAVE of the last pair is still on its way when the next pair
     /// begins. It must not end that one.
     func testALateLeaveSparesTheNextPair() async throws {
