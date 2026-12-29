@@ -23,6 +23,8 @@ final class ReaderStateSync {
     private let api: BookqAPI
     private var timer: Task<Void, Never>?
     private var running: Task<Void, Never>?
+    /// A change is about to go out, or on its way.
+    var isBusy: Bool { timer != nil || running != nil }
     /// Another round is due, also when one is under way: that one may have
     /// looked at the server, or at the unsent notes, too early.
     private var isDue = false
@@ -44,6 +46,7 @@ final class ReaderStateSync {
         timer?.cancel()
         timer = Task { [weak self, sleep] in
             guard (try? await sleep(Self.changeDelay)) != nil, !Task.isCancelled else { return }
+            self?.timer = nil
             await self?.run()
         }
     }
@@ -52,6 +55,7 @@ final class ReaderStateSync {
     func detach() {
         notes = nil
         timer?.cancel()
+        timer = nil
         running?.cancel()
     }
 

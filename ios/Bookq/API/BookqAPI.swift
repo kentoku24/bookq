@@ -151,6 +151,8 @@ final class BookqAPI: Sendable {
         // replay the request with the rotated Bearer (refresh rotation is
         // serialized inside AuthManager, so parallel 401s coalesce).
         if http.statusCode == 401, let tokenRefresher {
+            // The app can have left since the request went out.
+            try await mayAsk()
             // The first leg can come back after the app rebuilt its client
             // (server switch, re-login). Don't start a refresh for a scope
             // that is gone — it would rotate the replacement session's
@@ -238,11 +240,16 @@ final class BookqAPI: Sendable {
 
     private static let unansweredStatuses = [502, 503, 504]
 
-    /// The same of what a request threw: the server did not answer it.
+    /// The same of what a request threw: the server did not answer it. Nor
+    /// did it with 401, as long as there is a sign-in: then the renewal got no
+    /// answer. Refused, it would have ended the sign-in.
     static func saysUnreachable(_ error: any Error) -> Bool {
         if let error = error as? URLError { return isUnreachable(error) }
-        if case APIError.status(let status) = error { return unansweredStatuses.contains(status) }
-        return false
+        switch error {
+        case APIError.status(let status): return unansweredStatuses.contains(status)
+        case APIError.unauthorized(let status): return status == 401
+        default: return false
+        }
     }
 
     /// Decode JSON or map a non-2xx status to APIError.

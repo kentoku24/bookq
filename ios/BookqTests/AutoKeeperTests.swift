@@ -221,7 +221,7 @@ final class AutoKeeperTests: XCTestCase {
         await harness.library.load()
         let reader = await harness.open("a/1")
         KeepingHarness.serve(volumes, isReachable: false)
-        await harness.online.reportFail()?.value
+        _ = await harness.online.reportFail()?.value
         XCTAssertEqual(harness.online.state, .offline)
         for _ in 0..<14 { reader.turn(.next) }
         let isSaved = await eventually {
