@@ -226,6 +226,22 @@ final class ReaderPanelLayoutTests: XCTestCase {
         }
     }
 
+    /// A card instead of the pages keeps to the middle until it would lie
+    /// under the panel.
+    func testACardKeepsClearOfThePanel() {
+        func middle(_ height: CGFloat, _ panelTop: CGFloat?) -> CGFloat {
+            ReaderPanelLayout.cardMiddle(height: height, screen: 354, panelTop: panelTop)
+        }
+        XCTAssertEqual(middle(206, nil), 177)
+        XCTAssertEqual(middle(206, 288), 177, "it just fits")
+        XCTAssertEqual(middle(206, 287), 143.5)
+        XCTAssertEqual(middle(206, 254), 127)
+        XCTAssertEqual(middle(254, 254), 127)
+        // Too high for that: from the top on, and never out of the screen.
+        XCTAssertEqual(middle(300, 254), 158)
+        XCTAssertEqual(middle(338, 254), 177)
+    }
+
     func testButtonsWrapWhenTheyDoNotFit() {
         XCTAssertEqual(ReaderPanelLayout.rows(of: 6, in: 331), [6])
         XCTAssertEqual(ReaderPanelLayout.rows(of: 9, in: 331), [7, 2])

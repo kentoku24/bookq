@@ -95,6 +95,19 @@ public struct ReaderPanelLayout: Equatable, Sendable {
         screenHeight < lowScreen
     }
 
+    /// Kept free above and below a card that is as high as the screen.
+    public static let cardMargin: CGFloat = 8
+
+    /// Where the middle of a card of `height` goes that stands in for the
+    /// pages, from the top of the safe area, which is `screen` high: into the
+    /// middle of it, unless that would bring it to the panel. Then it goes
+    /// between the top and the panel, and if it is higher than that, to the
+    /// top, over the panel.
+    public static func cardMiddle(height: CGFloat, screen: CGFloat, panelTop: CGFloat?) -> CGFloat {
+        guard let panelTop, (screen + height) / 2 + cardMargin > panelTop else { return screen / 2 }
+        return height <= panelTop ? panelTop / 2 : cardMargin + height / 2
+    }
+
     /// How many of `count` buttons go into each row of `width`.
     static func rows(of count: Int, in width: CGFloat) -> [Int] {
         let perRow = max(Int(width / target), 1)

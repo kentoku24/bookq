@@ -1,6 +1,16 @@
 import BookqCore
 import SwiftUI
 
+/// Where the panel begins, from the top of the safe area; nil while there is
+/// none.
+struct ReaderPanelTop: PreferenceKey {
+    static let defaultValue: CGFloat? = nil
+
+    static func reduce(value: inout CGFloat?, nextValue: () -> CGFloat?) {
+        value = value ?? nextValue()
+    }
+}
+
 /// Everything there is to operate while reading, in one panel at the bottom:
 /// the upper part of the page stays in view and the thumb of the hand that
 /// holds the phone reaches every button.
@@ -38,6 +48,7 @@ struct ReaderPanel: View {
                     : text.chapterButtonWidth(ReaderControl.nextChapter.label),
                 drawerHeight: drawerHeight(low: low))
             panel(layout, low: low)
+                .preference(key: ReaderPanelTop.self, value: layout.panel.minY)
         }
     }
 

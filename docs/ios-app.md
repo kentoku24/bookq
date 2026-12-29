@@ -293,6 +293,12 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
 空けておくので、「明るさ」ではパネルの高さが変わらない。絵を並べる「見開きの組み」は 1 段より
 高いので、そこでも上へ伸びる。
 
+読み込みの失敗や空の本を知らせるカード（`ReaderMessageCard`）は画面の中央に出す。横向きの
+スマートフォンのようにパネルと重なる大きさでは、上の安全領域とパネルの間の中央へ動かす
+（`ReaderPanelLayout.cardMiddle`、パネルの上端は `ReaderPanelTop`）。そこにも収まらない大きな文字では
+パネルに重ね、画面に収まらない文はボタンの上でスクロールする。ボタンの名前は切らず、並べて入らなければ
+縦に積む。
+
 ### ページ送り
 
 - ページングは UIKit のネイティブ `UIScrollView`（`isPagingEnabled`）。スワイプは

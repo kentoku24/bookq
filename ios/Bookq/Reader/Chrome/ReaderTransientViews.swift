@@ -9,10 +9,13 @@ import SwiftUI
 /// the spinner never do, so reading continues underneath them.
 struct ReaderTransientLayer: View {
     let session: ReaderSession
+    /// Where the panel below begins (`ReaderPanelTop`).
+    let panelTop: CGFloat?
     let onClose: () -> Void
 
-    init(session: ReaderSession, onClose: @escaping () -> Void) {
+    init(session: ReaderSession, panelTop: CGFloat? = nil, onClose: @escaping () -> Void) {
         self.session = session
+        self.panelTop = panelTop
         self.onClose = onClose
     }
 
@@ -34,7 +37,7 @@ struct ReaderTransientLayer: View {
                                 ? .opacity
                                 : .opacity.combined(with: .offset(y: -10)))
             }
-            stateContent
+            ClearOfPanel(panelTop: panelTop) { stateContent }
         }
         .animation(reduceMotion ? .easeInOut(duration: 0.2) : .smooth(duration: 0.28),
                    value: session.chapterBanner)
@@ -121,6 +124,28 @@ struct ReaderChapterBanner: View {
     }
 }
 
+/// Puts what is shown instead of the pages where the panel leaves it in sight
+/// (`ReaderPanelLayout.cardMiddle`).
+private struct ClearOfPanel: Layout {
+    let panelTop: CGFloat?
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews,
+                       cache: inout ()) {
+        let room = ProposedViewSize(width: bounds.width,
+                                    height: bounds.height - 2 * ReaderPanelLayout.cardMargin)
+        for view in subviews {
+            let middle = ReaderPanelLayout.cardMiddle(height: view.sizeThatFits(room).height,
+                                                      screen: bounds.height, panelTop: panelTop)
+            view.place(at: CGPoint(x: bounds.midX, y: bounds.minY + middle), anchor: .center,
+                       proposal: room)
+        }
+    }
+}
+
 /// Centered card for a load that cannot show pages: a failure (with 再試行)
 /// or an empty folder. Only the card takes touches; the chrome's ✕ and the
 /// rest of the screen stay usable.
@@ -133,7 +158,29 @@ struct ReaderMessageCard: View {
     let onClose: () -> Void
     let retry: (() -> Void)?
 
+    @Environment(\.dynamicTypeSize) private var textSize
+
     var body: some View {
+        // Text that is too large for the screen scrolls above the buttons.
+        ViewThatFits(in: .vertical) {
+            VStack(spacing: 14) {
+                words
+                buttons
+            }
+            VStack(spacing: 14) {
+                ScrollView { words }
+                buttons
+            }
+        }
+        .padding(22)
+        .frame(maxWidth: textSize.isAccessibilitySize ? 560 : 340)
+        .readerChromeSurface(RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .accessibilityElement(children: .contain)
+        .padding(.horizontal, 24)
+    }
+
+    private var words: some View {
         VStack(spacing: 14) {
             Image(systemName: systemImage)
                 .font(.system(size: 30, weight: .semibold))
@@ -148,35 +195,51 @@ struct ReaderMessageCard: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
-                        .lineLimit(4)
-                }
-            }
-            HStack(spacing: 10) {
-                WakingButton(action: onClose) {
-                    Text("閉じる")
-                        .font(.body.weight(.semibold))
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                }
-                .buttonStyle(.bordered)
-                .tint(Color.primary)
-                .accessibilityIdentifier(closeIdentifier)
-                if let retry {
-                    WakingButton(action: retry) {
-                        Label("再試行", systemImage: "arrow.clockwise")
-                            .font(.body.weight(.semibold))
-                            .foregroundStyle(Color.black)
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .accessibilityIdentifier("readerRetryBtn")
+                        .lineLimit(textSize.isAccessibilitySize ? nil : 4)
                 }
             }
         }
-        .padding(22)
-        .frame(maxWidth: 340)
-        .readerChromeSurface(RoundedRectangle(cornerRadius: 26, style: .continuous))
-        .contentShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
-        .padding(24)
-        .accessibilityElement(children: .contain)
+        .frame(maxWidth: .infinity)
+    }
+
+    /// Beside each other while their names fit on a line each, else one above
+    /// the other.
+    private var buttons: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                closeButton
+                retryButton
+            }
+            VStack(spacing: 10) {
+                closeButton
+                retryButton
+            }
+        }
+        .lineLimit(1)
+        .minimumScaleFactor(0.5)
+    }
+
+    private var closeButton: some View {
+        WakingButton(action: onClose) {
+            Text("閉じる")
+                .font(.body.weight(.semibold))
+                .frame(maxWidth: .infinity, minHeight: 44)
+        }
+        .buttonStyle(.bordered)
+        .tint(Color.primary)
+        .accessibilityIdentifier(closeIdentifier)
+    }
+
+    @ViewBuilder private var retryButton: some View {
+        if let retry {
+            WakingButton(action: retry) {
+                Label("再試行", systemImage: "arrow.clockwise")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(Color.black)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+            }
+            .buttonStyle(.borderedProminent)
+            .accessibilityIdentifier("readerRetryBtn")
+        }
     }
 }
