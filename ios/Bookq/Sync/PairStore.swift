@@ -812,12 +812,11 @@ final class PairStore: ObservableObject {
         }
         if leavesOnceBound {
             leave()
-        } else if requestType == "RESUME" {
+        } else if requestType == "RESUME", suspended {
             // The server re-marks a resumed member 'active' — a locally
             // asserted suspension must be re-sent or the session un-pauses
             // for a member nobody can see.
-            if suspended { setActivity("suspended") }
-            else if isBrowsing { setActivity("selecting") }
+            setActivity("suspended")
         }
     }
 
@@ -978,12 +977,16 @@ final class PairStore: ObservableObject {
         // browses, whatever a late STATE has said.
         case .loading, .reading: if isOtherWork || closedMark == nil { isBrowsing = false }
         case .waiting: isBrowsing = false
-        case .paused: break
+        // Says nothing of browsing, which goes on behind it — but a work that
+        // was opened has ended it.
+        case .paused: if isOtherWork { isBrowsing = false }
         }
 
         let isBack = !isCurrent
         isCurrent = true
         noteReader()
+        // `selecting` is the server's own word for it.
+        if isBack, snap.phase != .selecting { sayBrowsing() }
         // The book changed while the line was gone: the page of the old one
         // is not where the pair is.
         if isBack, hasBook, !holdsManifest(of: snap) { projection = nil }
@@ -1180,10 +1183,23 @@ final class PairStore: ObservableObject {
         status == .connecting && transport != nil && entryCont == nil && member == nil
     }
 
-    func setActivity(_ state: String) {
+    /// `taken` is called once the server has answered.
+    func setActivity(_ state: String, taken: (() -> Void)? = nil) {
         guard ["active", "suspended", "selecting"].contains(state) else { return }
         suspended = (state == "suspended")
-        Task { _ = try? await sendRequest("SET_ACTIVITY", payload: ["state": state]) }
+        Task {
+            guard (try? await sendRequest("SET_ACTIVITY", payload: ["state": state])) != nil
+            else { return }
+            taken?()
+        }
+    }
+
+    /// To the server, a leader who was away is not looking for a work any
+    /// more. To be called once it is known what happened meanwhile: said
+    /// after a work was opened, this would take both out of it again.
+    private func sayBrowsing() {
+        guard isBrowsing, bound, !suspended else { return }
+        setActivity("selecting")
     }
 
     /// scenePhase wiring, of the app and not of a window: suspended while
@@ -1222,9 +1238,9 @@ final class PairStore: ObservableObject {
         if bound, isQuiet { lineLost(at: lastRx) }
         guard !bound else {
             saveSeat()
-            setActivity("active")
-            // To the server, a leader who is active is not looking for a work.
-            if isBrowsing { setActivity("selecting") }
+            // What the server said while the process was stopped is heard
+            // only now, and before this answer.
+            setActivity("active") { [weak self] in self?.sayBrowsing() }
             watchLeader()
             return
         }

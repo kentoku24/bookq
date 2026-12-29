@@ -168,6 +168,36 @@ final class PairHiddenWorkTests: XCTestCase {
         }
     }
 
+    /// The page is missing, not the book: the next one is shown, and whoever
+    /// comes back finds the page once its file is there.
+    func testAMissingPageIsAskedForAgainOnTheWayBack() async throws {
+        await start(hidden: [])
+        let answer = StubURLProtocol.handler!
+        StubURLProtocol.handler = { request in
+            let isMissing = PairBench.isPageImage(request.url?.path ?? "")
+                && request.url?.lastPathComponent == "p1.png"
+            return isMissing ? .init(status: 404, body: Data()) : answer(request)
+        }
+        try await shareSecret()
+        let isMissed = await eventually { self.model.pairScreen.texts == [self.barred] }
+        XCTAssertTrue(isMissed)
+
+        await exchange.state(.reading, Self.secret, spread: "s1", side: bench.side)
+        let isNextVisible = await eventually { self.bench.pageIsVisible }
+        XCTAssertTrue(isNextVisible)
+        XCTAssertEqual(model.pairScreen.texts, [])
+
+        StubURLProtocol.handler = answer
+        await exchange.state(.reading, Self.secret, side: bench.side)
+        let isBack = await eventually {
+            self.pair.projection?.ref?.name == "p1.png" && self.bench.pageIsVisible
+        }
+        XCTAssertTrue(isBack)
+        await settle()
+        XCTAssertEqual(model.pairScreen.texts, [])
+        XCTAssertTrue(bench.pageIsVisible)
+    }
+
     func testAMissingPageIsAskedForAgainAfterTheBlack() async throws {
         await start(hidden: [], page: 404)
         try await shareSecret()

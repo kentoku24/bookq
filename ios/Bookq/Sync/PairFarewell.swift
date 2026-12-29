@@ -32,14 +32,15 @@ struct PairFarewell {
             guard (try? await clock.sleep(10)) != nil else { return }
             await line.closeSocket()
         }
-        let isOver = await converse(on: line, events)
+        // What did not get out has not been heard.
+        let isOver = (try? await converse(on: line, events)) ?? false
         patience.cancel()
         await line.closeSocket()
         return isOver
     }
 
     private func converse(on line: PairTransporting,
-                          _ events: AsyncStream<PairSocket.Event>) async -> Bool {
+                          _ events: AsyncStream<PairSocket.Event>) async throws -> Bool {
         for await event in events {
             guard case .frame(let text) = event else {
                 if case .open = event { continue }
@@ -50,10 +51,10 @@ struct PairFarewell {
             case "HELLO":
                 let resume = PairStore.wireRequest(
                     "RESUME", payload: PairStore.resumePayload(seat), sessionId: seat.sessionId)
-                try? await line.send(resume.text)
+                try await line.send(resume.text)
             case "ACK":
                 let leave = PairStore.wireRequest("LEAVE", payload: [:], sessionId: seat.sessionId)
-                try? await line.send(leave.text)
+                try await line.send(leave.text)
                 return true
             case "REJECT":
                 // The server may not have noticed yet that the old line is

@@ -43,7 +43,8 @@ actor PairSocket {
 
 
     func send(_ text: String) async throws {
-        try await task?.send(.string(text))
+        guard let task else { throw URLError(.networkConnectionLost) }
+        try await task.send(.string(text))
     }
 
     func closeSocket() {

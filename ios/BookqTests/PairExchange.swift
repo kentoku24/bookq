@@ -5,7 +5,8 @@ import XCTest
 @testable import Bookq
 
 /// The server's end of every line a pair opens. It greets each one with
-/// HELLO, keeps what it hears, and says only what the test tells it to.
+/// HELLO, takes every SET_ACTIVITY, keeps what it hears, and says nothing else
+/// but what the test tells it to.
 @MainActor
 final class PairExchange {
     /// What the lines heard, in the order it was sent.
@@ -16,12 +17,16 @@ final class PairExchange {
     var isDown = false
     /// Lines opened with this sign-in are turned down, as with an expired one.
     var refusedToken: String?
+    /// On the next line that opens, the first frame of this type does not get
+    /// out.
+    var losesNext: String?
     private var revision = 0
     private var answered: [String: Int] = [:]
 
     func open() -> PairTransporting {
         let line = Line(index: lines.count, log: log, isDown: isDown,
-                        refusedToken: refusedToken)
+                        refusedToken: refusedToken, lost: losesNext)
+        losesNext = nil
         lines.append(line)
         return line
     }
@@ -168,12 +173,17 @@ final class PairExchange {
         private var events: AsyncStream<PairSocket.Event>.Continuation?
         private var isClosed = false
         private(set) var token: String?
+        private var takesActivity = true
+        private var lost: String?
+        private var held: String?
+        private var holding: [CheckedContinuation<Void, Never>] = []
 
-        init(index: Int, log: Log, isDown: Bool, refusedToken: String?) {
+        init(index: Int, log: Log, isDown: Bool, refusedToken: String?, lost: String?) {
             self.index = index
             self.log = log
             self.isDown = isDown
             self.refusedToken = refusedToken
+            self.lost = lost
         }
 
         func connect(url: URL, token: String?) -> AsyncStream<PairSocket.Event> {
@@ -191,9 +201,36 @@ final class PairExchange {
             return stream
         }
 
-        func send(_ text: String) throws {
+        func send(_ text: String) async throws {
+            let frame = (try? JSONSerialization.jsonObject(with: Data(text.utf8)))
+                as? [String: Any]
+            let type = frame?["type"] as? String
+            if type != nil, type == held {
+                await withCheckedContinuation { holding.append($0) }
+            }
             guard !isClosed, !isDown else { throw URLError(.networkConnectionLost) }
+            if type != nil, type == lost {
+                lost = nil
+                throw URLError(.networkConnectionLost)
+            }
             log.add(text, line: index)
+            if type == "SET_ACTIVITY", takesActivity, let id = frame?["requestId"] as? String {
+                say(#"{"v":1,"type":"ACK","request":"SET_ACTIVITY","requestId":"\#(id)"}"#)
+            }
+        }
+
+        /// From now on the test answers SET_ACTIVITY itself (`accept`).
+        func leaveActivityToTheTest() { takesActivity = false }
+
+        /// Frames of this type stay on their way until `letGo`.
+        func hold(_ type: String) { held = type }
+
+        var isHolding: Bool { !holding.isEmpty }
+
+        func letGo() {
+            held = nil
+            for one in holding { one.resume() }
+            holding = []
         }
 
         func closeSocket() {
