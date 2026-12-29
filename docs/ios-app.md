@@ -1297,8 +1297,8 @@ ai/ios-reading-ux-rewrite 9e322b88 の `PerfMonitor` / `PerfHUD`（実行時に�
     2 秒止まったとき（`ReaderSession.shelfDelay`）と、アプリを離れるとき・閉じるとき
     （`flush`）にまとめて伝える（`tellShelf`）。`entries` そのものはすぐ変わる。自動保存の
     計画（`AutoKeeper`）も同じ合図で立て直す。`ShelfWhileReadingTests`。
-  - ページの部品作り。同時に要る 6 面分を本を開くときに作っておく
-    （`ReaderPagerController.fillPool`）。「再読み込み」などの失敗の表示は、失敗したページに
+  - ページの部品作り。同時に要る 6 面分を、本を開くときと向きを変えたときに作っておく
+    （`ReaderPagerController.fillPool`）。見開きでは、1 ページだけの面にも 2 ページ分持たせる。「再読み込み」などの失敗の表示は、失敗したページに
     だけ付ける（`PageImageView.showOrHideFailure`）。
 - 決定的な fixture: `scripts/ios-perf-fixture.py`（依存は `uv` のスクリプト
   メタデータで Python 3.12・Pillow 13.0.0 に固定）。1200×1700 のグレースケール JPEG

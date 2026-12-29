@@ -105,13 +105,43 @@ final class ShelfWhileReadingTests: XCTestCase {
 
         session.turn(.next)
         session.engineDidSettle(on: 1)
-        engine.isMoving = true
+        engine.isSliding = true
         try await Task.sleep(for: ReaderSession.shelfDelay + .milliseconds(400))
         XCTAssertEqual(progress.entries["Other"]?.page, 1)
         XCTAssertEqual(drawn, 0, "drawn under a moving page")
 
-        engine.isMoving = false
+        engine.isSliding = false
         try await Task.sleep(for: ReaderSession.shelfDelay + .milliseconds(400))
+        XCTAssertEqual(drawn, 1)
+    }
+
+    /// The page is enlarged and read: it lies still all the same.
+    func testAZoomedPageDoesNotKeepTheShelfWaiting() async throws {
+        let engine = Engine()
+        let session = await opened(engine)
+        defer { session.close() }
+        progress.isShelfCovered = true
+        drawn = 0
+        session.turn(.next)
+        session.engineDidSettle(on: 1)
+        engine.isMoving = true
+        engine.isSliding = false
+        try await Task.sleep(for: ReaderSession.shelfDelay + .milliseconds(400))
+        XCTAssertEqual(drawn, 1)
+    }
+
+    /// Come back to by 「戻る」, a book is stored as it opens: nothing lands.
+    func testTheShelfHearsOfABookThatWasOnlyOpened() async throws {
+        progress.record(path: "Other", page: 2, total: 9)
+        progress.record(path: "A", page: 1, total: 9)
+        progress.isShelfCovered = true
+        drawn = 0
+        let engine = Engine()
+        let session = await opened(engine, at: 2)
+        defer { session.close() }
+        XCTAssertEqual(session.currentIdx, 2)
+        try await Task.sleep(for: ReaderSession.shelfDelay + .milliseconds(400))
+        XCTAssertEqual(progress.lastRead?.path, "Other")
         XCTAssertEqual(drawn, 1)
     }
 
@@ -147,8 +177,9 @@ final class ShelfWhileReadingTests: XCTestCase {
 
     nonisolated private static let pages = (0..<9).map { "p\($0).jpg" }
 
-    /// The session holds its engine weakly.
-    private func opened(_ engine: Engine) async -> ReaderSession {
+    /// At `page`, as 「戻る」 does it, or at the stored one. The session holds
+    /// its engine weakly.
+    private func opened(_ engine: Engine, at page: Int? = nil) async -> ReaderSession {
         let book = TreeNode(name: "Other", type: "folder",
                             children: Self.pages.map { TreeNode(name: $0, type: "image") })
         let session = ReaderSession(
@@ -160,7 +191,8 @@ final class ShelfWhileReadingTests: XCTestCase {
                         pipeline: ImagePipeline(diskRoot: root.appendingPathComponent("images"),
                                                 memoryLimitBytes: 8 * 1024 * 1024,
                                                 aspectRatioFile: nil)),
-            prefs: ReaderPreferences(defaults: defaults), startFromBeginning: false)
+            prefs: ReaderPreferences(defaults: defaults), startFromBeginning: false,
+            hop: page.map { ReaderHop(path: "Other", page: $0) })
         session.engine = engine
         await session.load(viewport: CGSize(width: 390, height: 844))
         XCTAssertTrue(session.loadState == .ready)
@@ -169,6 +201,7 @@ final class ShelfWhileReadingTests: XCTestCase {
 
     private final class Engine: ReaderEngine {
         var isMoving = false
+        var isSliding = false
         func reloadLayout(scrollTo spread: Int) {}
         func scroll(to spread: Int, animated: Bool) {}
         func resetZoom(animated: Bool) {}

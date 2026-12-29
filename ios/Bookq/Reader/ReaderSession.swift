@@ -28,6 +28,9 @@ protocol ReaderEngine: AnyObject {
     /// A finger, a turn or a zoom has the strip of spreads: regrouping it
     /// now would tear it away. A settle follows (`engineDidSettle`).
     var isMoving: Bool { get }
+    /// Something slides before the reader's eyes, and every frame counts. A
+    /// zoomed page does not, unless it is pushed about.
+    var isSliding: Bool { get }
     /// A finger has the strip of spreads, and may still take it back.
     var isStripHeld: Bool { get }
     /// A finger has the long page being read, or it glides on or slides to
@@ -49,6 +52,7 @@ protocol ReaderEngine: AnyObject {
 extension ReaderEngine {
     func scrollStrip(to offset: CGFloat, animated: Bool) {}
     var isMoving: Bool { false }
+    var isSliding: Bool { isMoving }
     var isStripHeld: Bool { false }
     var isLongStripMoving: Bool { false }
     func previewsChanged() {}
@@ -1574,12 +1578,12 @@ final class ReaderSession {
         publishExternal()
         // Entering a chapter asks for the next one's page sizes.
         requestPageSizes()
-        tellShelfAtRest()
     }
 
     @ObservationIgnored private var shelfTask: Task<Void, Never>?
 
-    /// The shelf hears nothing of the pages read while the book covers it
+    /// To be called with everything that leads to a save. The shelf hears
+    /// nothing of the pages read while the book covers it
     /// (`ReadingProgressStore.isShelfCovered`). It catches up behind a page
     /// that lies still, not only as the book is closed (`flush`): the places
     /// there have changed by then, and the volume has come onto the device.
@@ -1589,7 +1593,7 @@ final class ReaderSession {
             while true {
                 try? await Task.sleep(for: Self.shelfDelay)
                 guard !Task.isCancelled, let self else { return }
-                if self.engine?.isMoving == true { continue }
+                if self.engine?.isSliding == true { continue }
                 self.deps.progress.tellShelf()
                 return
             }
@@ -1705,7 +1709,9 @@ final class ReaderSession {
     private func scheduleSave() {
         // Closed: `close` made the last save; a turn reaching a closing
         // reader (a key during the dismissal) must not write after it.
-        guard !closed, saveTask == nil else { return }
+        guard !closed else { return }
+        tellShelfAtRest()
+        guard saveTask == nil else { return }
         let sleep = deps.sleep
         saveTask = Task { [weak self] in
             try? await sleep(Self.saveDelay)
