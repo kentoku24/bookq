@@ -777,8 +777,11 @@ final class LibraryStore: ObservableObject {
     /// or the one to go back to: it is listed, still in the tree, and its
     /// pages can be had.
     func canOffer(_ path: String) -> Bool {
-        isListed(path) && node(at: path) != nil && !isBroken(path)
-            && (!offlineMode || workReadable(path))
+        // The pictures at the top of the library belong to no folder: no node
+        // of the tree stands for them, only a tile, and nothing can hide them.
+        let isOnShelf = path.isEmpty ? selfTiles(path: path).contains { $0.path.isEmpty }
+            : isListed(path) && node(at: path) != nil
+        return isOnShelf && !isBroken(path) && (!offlineMode || workReadable(path))
     }
 
     /// Downloads that write into `key`'s records: the path itself, an

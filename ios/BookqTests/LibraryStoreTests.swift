@@ -581,6 +581,41 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertTrue(s.canOffer("Long"))
     }
 
+    /// The pictures at the top of the library are no node of the tree: they
+    /// can be led back to whenever the shelf's tile would open them, and are
+    /// called what it is.
+    func testThePicturesAtTheTopAreOfferedAsTheirTileIs() async {
+        let picture: [String: Any] = ["name": "p1.png", "type": "image"]
+        let book: [String: Any] = ["name": "Long", "type": "folder", "children": [picture]]
+        for (isOnline, hasPictures, isSaved, isOffered) in [
+            (true, true, false, true), (false, true, false, false), (false, true, true, true),
+            (true, false, false, false), (false, false, false, false),
+            // Gone from the server, still on the device.
+            (true, false, true, false), (false, false, true, true),
+        ] {
+            let what = "online \(isOnline), pictures \(hasPictures), saved \(isSaved)"
+            let s = await loadedOfflineStore((hasPictures ? [picture] : []) + [book])
+            XCTAssertEqual(s.tree.count, hasPictures ? 2 : 1)
+            if isOnline { s.online?.reportSuccess() }
+            XCTAssertEqual(s.online?.isOnline, isOnline)
+            if isSaved { s.offline?.testPut(leafRec("")) }
+            XCTAssertEqual(s.canOffer(""), isOffered, what)
+            let hasTile = s.selfTiles(path: "").contains { $0.path.isEmpty }
+            XCTAssertEqual(hasTile && !s.tileUnavailable(path: "", episodeLike: true), isOffered, what)
+            XCTAssertEqual(WorkTitle.full("", in: s), "このフォルダを読む")
+
+            // Online, and what is hidden is not known yet: that cannot be the
+            // pictures, which keep their tile.
+            let visibility = VisibilityStore(
+                apiProvider: { nil },
+                cacheDir: FileManager.default.temporaryDirectory
+                    .appendingPathComponent("vis-\(UUID().uuidString)", isDirectory: true))
+            s.visibility = visibility
+            XCTAssertEqual(s.canOffer(""), isOffered, what)
+            XCTAssertFalse(s.canOffer("Long"), what)
+        }
+    }
+
     // MARK: - Reader presentation pauses the poll (spec 7.1)
 
     /// A cover on screen stops the 3 s tree poll; dismissing resumes it —
