@@ -268,7 +268,9 @@ private final class Walk {
             let isWhole = harness.isWhole(Self.leaf)
             if failures != (isWhole ? 0 : 1) || failures > before {
                 problems.append("\(harness.files(Self.leaf).count) of 3 pages are here,"
-                                + " and a failure was told \(failures) times")
+                                + " a failure was told \(failures) times, the keeper is"
+                                + " \(harness.keeper.isFetching ? "at it" : "idle"),"
+                                + " and \(server.asked) pages were asked for")
             }
         }
         if !transfers.active.isEmpty { problems.append("the system still fetches") }

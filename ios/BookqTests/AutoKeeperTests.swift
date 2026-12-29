@@ -100,6 +100,31 @@ final class AutoKeeperTests: XCTestCase {
         XCTAssertEqual(harness.hits("a"), 0)
     }
 
+    /// A busy device leaves low-priority work lying for minutes. Nothing that
+    /// a page waits for may be of that kind.
+    func testABusyDeviceDoesNotHoldItUp() async throws {
+        let busy = (0..<2 * ProcessInfo.processInfo.activeProcessorCount).map { _ in
+            Task.detached(priority: .utility) {
+                while !Task.isCancelled { usleep(10_000) }
+            }
+        }
+        defer { for one in busy { one.cancel() } }
+        let harness = device([(path: "a/1", pages: 2)])
+        harness.read("a/1", of: 2, at: 1000)
+        harness.visibility.testApply(owner: "o", revision: 1, roots: [])
+        await harness.library.load()
+        let isWhole = await eventually { harness.isWhole("a/1") }
+        XCTAssertTrue(isWhole)
+
+        var free: Int64?
+        let asking = Task { free = await SystemDevice().freeSpace() }
+        let isTold = await eventually { free != nil }
+        XCTAssertTrue(isTold, "how much space is left")
+        for one in busy { one.cancel() }
+        await asking.value
+        XCTAssertGreaterThan(try XCTUnwrap(free), 0)
+    }
+
     /// The reader goes on past what is hidden or has no pages.
     func testNextIsTheOneTheReaderGoesOnTo() async throws {
         let volumes = [(path: "a/1", pages: 2), (path: "a/2", pages: 0), (path: "a/3", pages: 2),

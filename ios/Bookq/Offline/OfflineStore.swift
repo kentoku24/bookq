@@ -189,7 +189,7 @@ final class OfflineStore {
         let leftovers = (try? fm.contentsOfDirectory(at: trashRoot,
                                                      includingPropertiesForKeys: nil)) ?? []
         if !leftovers.isEmpty {
-            launchPurge = Task.detached(priority: .background) {
+            launchPurge = Task.detached(priority: .utility) {
                 for entry in leftovers { try? FileManager.default.removeItem(at: entry) }
             }
         }
