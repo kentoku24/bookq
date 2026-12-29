@@ -113,9 +113,18 @@ final class PairStore: ObservableObject {
     /// The folder of the chapter both are in — kept while the leader looks
     /// for another work, when there is no page to show.
     @Published private(set) var sharedFolder: String?
-    /// The leader went to look for another work. The server forgets it when
-    /// the app goes to the background, so it is said again on the way back.
+    /// The leader went to look for another work, and has closed the reader for
+    /// that. The server forgets it when the app goes to the background, so it
+    /// is said again on the way back.
     @Published private(set) var isBrowsing = false
+    /// The server has to be told again, by `sayBrowsing`.
+    private var browsingIsForgotten = false
+    /// The leader's way back to the reader, until the server has answered:
+    /// what it says of browsing before that is out of date.
+    private var reopening: UUID?
+    /// The last OPEN_WORK, until it is known what became of it, and whether
+    /// the server has begun to load the work.
+    private var pick: (requestId: String, isLoading: Bool)?
 
     /// The shared reader wants the screen. For the follower it waits while
     /// the pair is cut, unless it was there already.
@@ -591,6 +600,9 @@ final class PairStore: ObservableObject {
         appliedPending = [:]
         attemptingResume = false
         leavesOnceBound = false
+        reopening = nil
+        // Whether it got there or not, the next line knows.
+        pick?.isLoading = true
     }
 
     /// Forgets the pair: it is over, or another one begins.
@@ -611,6 +623,8 @@ final class PairStore: ObservableObject {
         sharedFolder = nil
         closedMark = nil
         isBrowsing = false
+        browsingIsForgotten = false
+        pick = nil
         readerWasUp = false
     }
 
@@ -648,6 +662,8 @@ final class PairStore: ObservableObject {
             finishEnded(reason: reason == "shutdown" ? "session_lost" : reason)
         case "ERROR":
             errorText = f["code"] as? String ?? "error"
+            // About the work that was loading, if one was.
+            if pick?.isLoading == true { pickFailed() }
         case "SIGNAL", "UI_SYNC", "TRANSPORT_STATE":
             break   // webrtc-dc / mirrored-browse not implemented
         default: break
@@ -739,8 +755,9 @@ final class PairStore: ObservableObject {
     }
 
     private func onAck(_ f: [String: Any]) {
-        guard let rid = f["requestId"] as? String,
-              let cont = pending.removeValue(forKey: rid) else { return }
+        guard let rid = f["requestId"] as? String else { return }
+        if rid == pick?.requestId { pick?.isLoading = true }
+        guard let cont = pending.removeValue(forKey: rid) else { return }
         let data = f["data"] as? [String: Any] ?? [:]
         bindFromAck(data, requestType: f["request"] as? String)
         cont.resume(returning: ())
@@ -756,6 +773,7 @@ final class PairStore: ObservableObject {
         if let snap = f["snapshot"] as? [String: Any] {
             adoptSnapshot(snap)
         }
+        if let rid, rid == pick?.requestId { pickFailed() }
         if attemptingResume {
             // RESUME rejects: resume_in_use → retry, others → terminal.
             switch reason {
@@ -958,7 +976,7 @@ final class PairStore: ObservableObject {
             let mark = PairBookMark(workEpoch: epoch, offset: snap.offset)
             closedMark = closed.isSameBook(as: mark) ? mark : nil
         }
-        let isOtherWork = lastState.map { $0.workEpoch != epoch } ?? false
+        let hasNewTable = lastState.map { $0.workEpoch != epoch } ?? false
         lastState = snap
 
         // Status follows the committed phase.
@@ -971,22 +989,33 @@ final class PairStore: ObservableObject {
             }
         }
         switch snap.phase {
-        case .selecting: isBrowsing = role == .leader && hasBook
-        // While the reader is closed, a STATE from before the server heard of
-        // the browsing changes nothing. Where the reader is wanted nobody
-        // browses, whatever a late STATE has said.
-        case .loading, .reading: if isOtherWork || closedMark == nil { isBrowsing = false }
+        case .selecting:
+            guard reopening == nil else { break }
+            isBrowsing = role == .leader && hasBook
+            // Known from the server alone after the app was started again.
+            if isBrowsing, closedMark == nil {
+                closedMark = PairBookMark(workEpoch: epoch, offset: snap.offset)
+            }
+        // While the reader stays closed the browsing goes on, whether the
+        // server has heard of it or not. Another work ends both.
+        case .loading, .reading, .paused: if closedMark == nil { isBrowsing = false }
         case .waiting: isBrowsing = false
-        // Says nothing of browsing, which goes on behind it — but a work that
-        // was opened has ended it.
-        case .paused: if isOtherWork { isBrowsing = false }
         }
 
         let isBack = !isCurrent
         isCurrent = true
         noteReader()
-        // `selecting` is the server's own word for it.
-        if isBack, snap.phase != .selecting { sayBrowsing() }
+        if snap.phase == .selecting {
+            browsingIsForgotten = false
+        } else if isBack || hasNewTable {
+            // A shift that comes into force ends it for the server, too.
+            browsingIsForgotten = true
+        }
+        // The server names these phases only while no work is loading.
+        if pick?.isLoading == true, [.selecting, .reading, .waiting].contains(snap.phase) {
+            pick = nil
+        }
+        sayBrowsing()
         // The book changed while the line was gone: the page of the old one
         // is not where the pair is.
         if isBack, hasBook, !holdsManifest(of: snap) { projection = nil }
@@ -1195,11 +1224,18 @@ final class PairStore: ObservableObject {
     }
 
     /// To the server, a leader who was away is not looking for a work any
-    /// more. To be called once it is known what happened meanwhile: said
-    /// after a work was opened, this would take both out of it again.
+    /// more. Told again once it is known what happened meanwhile, and not
+    /// while a work may be opening: after that, this would take both out of
+    /// it again.
     private func sayBrowsing() {
-        guard isBrowsing, bound, !suspended else { return }
+        guard browsingIsForgotten, isBrowsing, pick == nil, bound, !suspended else { return }
+        browsingIsForgotten = false
         setActivity("selecting")
+    }
+
+    private func pickFailed() {
+        pick = nil
+        sayBrowsing()
     }
 
     /// scenePhase wiring, of the app and not of a window: suspended while
@@ -1240,7 +1276,11 @@ final class PairStore: ObservableObject {
             saveSeat()
             // What the server said while the process was stopped is heard
             // only now, and before this answer.
-            setActivity("active") { [weak self] in self?.sayBrowsing() }
+            setActivity("active") { [weak self, isBrowsing] in
+                guard let self, isBrowsing else { return }
+                self.browsingIsForgotten = true
+                self.sayBrowsing()
+            }
             watchLeader()
             return
         }
@@ -1261,6 +1301,7 @@ final class PairStore: ObservableObject {
         noteReader()
         guard role == .leader, PairReaderGate.closeSignalsSelecting(phase) else { return }
         isBrowsing = true
+        browsingIsForgotten = false
         // Off the line it is said after RESUME.
         if bound { setActivity("selecting") }
     }
@@ -1271,7 +1312,11 @@ final class PairStore: ObservableObject {
         noteReader()
         guard isBrowsing, bound else { return }
         isBrowsing = false
-        setActivity("active")
+        let this = UUID()
+        reopening = this
+        setActivity("active") { [weak self] in
+            if self?.reopening == this { self?.reopening = nil }
+        }
     }
 
     // MARK: - Reader intents (sendIntent port — gated on canMove)
@@ -1324,7 +1369,9 @@ final class PairStore: ObservableObject {
             "page": ["folder": page.folder, "name": page.name],
             "manifestVersion": seenMv]
         if let offset { p["offset"] = offset }
-        send(type: "OPEN_WORK", payload: p)
+        let req = envelope(type: "OPEN_WORK", payload: p)
+        pick = (req.requestId, isLoading: false)
+        sendReq(req)
         return true
     }
 
