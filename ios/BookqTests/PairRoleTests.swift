@@ -50,6 +50,21 @@ final class PairRoleTests: XCTestCase {
         XCTAssertEqual(exchange.opened, [])
         XCTAssertNil(model.openReader)
 
+        // That this device has all of it does not help the other one.
+        library.offline = OfflineStore(apiProvider: { nil }, root: FileManager.default
+            .temporaryDirectory.appendingPathComponent(host, isDirectory: true))
+        library.offline?.testPut(.init(
+            folder: "S/v2.zip", pageCount: 2, cachedCount: 2, bytes: 2, thumb: "p0.jpg",
+            names: StubLibrary.names(2), addedAt: 1, lastReadAt: 1))
+        XCTAssertFalse(library.isBroken("S/v2.zip"))
+        let refusedAt = model.noticeAt
+        model.openWork("S/v2.zip")
+        XCTAssertGreaterThan(model.noticeAt, refusedAt)
+        XCTAssertEqual(model.notice, "ファイルが壊れていて開けません")
+        await settle()
+        XCTAssertEqual(exchange.opened, [])
+        XCTAssertNil(model.openReader)
+
         model.openWork("S/v1.zip")
         let isShared = await eventually { self.exchange.opened == ["S/v1.zip"] }
         XCTAssertTrue(isShared)

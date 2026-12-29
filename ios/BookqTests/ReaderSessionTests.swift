@@ -192,32 +192,75 @@ final class ReaderSessionTests: XCTestCase {
         XCTAssertEqual(s.counterText, "1 / 3")
     }
 
-    /// The server lists a damaged file, and an empty folder, without a page:
-    /// what the device has of it opens, and nothing else changes.
-    func testSavedPagesStandInForAnEmptyListing() async throws {
+    /// The server lists a damaged file, and an empty folder, without a page,
+    /// and knows no folder inside a damaged archive: a whole copy opens, a
+    /// part of one does not, and nothing else changes.
+    func testAWholeCopyStandsInForAListingWithoutPages() async throws {
         let names = ["a.jpg", "b.jpg", "c.jpg"]
         let empty = StubURLProtocol.json(["folder": "Loose", "images": [String]()])
-        StubURLProtocol.handler = { _ in empty }
-        let without = await loaded("Loose")
-        XCTAssertEqual(without.loadState, .empty)
-
-        try FileManager.default.createDirectory(at: offline.dirURL(for: "Loose"),
-                                                withIntermediateDirectories: true)
-        for name in names.prefix(2) {
-            try Data([0xFF]).write(to: offline.fileURL(folder: "Loose", name: name))
+        let unknown = StubURLProtocol.json([:], status: 404)
+        StubURLProtocol.handler = {
+            $0.url?.query?.contains("Loose") == true ? empty : unknown
         }
-        offline.testPut(.init(folder: "Loose", pageCount: 3, cachedCount: 2, bytes: 2,
-                              thumb: "a.jpg", names: names, addedAt: 1, lastReadAt: 1))
-        let saved = await loaded("Loose")
-        XCTAssertEqual(saved.loadState, .ready)
-        XCTAssertEqual(saved.work?.images.map(\.name), ["a.jpg", "b.jpg"])
-        saved.close()
+        func save(_ count: Int) throws {
+            for leaf in ["Loose", "Book.zip/ch1"] {
+                try FileManager.default.createDirectory(at: offline.dirURL(for: leaf),
+                                                        withIntermediateDirectories: true)
+                for name in names.prefix(count) {
+                    try Data([0xFF]).write(to: offline.fileURL(folder: leaf, name: name))
+                }
+                offline.testPut(.init(folder: leaf, pageCount: 3, cachedCount: count,
+                                      bytes: Int64(count), thumb: "a.jpg", names: names,
+                                      addedAt: 1, lastReadAt: 1))
+            }
+        }
+        let isUnknown = ReaderSession.LoadState.failed("フォルダが見つかりません (HTTP 404)")
+        for count in 0...3 {
+            if count > 0 { try save(count) }
+            for (leaf, without) in [("Loose", ReaderSession.LoadState.empty), ("Book.zip/ch1", isUnknown)] {
+                let s = await loaded(leaf)
+                XCTAssertEqual(s.loadState, count == 3 ? .ready : without, "\(leaf), \(count) of 3")
+                if count == 3 { XCTAssertEqual(s.work?.images.map(\.name), names, leaf) }
+                s.close()
+            }
+        }
 
         let listed = StubURLProtocol.json(["folder": "Loose", "images": ["b.jpg", "c.jpg", "d.jpg"]])
         StubURLProtocol.handler = { _ in listed }
         let whole = await loaded("Loose")
         XCTAssertEqual(whole.work?.images.map(\.name), ["b.jpg", "c.jpg", "d.jpg"])
         whole.close()
+    }
+
+    /// The server does not answer and only the first 40 of 200 pages are here,
+    /// not the one being read: the book keeps its length and its place.
+    func testPartOfADownloadKeepsTheLengthOfTheBook() async throws {
+        let names = (1...200).map { String(format: "%03d.jpg", $0) }
+        try FileManager.default.createDirectory(at: offline.dirURL(for: "Loose"),
+                                                withIntermediateDirectories: true)
+        for name in names.prefix(40) {
+            try Data([0xFF]).write(to: offline.fileURL(folder: "Loose", name: name))
+        }
+        offline.testPut(.init(folder: "Loose", pageCount: 200, cachedCount: 40, bytes: 40,
+                              thumb: names[0], names: names, addedAt: 1, lastReadAt: 1))
+        StubURLProtocol.handler = { _ in StubURLProtocol.json([:], status: 503) }
+        for (n, failure) in [URLError.Code.timedOut, nil].enumerated() {
+            StubURLProtocol.failWith = failure
+            progress.record(path: "Loose", page: 150, total: 200)
+            let s = await loaded("Loose")
+            XCTAssertEqual(s.loadState, .ready, "\(n)")
+            XCTAssertEqual(s.counterText, "151 / 200", "\(n)")
+            XCTAssertEqual(s.work?.images.map(\.name), names, "\(n)")
+            s.turn(.next)
+            s.close()
+            XCTAssertEqual(progress.entries["Loose"]?.page, 151, "\(n)")
+            XCTAssertEqual(progress.entries["Loose"]?.total, 200, "\(n)")
+        }
+
+        // A record none of whose pages is here is no download.
+        try FileManager.default.removeItem(at: offline.dirURL(for: "Loose"))
+        let s = await loaded("Loose")
+        XCTAssertEqual(s.loadState, .failed("サーバーエラー (HTTP 503)"))
     }
 
     func testListingFailureWithoutDownloadFails() async {

@@ -572,6 +572,10 @@ final class LibraryStoreTests: XCTestCase {
         await s.load(force: true)
         await s.brokenCheck.running?.value
         XCTAssertTrue(s.canOffer("Other"), "damaged, downloaded")
+        var part = leafRec("Other", ["p1.png", "p2.png"])
+        part.cachedCount = 1
+        s.offline?.testPut(part)
+        XCTAssertFalse(s.canOffer("Other"), "damaged, one page of two")
         s.offline = offlineStore()
         XCTAssertFalse(s.canOffer("Other"), "damaged")
         XCTAssertTrue(s.canOffer("Long"))

@@ -101,7 +101,7 @@ struct BrowseTileCell: View {
 
     @ViewBuilder
     private func menu(leaves: [String], pres: VisibilityStore.Presentation?) -> some View {
-        let isWork = library.opensReader(path, node)
+        let isWork = !BrowseModel.drillsDown(node)
         Button {
             if isWork {
                 model.openWork(path, sourceID: "tile:\(path)")
