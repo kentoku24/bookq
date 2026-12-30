@@ -155,8 +155,9 @@ final class OnlineStatusTests: XCTestCase {
         s.start()
         XCTAssertEqual(s.state, .connecting)
         s.start()                                  // a second mount joins it
-        try? await Task.sleep(nanoseconds: 300_000_000)
-        XCTAssertEqual(s.state, .online)
+        let isOnline = await eventually { s.state == .online }
+        XCTAssertTrue(isOnline)
+        await settle()
         XCTAssertEqual(healthHits(), 1)
     }
 
