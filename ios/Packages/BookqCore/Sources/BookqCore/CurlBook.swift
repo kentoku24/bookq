@@ -68,7 +68,7 @@ public struct CurlBook: Sendable {
     /// Air between two sheets in the middle of their way, in turns.
     static let air = 0.05
     /// Turns over more spreads than this are one sheet.
-    static let maxSteps = 2
+    public static let maxSteps = 2
     /// More sheets than this in the air and the first ones land at once.
     static let maxLeaves = 6
     /// A sheet that others wait for falls faster.

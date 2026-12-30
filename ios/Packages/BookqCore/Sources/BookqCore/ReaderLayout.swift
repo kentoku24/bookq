@@ -142,6 +142,20 @@ public struct PagerStrip: Equatable, Sendable {
     /// Clamped into the book; nil for an empty strip or garbage input.
     public func releaseSpread(startOffsetX: CGFloat, offsetX: CGFloat,
                               velocityX: CGFloat) -> Int? {
+        releaseTarget(startOffsetX: startOffsetX, offsetX: offsetX, velocityX: velocityX)
+            .map { Int(min(max($0, 0), CGFloat(count - 1))) }
+    }
+
+    /// Whether the same release turns on past the last spread.
+    public func releaseLeavesBook(startOffsetX: CGFloat, offsetX: CGFloat,
+                                  velocityX: CGFloat) -> Bool {
+        releaseTarget(startOffsetX: startOffsetX, offsetX: offsetX, velocityX: velocityX)
+            .map { $0 > CGFloat(count - 1) } ?? false
+    }
+
+    /// `releaseSpread`, not clamped into the book.
+    private func releaseTarget(startOffsetX: CGFloat, offsetX: CGFloat,
+                               velocityX: CGFloat) -> CGFloat? {
         guard count > 0, pitch > 0, startOffsetX.isFinite, offsetX.isFinite,
               velocityX.isFinite else { return nil }
         let start = spreadPosition(atOffsetX: startOffsetX)
@@ -162,7 +176,7 @@ public struct PagerStrip: Equatable, Sendable {
         var target = commit > 0 ? resting.rounded(.up) : resting.rounded(.down)
         // A flick that has not moved the strip off its spread still turns.
         if target == resting, abs(resting - start) < tolerance { target += CGFloat(commit) }
-        return Int(min(max(target, 0), CGFloat(count - 1)))
+        return target
     }
 }
 
@@ -193,6 +207,18 @@ public enum PagerSpring {
     public static let restDistance: Double = 0.5
     /// …and slower than this (pt/s).
     public static let restSpeed: Double = 20
+    /// Spreads a turn slides across at most.
+    public static let maxSlide: Double = 2
+
+    /// Where the strip at spread position `position` sets out from for
+    /// `target`: from where it is, or — farther away than `maxSlide` — from
+    /// the spread next to the target, so that a jump does not stream every
+    /// page in between past the reader.
+    public static func start(from position: Double, to target: Int) -> Double {
+        let distance = Double(target) - position
+        guard abs(distance) > maxSlide else { return position }
+        return Double(target) - (distance > 0 ? 1 : -1)
+    }
 
     public struct State: Equatable, Sendable {
         /// Strip offset minus the target spread's offset (pt).

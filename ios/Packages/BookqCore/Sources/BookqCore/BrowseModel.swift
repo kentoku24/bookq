@@ -143,11 +143,14 @@ public enum BrowseModel {
     }
 
     /// Filter a level's folder entries by lowercase substring (search-in-level).
-    public static func filter(_ entries: [(path: String, node: TreeNode)], query: String) -> [(path: String, node: TreeNode)] {
+    /// `named` finds names in further ways (by their reading).
+    public static func filter(_ entries: [(path: String, node: TreeNode)], query: String,
+                              named: (String) -> Bool = { _ in false }) -> [(path: String, node: TreeNode)] {
         let q = query.lowercased()
         guard !q.isEmpty else { return entries }
         return entries.filter {
             $0.node.name.lowercased().contains(q) || $0.path.lowercased().contains(q)
+                || named($0.node.name)
         }
     }
 

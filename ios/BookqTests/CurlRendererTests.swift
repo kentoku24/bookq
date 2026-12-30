@@ -106,9 +106,11 @@ final class CurlRendererTests: XCTestCase {
 
     private func spread(_ pages: [Int], _ direction: ReadingDirection, size: CGSize)
         -> LeafLayout.Spread {
-        .init(pages: pages, frames: SpreadPlacement.frames(
-            aspectRatios: pages.map { _ in 0.7 }, direction: direction,
-            in: CGRect(origin: .zero, size: size), gap: 1 / Self.scale, scale: Self.scale))
+        let placement = SpreadPlacement(pages.map { _ in .init(aspectRatio: 0.7, cut: nil) },
+                                        direction: direction, gap: 1 / Self.scale, in: size)
+        return .init(pages: pages, frames: SpreadView.frames(
+            of: placement.aligned(toScale: Self.scale), in: CGRect(origin: .zero, size: size),
+            scale: Self.scale))
     }
 
     /// One sheet from `low` to `high`, `turned` of its way over.
@@ -171,6 +173,108 @@ final class CurlRendererTests: XCTestCase {
         XCTAssertEqual(shown.colour(150, 100), [0, 0, 0], "above the bitmap")
         XCTAssertEqual(shown.colour(150, 171), [255, 255, 255])
         XCTAssertEqual(shown.colour(150, 400), [0, 0, 0], "below the bitmap")
+    }
+
+    /// A bitmap of the whole page in a frame that leaves its margins out, and
+    /// one without margins in a frame that has them.
+    func testBitmapOfAnotherPartOfThePageLiesWhereItBelongs() throws {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        // Red, green and blue from left to right, the upper half of each dark.
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 300, height: 480), format: format).image {
+            for (i, colour) in [UIColor.red, .green, .blue].enumerated() {
+                colour.setFill()
+                $0.fill(CGRect(x: 100 * i, y: 0, width: 100, height: 480))
+            }
+            UIColor.black.withAlphaComponent(0.5).setFill()
+            $0.fill(CGRect(x: 0, y: 0, width: 300, height: 240))
+        }
+        let frame = CGRect(origin: .zero, size: Self.screen)
+        func show(_ crop: PageCrop, in wanted: PageCrop) throws -> Pixels {
+            let picture = PageImageView.picture(
+                image, showing: crop, of: .page,
+                for: .exact(width: 600, height: 960, crop: wanted), in: Self.screen)
+            let texture = try XCTUnwrap(CurlTexture.make(
+                from: try XCTUnwrap(picture.image.cgImage), place: picture.place, shape: picture.shape,
+                queue: renderer.pipelines.queue))
+            return try render(CurlScene(resting: [.init(frame: frame, shown: frame,
+                                                        print: .picture(texture))],
+                                        size: Self.screen, direction: .rightToLeft,
+                                        background: CurlColour(red: 1, green: 1, blue: 1)))
+        }
+        let middle = PageCrop(x: 1.0 / 3, y: 1.0 / 3, width: 1.0 / 3, height: 1.0 / 3)
+        let cut = try show(.whole, in: middle)
+        for x in [5.0, 150, 295] {
+            let upper = cut.colour(x, 100), lower = cut.colour(x, 400)
+            XCTAssertGreaterThan(lower[1], lower[0] + 60, "only the middle, green: \(lower)")
+            XCTAssertGreaterThan(lower[1], upper[1] + 60, "the right way up: \(upper) \(lower)")
+        }
+        let small = try show(middle, in: .whole)
+        XCTAssertEqual(small.colour(50, 240), [255, 255, 255], "nothing is known of the margin")
+        XCTAssertEqual(small.colour(150, 100), [255, 255, 255])
+        XCTAssertGreaterThan(small.colour(110, 300)[0], small.colour(110, 300)[2] + 60)
+        XCTAssertGreaterThan(small.colour(190, 300)[2], small.colour(190, 300)[0] + 60)
+
+        let same = PageImageView.picture(image, showing: middle, of: .page,
+                                         for: .exact(width: 600, height: 960, crop: middle),
+                                         in: Self.screen)
+        XCTAssertNil(same.place, "made for the frame")
+    }
+
+    /// What the strip stretches and what it fits is the same on paper.
+    func testShapeThatIsNearlyTheFrames() throws {
+        func picture(_ height: CGFloat, _ kind: PageImageView.Kind) -> CurlPicture {
+            let image = UIGraphicsImageRenderer(size: CGSize(width: 200, height: height)).image { _ in }
+            return PageImageView.picture(image, showing: .whole, of: kind,
+                                         for: .exact(width: 600, height: 900, crop: .whole),
+                                         in: CGSize(width: 200, height: 300))
+        }
+        let all = CGRect(x: 0, y: 0, width: 1, height: 1)
+        XCTAssertNil(picture(302, .page).place)
+        XCTAssertNil(picture(302, .preview).place)
+        XCTAssertNil(picture(305, .page).place, "fitted")
+        let stretched = picture(305, .preview)
+        XCTAssertEqual(stretched.place, all, "stretched")
+        let texture = try XCTUnwrap(CurlTexture.make(
+            from: try XCTUnwrap(stretched.image.cgImage), place: stretched.place,
+            shape: stretched.shape, queue: renderer.pipelines.queue))
+        XCTAssertEqual(Double(texture.width) / Double(texture.height), 2.0 / 3, accuracy: 0.002)
+        XCTAssertNil(picture(330, .preview).place, "of another shape: fitted")
+    }
+
+    /// A new frame outdates a page's texture until one is made for it; a new
+    /// bitmap alone does not hold up a turn.
+    func testTextureOfAnotherFrameIsMadeAnewAtOnce() throws {
+        func image() -> UIImage {
+            UIGraphicsImageRenderer(size: CGSize(width: 20, height: 30)).image { _ in }
+        }
+        let store = CurlTextureStore(queue: renderer.pipelines.queue)
+        let first = image(), part = CGRect(x: -0.1, y: 0, width: 1.2, height: 1)
+        XCTAssertTrue(store.isMissing(1))
+        store.prepareNow(page: 1, picture: CurlPicture(image: first))
+        XCTAssertFalse(store.isMissing(1))
+        let old = try XCTUnwrap(store.texture(ofPage: 1))
+        store.prepareNow(page: 1, picture: CurlPicture(image: image()))
+        XCTAssertTrue(store.texture(ofPage: 1) === old)
+
+        store.frameChanged(page: 1, picture: CurlPicture(image: first))
+        XCTAssertFalse(store.isMissing(1), "nothing of it has changed")
+        store.frameChanged(page: 1, picture: CurlPicture(image: first, place: part))
+        XCTAssertTrue(store.isMissing(1))
+        store.prepareNow(page: 1, picture: CurlPicture(image: first, place: part))
+        XCTAssertFalse(store.isMissing(1))
+        XCTAssertFalse(store.texture(ofPage: 1) === old)
+        store.drop(1)
+        XCTAssertTrue(store.isMissing(1))
+        XCTAssertNil(store.texture(ofPage: 1))
+    }
+
+    /// At night a sheet's blank back must not be the brightest thing.
+    func testBlankPaperFollowsTheTone() {
+        XCTAssertEqual(CurlColour.paper(.white), .paper)
+        let night = CurlColour.paper(.night)
+        XCTAssertLessThan(max(night.red, night.green, night.blue), 0.55)
+        XCTAssertGreaterThan(night.red, night.blue)
     }
 
     // MARK: - Both ends of a turn

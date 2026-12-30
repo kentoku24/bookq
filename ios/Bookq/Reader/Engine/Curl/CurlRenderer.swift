@@ -200,7 +200,7 @@ private extension CurlScene.Print {
     func fit(width: Double, height: Double) -> SIMD2<Float> {
         guard let texture, width > 0, height > 0 else { return SIMD2(1, 1) }
         let ratio = Double(texture.width) / Double(texture.height) / (width / height)
-        if abs(ratio - 1) < 0.01 { return SIMD2(1, 1) }
+        if abs(ratio - 1) <= PageRenderer.shapeTolerance { return SIMD2(1, 1) }
         return ratio > 1 ? SIMD2(1, Float(1 / ratio)) : SIMD2(Float(ratio), 1)
     }
 }
@@ -219,7 +219,7 @@ private struct Frame {
 
     init(_ scene: CurlScene, leafCount: Int, bendCount: Int) {
         let rightToLeft = scene.direction == .rightToLeft
-        paper = CurlColour.paper.vector
+        paper = scene.paper.vector
         background = scene.background.vector
         screen = SIMD2(Float(scene.size.width), Float(scene.size.height))
         // From above and from the side the pages go to, so the page that

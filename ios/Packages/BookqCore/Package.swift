@@ -20,6 +20,10 @@ let package = Package(
                 .unsafeFlags(["-Xfrontend", "-enable-library-evolution"]),
             ]
         ),
-        .testTarget(name: "BookqCoreTests", dependencies: ["BookqCore"]),
+        .testTarget(
+            name: "BookqCoreTests",
+            dependencies: ["BookqCore"],
+            resources: [.copy("Fixtures")]
+        ),
     ]
 )

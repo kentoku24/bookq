@@ -38,7 +38,9 @@ struct LibraryView: View {
                     switch route {
                     case .level(let path):
                         if let library = model.library {
-                            FolderLevelView(path: path, library: library)
+                            // Works are mostly picked down here, so the way
+                            // back into the shared one is here too.
+                            VStack(spacing: 0) { pairBanner; FolderLevelView(path: path, library: library) }
                                 .navigationTitle(title(for: path))
                                 .navigationBarTitleDisplayMode(.inline)
                                 // web parity: the browse chrome (pair /
@@ -176,6 +178,13 @@ struct LibraryView: View {
                     Label("リスト", systemImage: "list.bullet").tag(AppConfig.LayoutMode.list)
                     Label("カード", systemImage: "rectangle.stack").tag(AppConfig.LayoutMode.card)
                 }
+                Picker("並べ替え", selection: Binding(get: { model.config.sort },
+                                                  set: { model.chooseSort($0) })) {
+                    Text("題名（読み順）").tag(BrowseSort.title)
+                    Text("届いた順").tag(BrowseSort.added)
+                    Text("読んだ順").tag(BrowseSort.read)
+                }
+                .pickerStyle(.menu)
                 Divider()
                 Button { Task { await model.library?.refresh() } } label: {
                     Label("再読み込み", systemImage: "arrow.clockwise")
@@ -198,12 +207,11 @@ struct LibraryView: View {
         }
         ToolbarItem(placement: .automatic) {
             Button { showPair = true } label: {
-                Image(systemName: pair.bound
+                Image(systemName: pair.member != nil
                       ? "person.2.fill" : "person.2")
             }
             .accessibilityLabel("ペアリング")
-            // spec §6: pairing initiation is disabled offline/connecting.
-            .disabled(!online.isOnline)
+            .disabled(!model.canOpenPairSheet)
             .accessibilityIdentifier("pairBtn")
         }
     }
@@ -251,13 +259,13 @@ struct LibraryView: View {
     /// suppressed or while waiting for the leader's pick.
     @ViewBuilder
     private var pairBanner: some View {
-        if pair.paired, let ph = pair.phase {
+        if let text = model.pairBannerText {
             Button {
                 model.reenterPairedReader()
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "person.2.fill")
-                    Text(bannerText(ph)).lineLimit(1)
+                    Text(text).lineLimit(1)
                     Spacer()
                     Image(systemName: "chevron.right")
                 }
@@ -269,19 +277,7 @@ struct LibraryView: View {
                 .padding(.vertical, 6)
             }
             .buttonStyle(.plain)
-        }
-    }
-
-    private func bannerText(_ ph: PairPhase) -> String {
-        switch ph {
-        case .reading:
-            let p = pair.projection
-            return p.map { "同期中: \($0.spreadIndex + 1)/\($0.spreadTotal)" } ?? "同期中"
-        case .selecting:
-            return pair.role == .leader ? "ペア中: 作品を選んでください" : "ペア中: 開始者が選択中"
-        case .loading: return "ペア中: 読み込み中…"
-        case .paused: return "ペア中: 相手が離席中"
-        case .waiting: return "ペア中: 参加者待ち"
+            .accessibilityIdentifier("pairBanner")
         }
     }
 }

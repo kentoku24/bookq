@@ -1,4 +1,5 @@
 import Foundation
+import os
 @testable import Bookq
 
 /// URLProtocol stub — routes every request through a test handler and
@@ -15,47 +16,83 @@ final class StubURLProtocol: URLProtocol {
         var body: Data?
     }
 
-    nonisolated(unsafe) static var handler: ((URLRequest) -> Response)?
+    private struct State {
+        var handler: ((URLRequest) -> Response)?
+        var asyncHandler: (@Sendable (URLRequest) async -> Response)?
+        var failWith: URLError.Code?
+        var isUnanswered: ((URLRequest) -> Bool)?
+        var requests: [Rec] = []
+    }
+    /// The loading thread writes down the requests, and the tests and the
+    /// answers read them on threads of their own. An array that is just
+    /// growing looks empty from there.
+    private static let state = OSAllocatedUnfairLock(uncheckedState: State())
+
+    static var handler: ((URLRequest) -> Response)? {
+        get { state.withLockUnchecked { $0.handler } }
+        set { state.withLockUnchecked { $0.handler = newValue } }
+    }
     /// Optional async responder — when set, the request is answered from
     /// a detached Task so tests can interleave state changes while the
     /// request is in flight (e.g. logout during a refresh exchange).
-    nonisolated(unsafe) static var asyncHandler: (@Sendable (URLRequest) async -> Response)?
+    static var asyncHandler: (@Sendable (URLRequest) async -> Response)? {
+        get { state.withLockUnchecked { $0.asyncHandler } }
+        set { state.withLockUnchecked { $0.asyncHandler = newValue } }
+    }
     /// When set, every request fails with this URLError code instead of
     /// reaching `handler` — the only way to exercise "no response" paths
     /// (URLError, never an HTTP status) under a URLProtocol stub.
-    nonisolated(unsafe) static var failWith: URLError.Code?
-    nonisolated(unsafe) static var requests: [Rec] = []
+    static var failWith: URLError.Code? {
+        get { state.withLockUnchecked { $0.failWith } }
+        set { state.withLockUnchecked { $0.failWith = newValue } }
+    }
+    /// The requests nobody answers while the others are.
+    static var isUnanswered: ((URLRequest) -> Bool)? {
+        get { state.withLockUnchecked { $0.isUnanswered } }
+        set { state.withLockUnchecked { $0.isUnanswered = newValue } }
+    }
+    static var requests: [Rec] {
+        get { state.withLockUnchecked { $0.requests } }
+        set { state.withLockUnchecked { $0.requests = newValue } }
+    }
 
     static func reset() {
-        handler = nil
-        asyncHandler = nil
-        failWith = nil
-        requests = []
+        state.withLockUnchecked { $0 = State() }
     }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
-        Self.requests.append(Rec(request: request, body: Self.body(of: request)))
-        if let code = Self.failWith {
+        let rec = Rec(request: request, body: Self.body(of: request))
+        let stub = Self.state.withLockUnchecked {
+            $0.requests.append(rec)
+            return $0
+        }
+        if let code = stub.failWith {
             client?.urlProtocol(self, didFailWithError: URLError(code))
             return
         }
-        if let h = Self.asyncHandler {
+        if stub.isUnanswered?(request) == true {
+            client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
+            return
+        }
+        if let h = stub.asyncHandler {
             let req = request
             nonisolated(unsafe) let proto = self
-            Task {
+            answering = Task {
                 let r = await h(req)
                 proto.deliver(r, for: req)
             }
             return
         }
-        deliver(Self.handler?(request)
+        deliver(stub.handler?(request)
             ?? Response(status: 500, body: Data("no stub".utf8)),
                 for: request)
     }
-    override func stopLoading() {}
+    /// Tells `asyncHandler` that nobody waits for its answer any more.
+    override func stopLoading() { answering?.cancel() }
+    private var answering: Task<Void, Never>?
 
     /// URLProtocolClient callbacks are thread-safe off the loading thread.
     private func deliver(_ r: Response, for req: URLRequest) {
@@ -123,7 +160,7 @@ final class StubURLProtocol: URLProtocol {
 /// the stub task and the test get there does not matter.
 final class AsyncGate: @unchecked Sendable {
     private let lock = NSLock()
-    private var cont: CheckedContinuation<Void, Never>?
+    private var waiting: [CheckedContinuation<Void, Never>] = []
     private var opened = false
 
     func wait() async {
@@ -134,7 +171,7 @@ final class AsyncGate: @unchecked Sendable {
                 c.resume()
                 return
             }
-            cont = c
+            waiting.append(c)
             lock.unlock()
         }
     }
@@ -142,9 +179,9 @@ final class AsyncGate: @unchecked Sendable {
     func resume() {
         lock.lock()
         opened = true
-        let c = cont
-        cont = nil
+        let all = waiting
+        waiting = []
         lock.unlock()
-        c?.resume()
+        for c in all { c.resume() }
     }
 }

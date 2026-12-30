@@ -111,6 +111,30 @@ final class PagerReleaseTests: XCTestCase {
         }
     }
 
+    func testAForwardReleaseOnTheLastSpreadLeavesTheBook() {
+        func leaves(_ strip: PagerStrip, from spread: Int, forward: CGFloat,
+                    forwardSpeed: CGFloat = 0) -> Bool {
+            let sign: CGFloat = strip.direction == .rightToLeft ? -1 : 1
+            let start = strip.offsetX(of: spread)
+            return strip.releaseLeavesBook(startOffsetX: start, offsetX: start + sign * forward,
+                                           velocityX: sign * forwardSpeed)
+        }
+        for strip in [rtl, ltr] {
+            let name = "\(strip.direction)"
+            XCTAssertTrue(leaves(strip, from: 9, forward: 41), name)
+            XCTAssertTrue(leaves(strip, from: 9, forward: 10, forwardSpeed: 500), name)
+            XCTAssertFalse(leaves(strip, from: 9, forward: 39), name)
+            XCTAssertFalse(leaves(strip, from: 9, forward: -100), name)
+            XCTAssertFalse(leaves(strip, from: 8, forward: 41), name)
+            XCTAssertFalse(leaves(strip, from: 9, forward: 50, forwardSpeed: -1_000),
+                           "thrown back, \(name)")
+            let only = PagerStrip(count: 1, pitch: 400, direction: strip.direction)
+            XCTAssertTrue(leaves(only, from: 0, forward: 41), name)
+            XCTAssertFalse(leaves(only, from: 0, forward: -100), name)
+        }
+        XCTAssertFalse(rtl.releaseLeavesBook(startOffsetX: 0, offsetX: .nan, velocityX: 0))
+    }
+
     func testDragCaughtMidSlideStartsFromThatPosition() {
         // The finger caught the strip halfway between 4 and 5.
         let start = rtl.offsetX(of: 4) - 200

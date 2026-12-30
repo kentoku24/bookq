@@ -1,4 +1,5 @@
 import BookqCore
+import os
 import XCTest
 import SwiftUI
 @testable import Bookq
@@ -460,12 +461,15 @@ final class PairStoreTests: XCTestCase {
             (susp["payload"] as? [String: Any])?["state"] as? String,
             "suspended")
         await fake.drop()
+        for _ in 0..<200 where store.status != .connecting {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        // Foreground without a line — bound==false here (status==.connecting)
+        // but the flag must still clear. Only now is a new line taken up.
+        store.scenePhase(.active)
         for _ in 0..<200 where await fake.connectCount < 2 {
             try? await Task.sleep(nanoseconds: 20_000_000)
         }
-        // Foreground while the reconnect is in flight — bound==false here
-        // (status==.connecting) but the flag must still clear.
-        store.scenePhase(.active)
         await hello()
         let sent2 = await waitForSent(4)
         let resume = try XCTUnwrap(sent2.last)
@@ -676,27 +680,36 @@ final class PairStoreTests: XCTestCase {
         XCTAssertEqual(connects, 1)   // no reconnect attempt
     }
 
-    /// leave() while the link is dead ends immediately — no reconnect,
-    /// creds cleared (web _leaveBound final-offline parity).
+    /// leave() while the link is dead ends immediately, creds cleared; the
+    /// new line only takes the seat to leave it.
     func testLeaveWhileDisconnectedEndsLocally() async throws {
         try await enterReading()
         await fake.drop()
         for _ in 0..<50 where store.status != .connecting {
             try? await Task.sleep(nanoseconds: 20_000_000)
         }
+        let before = await fake.sent().count
         store.leave()
-        for _ in 0..<50 {
-            if case .ended = store.status { break }
+        XCTAssertEqual(store.status, .ended(reason: "left"))
+        XCTAssertNil(UserDefaults.standard.data(forKey: key))
+
+        // The seat is given back on a line of its own.
+        for _ in 0..<200 where await fake.connectCount < 2 {
             try? await Task.sleep(nanoseconds: 20_000_000)
         }
-        guard case .ended = store.status else {
-            XCTFail("expected ended"); return
-        }
-        XCTAssertNil(UserDefaults.standard.data(forKey: key))
-        // Retry machine torn down — no reconnect fires afterwards.
+        await hello()
+        let asked = await waitForSent(before + 1)
+        let resume = try XCTUnwrap(asked.last)
+        XCTAssertEqual(resume["type"] as? String, "RESUME")
+        await ack(resume["requestId"] as! String, request: "RESUME", data: bindData)
+        _ = await waitForSent(before + 2)
+        // Retry machine torn down — no other reconnect fires afterwards.
         try? await Task.sleep(nanoseconds: 700_000_000)
+        let sent = decoded(await fake.sent()).dropFirst(before)
+        XCTAssertEqual(sent.map { $0["type"] as? String }, ["RESUME", "LEAVE"])
         let connects = await fake.connectCount
-        XCTAssertEqual(connects, 1)
+        XCTAssertEqual(connects, 2)
+        XCTAssertEqual(store.status, .ended(reason: "left"))
     }
 
     /// A new entry op supersedes an in-flight one — the superseded
@@ -774,5 +787,92 @@ final class PairStoreTests: XCTestCase {
         }
         let closes = await fake.closeCount
         XCTAssertEqual(closes, 1)
+    }
+
+    // MARK: - Unreadable pages
+
+    /// The page of the shared book that cannot be opened is asked for each
+    /// time it comes on screen, also when the solo reader has given it up,
+    /// and shows once its file is mended.
+    func testAnUnreadablePageIsAskedForEachTimeItIsShown() async throws {
+        UserDefaults.standard.removeObject(forKey: "serverURL")
+        let line = try XCTUnwrap(fake)
+        let model = AppModel(pairTransport: { line })
+        model.config.serverURLString = "http://127.0.0.1:9"
+        defer {
+            UserDefaults.standard.removeObject(forKey: "serverURL")
+            ImagePipeline.shared.reset()
+        }
+        model.configureAPI()
+        store = model.pair
+        key = store.savedMemberKey
+        let server = OSAllocatedUnfairLock(initialState: (asked: 0, picture: Data?.none))
+        ImagePipeline.shared.configure(ImagePipeline.Configuration(
+            scope: "pair-\(UUID().uuidString)", fetch: { _, _ in
+                let picture = server.withLock { $0.asked += 1; return $0.picture }
+                guard let picture else { throw APIError.status(404) }
+                return .data(picture, etag: nil)
+            }))
+        func asked() -> Int { server.withLock { $0.asked } }
+        let page = ImageRequest(url: try XCTUnwrap(model.api).pageURL(
+            folder: "作品A/第1話", name: "p1.png", original: model.config.originalImages),
+                                target: .original)
+        for _ in 1...3 { _ = try? await ImagePipeline.shared.image(page) }
+        XCTAssertEqual(asked(), 2, "read alone, it is given up")
+
+        try await enterReading()
+        for time in 1...3 {
+            let before = asked()
+            let window = try show(PairedReaderView(), model: model)
+            let isAsked = await eventually { asked() > before }
+            XCTAssertTrue(isAsked, "shown \(time) times")
+            await settle()
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+
+        let blue = UIGraphicsImageRenderer(size: CGSize(width: 40, height: 60)).pngData {
+            UIColor(red: 0, green: 0, blue: 1, alpha: 1).setFill()
+            $0.fill(CGRect(x: 0, y: 0, width: 40, height: 60))
+        }
+        server.withLock { $0.picture = blue }
+        let window = try show(PairedReaderView(), model: model)
+        defer { window.isHidden = true }
+        let isShown = await eventually {
+            let colour = middle(of: window)
+            return colour[2] > 200 && colour[0] < 60
+        }
+        XCTAssertTrue(isShown, "the middle of the screen is \(middle(of: window))")
+        await ImagePipeline.shared.clearDiskCache()
+    }
+
+    private func show(_ view: PairedReaderView, model: AppModel) throws -> UIWindow {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIHostingController(
+            rootView: view.environmentObject(model).environmentObject(model.pair)
+                .environmentObject(model.visibility).environmentObject(model.online))
+        window.makeKeyAndVisible()
+        return window
+    }
+
+    /// The colour in the middle of `window`: red, green, blue, alpha.
+    private func middle(of window: UIWindow) -> [UInt8] {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.preferredRange = .standard
+        let bounds = window.bounds
+        let look = UIGraphicsImageRenderer(size: CGSize(width: 1, height: 1), format: format).image { _ in
+            _ = window.drawHierarchy(in: bounds.offsetBy(dx: -bounds.midX, dy: -bounds.midY),
+                                     afterScreenUpdates: true)
+        }
+        guard let context = CGContext(
+            data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let image = look.cgImage, let data = context.data else { return [0, 0, 0, 0] }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        return Array(UnsafeRawBufferPointer(start: data, count: 4))
     }
 }

@@ -44,6 +44,7 @@ jobs:
               - "api/**"
               - ".github/workflows/ios.yml"
               - ".github/scripts/ios-ui-test.sh"
+              - ".github/scripts/ios-test-library.py"
               - "scripts/ios-release-hooks-check.sh"
               - "rust/viewer-rs/**"
 
@@ -59,7 +60,10 @@ jobs:
     # 26.x-only, and no macos-27 image is planned under GitHub's
     # per-Xcode-major image model.
     runs-on: xcode-27
-    timeout-minutes: 60
+    # The suite itself needs about 80 minutes on a hosted runner (12 to
+    # build, 12 for the unit tests, 45 for the UI tests, 10 for the Release
+    # check), and a slow runner half as much again.
+    timeout-minutes: 120
     env:
       # Workspace-local DerivedData so actions/cache can persist it —
       # the default ~/Library path is outside the checkout.
@@ -178,20 +182,12 @@ jobs:
         if: steps.sdk.outputs.ok == 'true'
         run: cargo build --manifest-path rust/Cargo.toml -p viewer-rs
 
-      # Same synthetic tree as android.yml, plus Series/vol2 so the iOS
-      # drill-down test sees two volumes under Series/.
+      # What the UI tests read; the script says which test needs what.
       - name: Build synthetic library tree
         if: steps.sdk.outputs.ok == 'true'
         run: |
-          mkdir -p /tmp/dl/Series/vol1 /tmp/dl/Series/vol2 /tmp/dl/Other /tmp/bookq-state
-          uv run --with pillow python - <<'PYEOF'
-          from PIL import Image
-          for i in range(3):
-              Image.new("RGB", (80, 120), (i * 60, 0, 0)).save(f"/tmp/dl/Series/vol1/p{i:02d}.jpg")
-          for i in range(2):
-              Image.new("RGB", (80, 120), (0, i * 60, 0)).save(f"/tmp/dl/Series/vol2/p{i:02d}.jpg")
-          Image.new("RGB", (80, 120), (0, 0, 120)).save("/tmp/dl/Other/p00.jpg")
-          PYEOF
+          mkdir -p /tmp/bookq-state
+          uv run --with pillow python .github/scripts/ios-test-library.py /tmp/dl
 
       - name: Start bookq (test mode)
         if: steps.sdk.outputs.ok == 'true'

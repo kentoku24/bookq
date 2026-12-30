@@ -14,6 +14,9 @@ actor PairSocket {
         case failed(String)
     }
 
+    /// `.closed` code for a sign-in the server does not take (any more).
+    static let signInExpired = 4401
+
     private var task: URLSessionWebSocketTask?
     private var session: URLSession?
     private var continuation: AsyncStream<Event>.Continuation?
@@ -40,7 +43,8 @@ actor PairSocket {
 
 
     func send(_ text: String) async throws {
-        try await task?.send(.string(text))
+        guard let task else { throw URLError(.networkConnectionLost) }
+        try await task.send(.string(text))
     }
 
     func closeSocket() {
@@ -86,7 +90,10 @@ actor PairSocket {
             let ns = err as NSError
             // urlSessionWebSocketTask reports the close code when the peer
             // initiates the handshake close; otherwise this is a drop.
-            let code = task?.closeCode.rawValue ?? ns.code
+            // An upgrade that was turned down has only its HTTP status: the
+            // server answers 403 to a missing or expired token.
+            let refused = (task?.response as? HTTPURLResponse)?.statusCode == 403
+            let code = refused ? Self.signInExpired : task?.closeCode.rawValue ?? ns.code
             continuation?.yield(.closed(code: code, reason: ns.localizedDescription))
             continuation?.finish()
         }

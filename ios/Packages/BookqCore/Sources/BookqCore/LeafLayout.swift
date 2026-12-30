@@ -3,38 +3,6 @@ import Foundation
 import CoreGraphics
 #endif
 
-/// Where a spread's pages lie: fitted with `ReaderWork.spreadFit` (one
-/// height, width = ratio × height), centred in `box`, on whole pixels. In a
-/// right-to-left book the spread's first page is on the right, as on paper.
-///
-/// The strip's `SpreadView` and the page turn both place pages with this, so
-/// a page does not move when the one hands over to the other.
-public enum SpreadPlacement {
-    /// One frame per page, in the order of the pages. Empty when there is
-    /// nothing to place.
-    public static func frames(aspectRatios: [CGFloat], direction: ReadingDirection,
-                              in box: CGRect, gap: CGFloat, scale: CGFloat) -> [CGRect] {
-        guard box.width > 0, box.height > 0, !aspectRatios.isEmpty else { return [] }
-        let scale = max(scale, 1)
-        let fit = ReaderWork.spreadFit(ars: aspectRatios, gap: gap, in: box.size)
-        func align(_ value: CGFloat) -> CGFloat { (value * scale).rounded() / scale }
-        var x = box.minX + (box.width - fit.width) / 2
-        let y = align(box.minY + (box.height - fit.height) / 2)
-        let height = align(fit.height)
-        var frames = [CGRect](repeating: .zero, count: aspectRatios.count)
-        // Left-to-right placement order: manga puts the first page right.
-        let order = direction == .rightToLeft
-            ? Array(aspectRatios.indices.reversed()) : Array(aspectRatios.indices)
-        for i in order {
-            let width = aspectRatios[i] * fit.height
-            let minX = align(x)
-            frames[i] = CGRect(x: minX, y: y, width: align(x + width) - minX, height: height)
-            x += width + gap
-        }
-        return frames
-    }
-}
-
 /// A page seen from the spine: `u` is the distance from it, whichever side
 /// the page lies on; `y` is the screen's.
 public struct LeafPrint: Equatable, Sendable {

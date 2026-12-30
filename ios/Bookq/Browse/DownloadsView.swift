@@ -144,7 +144,14 @@ private struct DownloadsList: View {
                     Text(detailLine(group))
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(Theme.secondaryText)
-                    stateView(group)
+                    HStack(spacing: 8) {
+                        stateView(group)
+                        if let origin = group.originText {
+                            Text(origin)
+                                .font(.caption)
+                                .foregroundStyle(Theme.secondaryText)
+                        }
+                    }
                 }
                 Spacer(minLength: 0)
             }

@@ -1,3 +1,4 @@
+import BookqCore
 import SwiftUI
 import UIKit
 
@@ -9,6 +10,8 @@ struct ReaderEngineView: UIViewControllerRepresentable {
     let session: ReaderSession
     /// Drives the page-frame colour shown before a bitmap lands.
     var background: ReaderBackground
+    /// Colour of the paper, which a white background follows.
+    var tone: Tone
     /// Pages turn as paper; may change while the book is open.
     var paperPageTurn: Bool
     /// The overview or the settings sheet is over the pager.
@@ -18,13 +21,13 @@ struct ReaderEngineView: UIViewControllerRepresentable {
 
     func makeUIViewController(context: Context) -> ReaderPagerController {
         let controller = ReaderPagerController(session: session, onClose: onClose)
-        controller.apply(background: background)
+        controller.apply(background: background, tone: tone)
         return controller
     }
 
     func updateUIViewController(_ controller: ReaderPagerController, context: Context) {
         controller.onClose = onClose
-        controller.apply(background: background)
+        controller.apply(background: background, tone: tone)
         controller.apply(paperPageTurn: paperPageTurn)
         controller.setCovered(isCovered)
     }

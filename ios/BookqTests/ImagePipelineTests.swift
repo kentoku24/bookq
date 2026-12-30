@@ -221,6 +221,22 @@ final class ImagePipelineTests: XCTestCase {
         XCTAssertNotNil(pipeline.cached(smaller))
     }
 
+    /// A page shown at one size and wanted at another at once: its bytes are
+    /// still on their way to the disk, and are not fetched again for that.
+    func testBytesBeingWrittenAreNotFetchedAgain() async throws {
+        // Quick to decode, slow to write.
+        let png = Self.makePNG(width: 40, height: 60) + Data(count: 24 * 1024 * 1024)
+        let calls = Counter()
+        let pipeline = makePipeline()
+        pipeline.configure(Self.config(fetch: { _ in calls.increment(); return png }))
+        for page in 1...5 {
+            let url = try Self.pageURL("a/\(page).png")
+            _ = try await pipeline.image(ImageRequest(url: url, target: .fit(width: 20, height: 20)))
+            _ = try await pipeline.image(ImageRequest(url: url, target: .original))
+            XCTAssertEqual(calls.value, page)
+        }
+    }
+
     /// Replaces RemoteImageLoaderTests.testClearDropsInFlightFetch: a
     /// fetch in flight across configure() returns `.cancelled`, is never
     /// cached (memory or disk), and the next request refetches.
@@ -595,6 +611,42 @@ final class ImagePipelineTests: XCTestCase {
         XCTAssertEqual(image.sourcePixelSize, CGSize(width: 40, height: 60))
     }
 
+    /// What the device has of a URL, without a request — not even the
+    /// conditional one that bytes this old would get when shown.
+    func testBytesOnTheDeviceAreReadWithoutTheNetwork() async throws {
+        let downloaded = try Self.pageURL("a/1.png"), old = try Self.pageURL("a/2.png")
+        let absent = try Self.pageURL("a/3.png")
+        let file = root.appendingPathComponent("download.png")
+        let saved = Self.makePNG(width: 4, height: 6), cached = Self.makePNG(width: 6, height: 4)
+        try saved.write(to: file)
+        seedDisk(cached, etag: "\"v1\"", age: 30 * Self.day, url: old)
+
+        let calls = Counter()
+        let pipeline = makePipeline()
+        let unconfigured = await pipeline.localBytes(for: old)
+        XCTAssertNil(unconfigured, "no account, no bytes")
+        pipeline.configure(ImagePipeline.Configuration(
+            scope: "h|a@x",
+            fetch: { _, _ in calls.increment(); return .notModified },
+            offlineFile: { url in
+                // The second one names a file that is not there.
+                url == absent ? file.appendingPathExtension("gone") : url == downloaded ? file : nil
+            }))
+        let first = await pipeline.localBytes(for: downloaded)
+        let second = await pipeline.localBytes(for: old)
+        let third = await pipeline.localBytes(for: absent)
+        XCTAssertEqual(first, saved)
+        XCTAssertEqual(second, cached)
+        XCTAssertNil(third)
+        await pipeline.drainBackgroundWorkForTesting()
+        XCTAssertEqual(calls.value, 0)
+
+        // The very same bytes are re-checked once they are loaded to be shown.
+        _ = try await pipeline.image(ImageRequest(url: old, target: .original))
+        await pipeline.drainBackgroundWorkForTesting()
+        XCTAssertEqual(calls.value, 1)
+    }
+
     /// The header's pixel size lands in the aspect-ratio store, shared by
     /// the /view and /image forms of the same page.
     func testAspectRatioRecorded() async throws {
@@ -845,6 +897,92 @@ final class ImagePipelineTests: XCTestCase {
             bytes[$0] == 0xFF && bytes[$0 + 1] == 0xDA
         }, "no SOS marker")
         return Data(bytes[..<sos] + [0xFF, 0xD9])
+    }
+
+    /// A page of an earlier day whose bytes on the device do not decode:
+    /// the request that confirms them is one of its two.
+    func testConfirmingAnUndecodablePageIsOneOfItsTwoRequests() async throws {
+        let broken = try Self.headerOnlyJPEG()
+        let url = try Self.pageURL("a/broken.jpg")
+        seedDisk(broken, etag: "\"b1\"", age: 2 * Self.day, url: url)
+        let asked = Counter()
+        let pipeline = makePipeline()
+        pipeline.configure(Self.conditionalConfig(fetch: { _, etag in
+            asked.increment()
+            return etag == nil ? .data(broken, etag: "\"b1\"") : .notModified
+        }))
+        let request = ImageRequest(url: url, target: .fit(width: 64, height: 64))
+        for _ in 1...3 {
+            _ = try? await pipeline.image(request)
+            await pipeline.drainBackgroundWorkForTesting()
+            _ = pipeline.allowsSecondAsk(for: url)
+        }
+        XCTAssertEqual(asked.value, 2)
+    }
+
+    /// 再読み込み a day later, when the bytes on the device are due to be
+    /// confirmed: its one request fetches the page, so a mended file shows.
+    func testRetryOfAnOldUndecodablePageFetchesIt() async throws {
+        let broken = try Self.headerOnlyJPEG()
+        let mended = Self.makePNG(width: 8, height: 8)
+        let url = try Self.pageURL("a/broken.jpg")
+        let asked = OSAllocatedUnfairLock<[String?]>(initialState: [])
+        let isMended = Counter()
+        let pipeline = makePipeline()
+        pipeline.configure(Self.conditionalConfig(fetch: { _, etag in
+            asked.withLock { $0.append(etag) }
+            return isMended.value == 0 ? .data(broken, etag: "\"b1\"")
+                                       : .data(mended, etag: "\"b2\"")
+        }))
+        let request = ImageRequest(url: url, target: .fit(width: 64, height: 64))
+        for _ in 1...2 {
+            _ = try? await pipeline.image(request)
+            _ = pipeline.allowsSecondAsk(for: url)
+            await pipeline.drainBackgroundWorkForTesting()
+        }
+        XCTAssertEqual(asked.withLock { $0 }, [nil, nil])
+
+        seedDisk(broken, etag: "\"b1\"", age: 2 * Self.day, url: url)
+        isMended.increment()
+        pipeline.forgetUndecodable(url)
+        _ = try await pipeline.image(request)
+        await pipeline.drainBackgroundWorkForTesting()
+        XCTAssertEqual(asked.withLock { $0 }, [nil, nil, nil])
+    }
+
+    /// Only pages are given up on: nothing starts a cover's count over, so
+    /// one that failed twice would stay away until the app is started again.
+    func testCoversAreNotCountedAsPages() async throws {
+        let png = Self.makePNG(width: 8, height: 8)
+        let covers = Counter(), pages = Counter()
+        let pipeline = makePipeline()
+        pipeline.configure(Self.config(fetch: { url in
+            if url.path.hasPrefix("/thumb/") {
+                covers.increment()
+                if covers.value == 4 { return png }
+            } else {
+                pages.increment()
+            }
+            throw APIError.status(404)
+        }))
+        let cover = ImageRequest(url: try XCTUnwrap(
+            URL(string: "https://x.example/thumb/a/1.png?w=400")), target: .original)
+        let page = ImageRequest(url: try Self.pageURL("a/1.png"), target: .original)
+        for request in [cover, page] {
+            for attempt in 1...3 {
+                do {
+                    _ = try await pipeline.image(request)
+                    XCTFail("attempt \(attempt) loaded")
+                } catch {
+                    XCTAssertEqual(error as? ImagePipelineError, .unavailable(status: 404),
+                                   "\(request.url) attempt \(attempt)")
+                }
+            }
+        }
+        XCTAssertEqual(covers.value, 3)
+        XCTAssertEqual(pages.value, 2)
+        _ = try await pipeline.image(cover)
+        XCTAssertEqual(covers.value, 4)
     }
 
     /// The server's own bytes look like an image but do not decode. They

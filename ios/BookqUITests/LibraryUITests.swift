@@ -18,6 +18,14 @@ final class LibraryUITests: XCTestCase {
         UITestSupport.launch(app)
     }
 
+    /// Starts over with no reading positions on the server either: the app
+    /// keeps by itself what was read last.
+    private func launchWithNothingRead() throws {
+        app.terminate()
+        try fromServer("the positions are gone") { try await Server.forget() }
+        UITestSupport.launch(app)
+    }
+
     private func tile(_ path: String) -> XCUIElement {
         app.buttons["tile:\(path)"]
     }
@@ -59,6 +67,25 @@ final class LibraryUITests: XCTestCase {
                          "drilled level did not show Series/vol1")
         app.assertExists(tile("Series/vol2"), within: 15,
                          "drilled level did not show Series/vol2")
+    }
+
+    /// 第2巻 is a file of 0 bytes: its tile stays between its neighbours,
+    /// says why, and cannot be pressed.
+    func testADamagedVolumeStaysOnTheShelf() throws {
+        try fromServer("positions forgotten") { try await Server.forget() }
+        app.assertExists(tile("Series"), within: 60)
+        tile("Series").tap()
+        app.assertExists(tile("Series/y-damaged"), within: 30)
+        tile("Series/y-damaged").tap()
+        app.assertExists(tile("Series/y-damaged/第1巻.zip"), within: 30)
+        let damaged = tile("Series/y-damaged/第2巻.zip")
+        // The verdict comes after the tile.
+        let marked = app.buttons.matching(NSPredicate(
+            format: "identifier == %@ AND value == %@", "tile:Series/y-damaged/第2巻.zip",
+            "ファイルが壊れていて開けません")).firstMatch
+        app.assertExists(marked, within: 30, "the damaged volume does not say so")
+        XCTAssertFalse(damaged.isEnabled)
+        XCTAssertTrue(tile("Series/y-damaged/第1巻.zip").isEnabled)
     }
 
     func testSearchModeToggles() throws {
@@ -149,6 +176,7 @@ final class LibraryUITests: XCTestCase {
     /// spec 7.5: with nothing downloaded (-uitestReset wipes Documents)
     /// the ダウンロード tab shows its empty state.
     func testDownloadsTabShowsEmptyState() throws {
+        try launchWithNothingRead()
         app.assertExists(tile("Series"), within: 60)
         app.tapTab("ダウンロード")
         app.assertExists(app.staticTexts["ダウンロード済みの作品はありません"],
@@ -161,6 +189,7 @@ final class LibraryUITests: XCTestCase {
     /// for what it read — one that stopped reading what it shows would
     /// keep showing the state before the download.
     func testDownloadReachesTheButtonTheMenuAndTheDownloadsTab() throws {
+        try launchWithNothingRead()
         app.assertExists(tile("Other"), within: 60)
         let button = app.buttons["offlineBtn:Other"]
         app.assertExists(button, within: 15, "download button missing")
@@ -355,5 +384,277 @@ final class LibraryUITests: XCTestCase {
         app.assertExists(shelf, within: 15, "continue shelf missing after reading")
         app.assertExists(app.buttons["resume:Series/vol1"], within: 10,
                          "resume card for Series/vol1 missing")
+    }
+
+    /// Two volumes read on another device are on the shelf once the app is
+    /// back in front, and open where that device left them.
+    func testPositionsFromAnotherDeviceReachTheShelf() throws {
+        app.terminate()
+        try fromServer("forget") { try await Server.forget() }
+        UITestSupport.launch(app)
+        app.assertExists(tile("Series"), within: 60)
+        XCTAssertFalse(app.buttons["resume:Series/vol1"].exists)
+        // vol1 last: an older volume that stopped one page short of its end
+        // counts as finished and is not taken.
+        try fromServer("put both volumes") {
+            try await Server.put("Series/vol2", page: 0, of: 2)
+            try await Server.put("Series/vol1", page: 1, of: 3)
+        }
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 15)
+                      || app.state == .runningBackgroundSuspended)
+        app.activate()
+        app.assertExists(app.buttons["resume:Series/vol1"], within: 30, "vol1 never arrived")
+        app.assertExists(app.buttons["resume:Series/vol2"], within: 10, "vol2 never arrived")
+        app.buttons["resume:Series/vol1"].tap()
+        expectCounter("2 / 3")
+        // The next test must not open vol1 where this one left it.
+        app.terminate()
+        try fromServer("forget") { try await Server.forget() }
+    }
+
+    // MARK: - Launch
+
+    private func openVol1() {
+        app.assertExists(tile("Series"), within: 60)
+        tile("Series").tap()
+        app.assertExists(tile("Series/vol1"), within: 30)
+        tile("Series/vol1").tap()
+        expectCounter("1 / 3")
+    }
+
+    /// Turns `pages` pages forward (left edge) and reads the counter there.
+    /// The first turn hides the chrome; a centre tap brings it back, but
+    /// not while it could still be one more tap of the turning.
+    private func turnForward(_ pages: Int, to text: String) {
+        for _ in 0..<pages {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.5)).tap()
+        }
+        app.assertGone(counter, within: 10, "chrome did not hide on the first page turn")
+        for _ in 0..<5 where !counter.exists {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            _ = counter.waitForExistence(timeout: 2)
+        }
+        expectCounter(text)
+    }
+
+    /// A pixel of the element's screenshot, `y` points below its top, halfway
+    /// across; nil while there is none.
+    private func pixel(of element: XCUIElement, y: CGFloat) -> (r: Int, g: Int, b: Int)? {
+        guard element.exists, let shot = element.screenshot().image.cgImage,
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: shot.width, height: shot.height,
+                                      bitsPerComponent: 8, bytesPerRow: shot.width * 4, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+        else { return nil }
+        context.draw(shot, in: CGRect(x: 0, y: 0, width: shot.width, height: shot.height))
+        guard let bytes = context.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        let row = Int(y * CGFloat(shot.width) / element.frame.width)
+        guard row < shot.height else { return nil }
+        let at = (row * shot.width + shot.width / 2) * 4
+        return (Int(bytes[at]), Int(bytes[at + 1]), Int(bytes[at + 2]))
+    }
+
+    /// The card shows the scene the reader stopped at, not the cover, and
+    /// opens that page.
+    func testContinueCardIsWideAndOpensWhereReadingStopped() throws {
+        try fromServer("forget the positions") { try await Server.forget() }
+        openVol1()
+        turnForward(1, to: "2 / 3")
+        closeReader()
+        app.assertExists(tile("Series/vol1"), within: 30)
+        app.tapNavigationBack()
+
+        let card = app.buttons["resume:Series/vol1"]
+        app.assertExists(card, within: 30, "resume card for Series/vol1 missing")
+        XCTAssertEqual(card.frame.width, 260, accuracy: 1)
+        XCTAssertTrue(card.label.contains("Series"), card.label)
+        XCTAssertTrue(card.label.contains("vol1"), card.label)
+        XCTAssertEqual(card.value as? String, "2 ページ目 / 3")
+
+        // Page 2 is dark red. The cover, page 1, is black.
+        var seen = pixel(of: card, y: 73)
+        func isRed() -> Bool { seen.map { $0.r >= $0.g + 30 && $0.r >= $0.b + 30 } ?? false }
+        let end = Date().addingTimeInterval(10)
+        while !isRed(), Date() < end {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+            seen = pixel(of: card, y: 73)
+        }
+        XCTAssertTrue(isRed(), "the card does not show page 2: \(String(describing: seen))")
+
+        card.tap()
+        expectCounter("2 / 3")
+    }
+
+    /// The app comes back to the page being read without a tap, and to the
+    /// shelf once that book is closed.
+    func testRelaunchOpensTheBookBeingRead() throws {
+        try fromServer("forget the positions") { try await Server.forget() }
+        openVol1()
+        turnForward(1, to: "2 / 3")
+        // The position is saved 0.5 s after the turn.
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        app.terminate()
+
+        UITestSupport.launch(app, reset: false)
+        expectCounter("2 / 3")
+        closeReader()
+        app.assertExists(tile("Series"), within: 30, "closing did not lead to the shelf")
+    }
+
+    /// A book read to its last page is not opened again.
+    func testRelaunchAfterTheLastPageShowsTheShelf() throws {
+        try fromServer("forget the positions") { try await Server.forget() }
+        openVol1()
+        turnForward(2, to: "3 / 3")
+        closeReader()
+        app.terminate()
+
+        UITestSupport.launch(app, reset: false)
+        app.assertExists(tile("Series"), within: 60, "the shelf did not come up")
+        XCTAssertFalse(app.buttons["readerClose"].waitForExistence(timeout: 2),
+                       "a finished book was opened")
+        XCTAssertFalse(counter.exists, "a finished book was opened")
+    }
+
+    // MARK: - Light
+
+    /// 明るさ in the reader: the paper and 「さらに暗く」. The dark lies over
+    /// the shelf as well, lets touches through, and both settings are still
+    /// there after a new start.
+    func testShadeCoversTheShelfAndSurvivesRelaunch() throws {
+        app.terminate()
+        try fromServer("the server forgot every position") { try await Server.forget() }
+        addTeardownBlock {
+            MainActor.assumeIsolated {
+                self.app.terminate()
+                _ = try? self.fromServer("the server forgot every position") {
+                    try await Server.forget()
+                }
+            }
+        }
+        UITestSupport.launch(app)
+
+        let light = app.buttons["readerLightBtn"]
+        let paper = app.segmentedControls["readerPaper"]
+        let shade = app.sliders["readerShade"]
+        func openSeries() {
+            app.assertExists(tile("Series"), within: 60)
+            tile("Series").tap()
+            app.assertExists(tile("Series/vol1"), within: 30)
+            app.assertExists(tile("Series/vol2"), within: 15)
+            // The push and the covers.
+            RunLoop.current.run(until: Date().addingTimeInterval(2))
+        }
+        func openLight() {
+            tile("Series/vol1").tap()
+            app.assertExists(light, within: 60, "no button for the light")
+            light.tap()
+            app.assertExists(paper, within: 10, "the paper is missing")
+            app.assertExists(shade, within: 10, "the slider is missing")
+        }
+        func choices() -> [(label: String, isSelected: Bool)] {
+            paper.buttons.allElementsBoundByIndex.map { ($0.label, $0.isSelected) }
+        }
+
+        openSeries()
+        let before = try Display.luminance()
+        openLight()
+        XCTAssertEqual(choices().map(\.label), ["自動", "白", "生成り", "夜"])
+        XCTAssertEqual(choices().filter(\.isSelected).map(\.label), ["自動"])
+        paper.buttons["夜"].tap()
+        shade.adjust(toNormalizedSliderPosition: 1)
+        light.tap()
+        app.assertGone(shade, within: 10, "a second press did not close the light")
+        closeReader()
+        app.assertExists(tile("Series/vol1"), within: 30)
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        let dark = try Display.luminance()
+        XCTAssertLessThanOrEqual(dark, before / 2, "the shelf is not covered")
+
+        app.terminate()
+        UITestSupport.launch(app, reset: false)
+        // The app may open the book it was closed with.
+        let close = app.buttons["readerClose"]
+        let either = app.buttons.matching(NSPredicate(
+            format: "identifier == 'readerClose' OR identifier == 'tile:Series'")).firstMatch
+        app.assertExists(either, within: 60, "neither the shelf nor a book after the relaunch")
+        if close.exists { closeReader() }
+        if !tile("Series/vol1").exists { openSeries() }
+        let again = try Display.luminance()
+        XCTAssertLessThanOrEqual(again, before / 2, "the dark is gone after the relaunch")
+        openLight()
+        XCTAssertEqual(choices().filter(\.isSelected).map(\.label), ["夜"])
+        let value = try XCTUnwrap(shade.value as? String)
+        let percent = try XCTUnwrap(Double(value.filter { $0.isNumber || $0 == "." }), value)
+        XCTAssertGreaterThanOrEqual(percent, 90, value)
+    }
+
+    // MARK: - 並べ替え
+
+    /// Wait until the tile `a` stands before the tile `b`.
+    private func expect(_ a: String, before b: String, file: StaticString = #filePath,
+                        line: UInt = #line) {
+        app.assertExists(tile(a), within: 60, file: file, line: line)
+        app.assertExists(tile(b), within: 15, file: file, line: line)
+        var frames = (CGRect.zero, CGRect.zero)
+        for _ in 0..<30 {
+            frames = (tile(a).frame, tile(b).frame)
+            let sameRow = abs(frames.0.minY - frames.1.minY) < frames.0.height / 2
+            if sameRow ? frames.0.minX < frames.1.minX : frames.0.minY < frames.1.minY { return }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+        }
+        app.attachUIState()
+        XCTFail("\(a) \(frames.0) does not stand before \(b) \(frames.1)", file: file, line: line)
+    }
+
+    /// Open ⋯ > 並べ替え.
+    private func openSortMenu() {
+        app.buttons["layoutMenuBtn"].tap()
+        let sort = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "並べ替え")).firstMatch
+        app.assertExists(sort, within: 10, "the ⋯ menu does not offer 並べ替え")
+        sort.tap()
+    }
+
+    func testSortMenuReordersAndSurvivesRelaunch() throws {
+        try fromServer("the positions are gone") { try await Server.forget() }
+        UITestSupport.launch(app)
+        // By reading: おてへる, せりえす.
+        expect("Other", before: "Series")
+
+        // The same menu on the level below; the order there stays.
+        tile("Series").tap()
+        app.assertExists(tile("Series/vol1"), within: 30)
+        openSortMenu()
+        let names = ["題名（読み順）", "届いた順", "読んだ順"]
+        for name in names { app.assertExists(app.buttons[name], within: 10, "\(name) is not offered") }
+        XCTAssertEqual(names.map { app.buttons[$0].frame.minY },
+                       names.map { app.buttons[$0].frame.minY }.sorted(), "from top to bottom")
+        app.buttons["題名（読み順）"].tap()
+
+        // Read a page of the first volume.
+        app.assertExists(tile("Series/vol1"), within: 15)
+        tile("Series/vol1").tap()
+        expectCounter("1 / 3")
+        turnForward(1, to: "2 / 3")
+        closeReader()
+
+        app.assertExists(tile("Series/vol1"), within: 30)
+        app.tapNavigationBack()
+        expect("Other", before: "Series")
+        openSortMenu()
+        app.assertExists(app.buttons["読んだ順"], within: 10)
+        app.buttons["読んだ順"].tap()
+        expect("Series", before: "Other")
+
+        app.terminate()
+        UITestSupport.launch(app, reset: false)
+        // The app may begin with the book that was being read, on top of
+        // the library.
+        let begun = app.buttons.matching(NSPredicate(
+            format: "identifier IN %@", ["readerClose", "tile:Series"])).firstMatch
+        app.assertExists(begun, within: 60, "neither the library nor the reader came up")
+        if app.buttons["readerClose"].waitForExistence(timeout: 5) { closeReader() }
+        expect("Series", before: "Other")
     }
 }

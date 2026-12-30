@@ -106,7 +106,13 @@ impl CacheData {
         // Once built, the index is event/manual-refresh driven rather than
         // periodically re-crawled. A zero stamp is reserved for the startup
         // snapshot verification and explicit write invalidation paths.
-        self.timestamp() != 0.0
+        self.timestamp() != 0.0 && !self.is_empty()
+    }
+    /// An unmounted drive leaves an empty folder, and nothing tells when it is back.
+    /// Whoever reads an index of nothing has the library looked at.
+    fn is_empty(&self) -> bool {
+        let fs = &self.fs;
+        fs.files.is_empty() && fs.archives.is_empty() && fs.pdfs.is_empty() && fs.subdirs.is_empty()
     }
 }
 
@@ -246,7 +252,10 @@ async fn background_index_refresh(st: &IndexState, library: &Path) {
     .await
     .ok()
     .flatten();
-    let Some(mut data) = built else { return }; // failure keeps old cache
+    // Failure keeps the old cache, and so does a library that is away.
+    let Some(mut data) = built.filter(|data| !data.is_empty()) else {
+        return;
+    };
     {
         let mut c = st.cache.lock().await;
         if matches!(&*c, Some(d) if d.fresh()) {
@@ -293,7 +302,7 @@ const SNAPSHOT_VERSION: i64 = 4;
 /// done. Its generation goes on, or `since=` of an open page could match by chance.
 const SNAPSHOT_VERSION_OUTDATED: i64 = 3;
 
-fn snapshot_save(c: &CacheData) {
+fn snapshot_bytes(c: &CacheData) -> Option<Vec<u8>> {
     // #322: borrowed serialization — `json!` here used to deep-clone the
     // whole tree + comics on every refresh.
     struct Snap<'a> {
@@ -302,7 +311,7 @@ fn snapshot_save(c: &CacheData) {
     impl Serialize for Snap<'_> {
         fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
             use serde::ser::SerializeMap;
-            let mut m = s.serialize_map(Some(6))?;
+            let mut m = s.serialize_map(Some(7))?;
             m.serialize_entry("version", &SNAPSHOT_VERSION)?;
             m.serialize_entry("generation", &self.c.generation)?;
             m.serialize_entry("signature", &self.c.signature)?;
@@ -317,10 +326,15 @@ fn snapshot_save(c: &CacheData) {
             )?;
             m.serialize_entry("comics", &self.c.comics)?;
             m.serialize_entry("fs", &self.c.fs)?;
+            m.serialize_entry("unread", &self.c.unread)?;
             m.end()
         }
     }
-    let Ok(bytes) = serde_json::to_vec(&Snap { c }) else {
+    serde_json::to_vec(&Snap { c }).ok()
+}
+
+fn snapshot_save(c: &CacheData) {
+    let Some(bytes) = snapshot_bytes(c) else {
         return;
     };
     let path = snapshot_path();
@@ -343,6 +357,8 @@ fn snapshot_parse(bytes: &[u8]) -> Option<CacheData> {
         tree: Vec<tree::NodeDe>,
         comics: Vec<ComicRec>,
         fs: FsDir,
+        #[serde(default)]
+        unread: Vec<PathBuf>,
     }
     // #322: one-shot parse into typed nodes (was envelope-Value + per-field
     // from_value — a second full-tree clone at boot).
@@ -369,7 +385,7 @@ fn snapshot_parse(bytes: &[u8]) -> Option<CacheData> {
         timestamp_micros: AtomicU64::new(0),
         generation: v.generation,
         signature,
-        unread: Vec::new(),
+        unread: v.unread,
         tried: AtomicU64::new(0),
         body_cache: Mutex::new(HashMap::new()),
         body_bytes: AtomicU64::new(0),
@@ -463,7 +479,9 @@ pub async fn refresh_path(
         });
     };
     // Those outside the path are as they were.
-    let elsewhere = cur.unread.iter().filter(|p| !data.unread.contains(p));
+    let path = library.join(rel.trim_matches('/'));
+    let elsewhere = cur.unread.iter().filter(|p| !p.starts_with(&path));
+    let elsewhere = elsewhere.filter(|p| !data.unread.contains(p));
     let elsewhere: Vec<_> = elsewhere.cloned().collect();
     data.unread.extend(elsewhere);
     let changed = !tree::cache_content_equal(&cur.tree, &cur.facets, &data.tree, &data.facets);
@@ -1036,6 +1054,14 @@ pub async fn ensure_tree_and_index_wait(
         n.notified().await;
     }
     st.current().await
+}
+
+/// The index is what was saved of it, as after a restart.
+#[cfg(test)]
+pub(crate) async fn restart(st: &IndexState) {
+    let mut c = st.cache.lock().await;
+    let saved = snapshot_bytes(c.as_ref().unwrap()).unwrap();
+    *c = Some(Arc::new(snapshot_parse(&saved).unwrap()));
 }
 
 /// Test-only CacheData carrying just `comics` — search/facets unit tests

@@ -14,9 +14,13 @@ final class LeafLayoutTests: XCTestCase {
                         _ direction: ReadingDirection = .rightToLeft,
                         in size: CGSize? = nil) -> LeafLayout.Spread {
         let size = size ?? screen
-        return .init(pages: pages, frames: SpreadPlacement.frames(
-            aspectRatios: pages.map { _ in ratio }, direction: direction,
-            in: CGRect(origin: .zero, size: size), gap: gap, scale: 2))
+        let placed = SpreadPlacement(pages.map { _ in .init(aspectRatio: ratio, cut: nil) },
+                                     direction: direction, gap: gap, in: size).aligned(toScale: 2)
+        func margin(_ length: CGFloat, _ whole: CGFloat) -> CGFloat { (whole - length).rounded() / 2 }
+        return .init(pages: pages, frames: placed.pages.map {
+            $0.frame.offsetBy(dx: margin(placed.size.width, size.width),
+                              dy: margin(placed.size.height, size.height))
+        })
     }
 
     private func layout(_ low: LeafLayout.Spread, _ high: LeafLayout.Spread,
@@ -34,36 +38,6 @@ final class LeafLayoutTests: XCTestCase {
         let a = turned ? spine + print.minU : spine - print.maxU
         let b = turned ? spine + print.maxU : spine - print.minU
         return direction == .rightToLeft ? (a, b) : (width - b, width - a)
-    }
-
-    // MARK: - Placement
-
-    func testDoubleSpreadPutsTheFirstPageOnTheReadingSide() {
-        let box = CGRect(origin: .zero, size: screen)
-        let manga = SpreadPlacement.frames(aspectRatios: [0.7, 0.7], direction: .rightToLeft,
-                                           in: box, gap: 1, scale: 2)
-        XCTAssertGreaterThan(manga[0].minX, manga[1].maxX - 0.001)
-        XCTAssertEqual(manga[0].minX - manga[1].maxX, 1, accuracy: 0.51)
-        XCTAssertEqual(manga[0].height, 700)
-        let comic = SpreadPlacement.frames(aspectRatios: [0.7, 0.7], direction: .leftToRight,
-                                           in: box, gap: 1, scale: 2)
-        XCTAssertLessThan(comic[0].maxX, comic[1].minX + 0.001)
-        XCTAssertEqual(SpreadPlacement.frames(aspectRatios: [], direction: .rightToLeft,
-                                              in: box, gap: 1, scale: 2), [])
-        XCTAssertEqual(SpreadPlacement.frames(aspectRatios: [1], direction: .rightToLeft,
-                                              in: .zero, gap: 1, scale: 2), [])
-    }
-
-    func testFramesAreOnWholePixels() {
-        for ratio in [CGFloat(0.63), 0.7071, 1.43] {
-            for frame in SpreadPlacement.frames(aspectRatios: [ratio, 0.66], direction: .rightToLeft,
-                                                in: CGRect(x: 1.0 / 6, y: 0, width: 393, height: 852),
-                                                gap: 1.0 / 3, scale: 3) {
-                for edge in [frame.minX, frame.maxX, frame.minY, frame.maxY] {
-                    XCTAssertEqual((edge * 3).rounded(), edge * 3, accuracy: 1e-6)
-                }
-            }
-        }
     }
 
     // MARK: - Faces

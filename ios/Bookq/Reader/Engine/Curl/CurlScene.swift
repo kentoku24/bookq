@@ -31,6 +31,8 @@ struct CurlScene {
     var size: CGSize
     var direction: ReadingDirection
     var background: CurlColour
+    /// Of a sheet's blank back.
+    var paper = CurlColour.paper
     /// Where the spine is, along the turn (`LeafLayout.spine(of:)`).
     var spine: Double
     var pages: [Page] = []
@@ -93,6 +95,13 @@ struct CurlColour: Equatable {
 
     static let black = CurlColour(red: 0, green: 0, blue: 0)
     static let paper = CurlColour(red: 0.965, green: 0.955, blue: 0.935)
+
+    /// Blank paper in the light the pages are read in.
+    static func paper(_ tone: Tone) -> CurlColour {
+        CurlColour(red: paper.red * Float(tone.paper.red) / 255,
+                   green: paper.green * Float(tone.paper.green) / 255,
+                   blue: paper.blue * Float(tone.paper.blue) / 255)
+    }
 
     var vector: SIMD4<Float> { SIMD4(red, green, blue, 1) }
 }

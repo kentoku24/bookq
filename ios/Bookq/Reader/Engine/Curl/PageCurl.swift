@@ -4,12 +4,18 @@ import UIKit
 /// What the turning pages need from the reader's engine.
 @MainActor
 protocol PageCurlHost: AnyObject {
-    /// A spread's pages and where they rest, in the overlay's coordinates.
+    /// A spread's pages and where they rest, in the overlay's coordinates;
+    /// nil for one that is no paper.
     func curlSpread(_ spread: Int) -> LeafLayout.Spread?
-    /// The bitmap in memory that the strip would show for a page.
-    func curlImage(ofPage page: Int) -> UIImage?
+    /// What the strip would show for a page out of memory.
+    func curlPicture(ofPage page: Int) -> CurlPicture?
+    /// A finger takes hold of the book: said once for every drag, before
+    /// anything that comes of it.
+    func curlWillFollowFinger()
     /// The finger has moved a page: its touch is no tap.
     func curlFollowedFinger()
+    /// The finger is off. `pastEnd`: it turned on from the last page.
+    func curlReleased(pastEnd: Bool)
     /// By the reader's hand the book now shows mostly `spread`.
     func curlTurned(to spread: Int)
     /// The last sheet is down and the overlay gone.
@@ -35,6 +41,8 @@ final class PageCurl: NSObject {
         var background = CurlColour.black
         /// Of a page without a bitmap.
         var frame = CurlColour.black
+        /// Of a sheet's blank back.
+        var paper = CurlColour.paper
     }
 
     // MARK: Tuning
@@ -111,6 +119,11 @@ final class PageCurl: NSObject {
         var pullsFrom: Double
         /// Spread that was open when the finger came down.
         var from: Int
+        /// The engine knows of it.
+        var isTold = false
+        /// It has gone too far for a tap. Until then the page that a finger
+        /// catches in the air still counts as turned: a tap means the next.
+        var isPastTap = false
     }
     private var drag: Drag?
     /// How far the book is out of place, pulled past its first or last page,
@@ -144,7 +157,10 @@ final class PageCurl: NSObject {
         _ = land()
         book = CurlBook(count: count, at: spread, shared: shared)
         faced = spread
-        layouts.removeAll()
+        layoutChanged()
+        // The book may have been put together anew: a texture that nothing
+        // vouches for may be another page's by now.
+        for page in wanted where host?.curlPicture(ofPage: page) == nil { textures.drop(page) }
     }
 
     /// The strip rests on `spread`: be ready to turn from there. The
@@ -183,7 +199,8 @@ final class PageCurl: NSObject {
     /// nil when nothing was moving. The engine is not told: it asked.
     func land() -> Int? {
         guard isActive else { return nil }
-        endDrag { leaf in leaf.high == book.facing ? 1 : -1 }
+        // To where the engine has been told: the strip is there.
+        endDrag { leaf in leaf.high == faced ? 1 : -1 }
         if pan.state == .began || pan.state == .changed, pan.isEnabled {
             pan.isEnabled = false
             pan.isEnabled = true
@@ -198,6 +215,12 @@ final class PageCurl: NSObject {
     func layoutChanged() {
         layouts.removeAll()
         needsFrame = true
+        // The same bitmaps may lie elsewhere in their frames.
+        for page in wanted {
+            guard let picture = host?.curlPicture(ofPage: page) else { continue }
+            textures.frameChanged(page: page, picture: picture)
+            textures.prepare(page: page, picture: picture)
+        }
     }
 
     /// Have the pages around the reader ready to turn.
@@ -219,8 +242,14 @@ final class PageCurl: NSObject {
 
     /// The strip may show another bitmap for this page than before.
     func pageChanged(_ page: Int) {
-        guard wanted.contains(page), let image = host?.curlImage(ofPage: page) else { return }
-        textures.prepare(page: page, image: image)
+        guard wanted.contains(page), let picture = host?.curlPicture(ofPage: page) else { return }
+        textures.prepare(page: page, picture: picture)
+    }
+
+    /// The strip shows an empty frame for this page now.
+    func pageEmptied(_ page: Int) {
+        textures.drop(page)
+        needsFrame = true
     }
 
     /// Memory is short: a turn makes its textures again when it starts.
@@ -295,7 +324,10 @@ final class PageCurl: NSObject {
             }
         }
         if let held = drag.held { carry(held, x: x, y: y, from: drag) }
-        if abs(x - drag.origin) > Self.tapSlop { host?.curlFollowedFinger() }
+        if abs(x - drag.origin) > Self.tapSlop {
+            drag.isPastTap = true
+            host?.curlFollowedFinger()
+        }
         self.drag = drag
         needsFrame = true
         if isDragging, !isActive { begin() }
@@ -316,6 +348,9 @@ final class PageCurl: NSObject {
             self.drag = drag
             if isDragging, !isActive { begin() }
         }
+        // On from the last page, also while that one is still coming down.
+        let pastEnd = commit == 1 && drag.held == nil && book.target == book.count - 1
+            && (drag.pull != nil || abs(velocity.y) <= abs(velocity.x) * Self.steepestDrag)
         if drag.pull != nil { pull.velocity = speed * Self.pullRubber }
         endDrag(speed: drag.held?.grab.speed(finger: x, speed: speed) ?? 0) { _ in commit }
         if book.target != drag.from {
@@ -324,6 +359,7 @@ final class PageCurl: NSObject {
         }
         tellFacing()
         prepare()
+        host?.curlReleased(pastEnd: pastEnd)
     }
 
     /// Which way a released page goes: +1 over, −1 back, nil to where it was
@@ -344,11 +380,16 @@ final class PageCurl: NSObject {
         guard drag != nil else { return }
         endDrag { _ in nil }
         tellFacing()
+        host?.curlReleased(pastEnd: false)
     }
 
     /// Lift the page on the side the finger goes to, or catch the one that
     /// is flying the other way.
     private func take(forward: Bool, x: Double, y: Double, for drag: inout Drag) {
+        if !drag.isTold {
+            drag.isTold = true
+            host?.curlWillFollowFinger()
+        }
         let spread = forward ? book.target : book.target - 1
         let hold = layout(of: spread).map { (y - $0.front.minY) / $0.front.height } ?? 0.5
         guard let leaf = book.grab(forward: forward, hold: min(max(hold, 0), 1)),
@@ -399,7 +440,7 @@ final class PageCurl: NSObject {
     }
 
     private func tellFacing() {
-        guard book.facing != faced else { return }
+        guard drag?.isPastTap != false, book.facing != faced else { return }
         faced = book.facing
         host?.curlTurned(to: faced)
     }
@@ -491,23 +532,22 @@ final class PageCurl: NSObject {
         return layout(spread...(spread + 1))
     }
 
-    /// A page about to be shown that has a bitmap but no texture yet: the
+    /// A page about to be shown that has a bitmap but no texture that fits: the
     /// frame waits for it. Usually `prepare` has long done it.
     private func loadTexturesNow() {
         for leaf in book.leaves {
             guard let layout = layout(leaf.low...leaf.high) else { continue }
             for page in [layout.front, layout.back, layout.revealed, layout.covered].compactMap({ $0?.page })
-            where textures.texture(ofPage: page) == nil {
-                if let image = host?.curlImage(ofPage: page) {
-                    textures.prepareNow(page: page, image: image)
+            where textures.isMissing(page) {
+                if let picture = host?.curlPicture(ofPage: page) {
+                    textures.prepareNow(page: page, picture: picture)
                 }
             }
         }
         if book.leaves.isEmpty {
-            for page in host?.curlSpread(book.target)?.pages ?? []
-            where textures.texture(ofPage: page) == nil {
-                if let image = host?.curlImage(ofPage: page) {
-                    textures.prepareNow(page: page, image: image)
+            for page in host?.curlSpread(book.target)?.pages ?? [] where textures.isMissing(page) {
+                if let picture = host?.curlPicture(ofPage: page) {
+                    textures.prepareNow(page: page, picture: picture)
                 }
             }
         }
@@ -519,6 +559,12 @@ final class PageCurl: NSObject {
 
     /// The frame to show now; nil when a page has no known place.
     func scene() -> CurlScene? {
+        var scene = bareScene()
+        scene?.paper = setting.paper
+        return scene
+    }
+
+    private func bareScene() -> CurlScene? {
         var run: [(layout: LeafLayout, leaf: CurlLeaf)] = []
         for leaf in book.leaves {
             guard let layout = layout(leaf.low...leaf.high) else { return nil }

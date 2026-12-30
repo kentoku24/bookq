@@ -15,19 +15,13 @@ struct SearchResultsView: View {
     @EnvironmentObject private var progress: ReadingProgressStore
     @Environment(OfflineStore.self) private var offline
     @EnvironmentObject private var online: OnlineStatusStore
-    @State private var saveError: String?
     @State private var partialPrompt: OfflinePartialPrompt?
     @State private var deleteRequest: OfflineDeleteRequest?
 
     var body: some View {
-        // `_visibleResults` — raw results filtered by the visibility
-        // predicate on every render (late responses / mode switches stay
-        // consistent). The local matches below are judged again as well.
-        let server = search.results
-            .filter { visibility.isVisible($0.folder_path) }
-            .map { BrowseGridItem(kind: .folder, path: $0.folder_path,
-                                  node: library.node(at: $0.folder_path) ?? placeholder($0),
-                                  meta: $0) }
+        // Both judged on every render: late responses and mode switches
+        // stay consistent.
+        let server = Self.serverItems(search.results, in: library, visibility: visibility)
         let serverPaths = ServerPathSet(server.map(\.path))
         let local = Self.localItems(search.localMatches, besides: serverPaths,
                                     in: library)
@@ -86,8 +80,7 @@ struct SearchResultsView: View {
                         deletePrompt: OfflineDeletePromptAction(token: "search") {
                             deleteRequest = $0
                         }),
-                    onFolderTap: { open($0.path, node: $0.node, chain: $0.chain) },
-                    onSaveError: { saveError = $0 })
+                    onFolderTap: { open($0.path, node: $0.node, chain: $0.chain) })
                     .offlinePartialDialog($partialPrompt, store: offline)
                     .offlineDeleteConfirmation($deleteRequest) { request in
                         offline.delete(path: request.path, leaves: request.leaves)
@@ -99,33 +92,33 @@ struct SearchResultsView: View {
             OnlineStatusBadge()
                 .padding(.leading, 12).padding(.bottom, 12)
         }
-        .overlay(alignment: .bottom) {
-            if let saveError {
-                Text(saveError)
-                    .font(.caption)
-                    .padding(.horizontal, 14).padding(.vertical, 7)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .padding(.bottom, 20)
-                    .task(id: saveError) {
-                        try? await Task.sleep(nanoseconds: 2_000_000_000)
-                        guard !Task.isCancelled else { return }
-                        self.saveError = nil
-                    }
-            }
-        }
+    }
+
+    /// The works section's items — `_visibleResults`: the server's results
+    /// without what is hidden now.
+    static func serverItems(_ results: [ComicMetadata], in library: LibraryStore,
+                            visibility: VisibilityStore) -> [BrowseGridItem] {
+        results
+            .filter { visibility.isVisible($0.folder_path) }
+            .map { BrowseGridItem(kind: .folder, path: $0.folder_path,
+                                  node: library.node(at: $0.folder_path) ?? placeholder($0),
+                                  meta: $0, isBroken: library.isBroken($0.folder_path)) }
     }
 
     /// The folder-name section's items. A folder the index already
     /// returned is not listed twice (two cells with one `tile:` identifier
     /// would also be ambiguous). By bytes: the NFD sibling of a returned
     /// NFC folder still shows. The matches were found when the search ran:
-    /// a folder hidden since then is left out here.
+    /// a folder hidden since then is left out here, and a damaged volume has
+    /// the pages the device can show of it now.
     static func localItems(_ matches: [FolderMatch], besides serverPaths: ServerPathSet,
                            in library: LibraryStore) -> [BrowseGridItem] {
         matches
             .filter { !serverPaths.contains($0.path) && library.isListed($0.path) }
-            .map { BrowseGridItem(kind: .folder, path: $0.path, node: $0.node,
-                                  meta: $0.node.metadata, chain: $0.chain) }
+            .map { BrowseGridItem(kind: .folder, path: $0.path,
+                                  node: library.node(at: $0.path) ?? $0.node,
+                                  meta: $0.node.metadata, chain: $0.chain,
+                                  isBroken: library.isBroken($0.path)) }
     }
 
     /// The web clears the input on a result tap. A shelf hit then drills
@@ -154,7 +147,7 @@ struct SearchResultsView: View {
 
     /// Result folder not present in the tree (index built vs. tree drift) —
     /// render a name-only placeholder tile.
-    private func placeholder(_ r: ComicMetadata) -> TreeNode {
+    private static func placeholder(_ r: ComicMetadata) -> TreeNode {
         TreeNode(name: r.folder_name, type: "folder")
     }
 }

@@ -155,7 +155,8 @@ Service Worker は `networkFirst` が API キャッシュへフォールバッ�
 1. `AppModel.boot()`: サーバ URL 設定済みなら `.booting` スピナーを経ず
    即 `.ready` (LibraryStore は初期化時にスナップショット復元済み)。
    boot probe はバックグラウンド: `401 → .login`、失敗 → ready を維持
-   (offline のまま)。
+   (offline のまま)。読みかけの本があれば、`.ready` と同時に前回のページを
+   開く (`AppModel.bookToResume`。プロセスの最初の `boot()` だけ)。
 2. `LibraryView.task`: `online.connect()`。online 遷移で `library.load()`
    とポーリング開始、!online でポーリング休止。
 3. `RootView` scenePhase `.active` → `online.foregrounded()` → connect()。
@@ -180,6 +181,8 @@ Service Worker は `networkFirst` が API キャッシュへフォールバッ�
   フィルタ。保守的代替 (従来通り blockedGridHtml で読込中→取得失敗を
   表示) は、初回オフライン起動で DL 済み作品が一切見えなくなるため不採用。
   スナップショットがある通常経路では従来通り fail-closed で併用する。
+  iOS が起動時に自動で開く本には fail-open を使わず、スナップショットが
+  無ければ開かない (利用者が選んだ本ではないため)。
 - **`X-Bookq-SWCache` 移行期**: 旧 SW (v2 系) が残る間は API キャッシュ
   応答にマーカーが付かず、キャッシュ 200 を online と誤認し得る。次の
   実リクエスト失敗で connecting へ自己修正され、health プローブは常に

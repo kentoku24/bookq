@@ -23,18 +23,34 @@ final class LibraryStore: ObservableObject {
         didSet {
             parentIndexCache = nil
             browseCache = nil
+            pageless = BrokenVolumes.candidates(in: tree)
         }
     }
+    /// The volumes `tree` lists without a page.
+    private var pageless: [String] = []
     @Published private(set) var generation: Int = 0
-    @Published private(set) var loading = false
+    /// Told only while there is no tree, when it shows as 読み込み中…: the 3 s
+    /// poll must not redraw a shelf that stays as it is. Among the rest, that
+    /// makes the items of an open long-press menu anew, and a tap that is on
+    /// its way to one of them is lost (削除 did nothing).
+    private(set) var loading = false {
+        willSet { if tree.isEmpty { objectWillChange.send() } }
+    }
     @Published private(set) var error: String?
 
     /// Hidden-root judgment lives in VisibilityStore (server-owned,
     /// guarded). Set post-init so the store can be constructed first;
     /// attaching republishes the top-level set (snapshot trees too).
     var visibility: VisibilityStore? {
-        didSet { republishTopLevel() }
+        didSet {
+            republishTopLevel()
+            // 全表示 lists the hidden volumes too: ask about those as well.
+            showAllTurnedOn = visibility?.$showAll.removeDuplicates().dropFirst()
+                .filter { $0 }
+                .sink { [weak self] _ in self?.brokenCheck.start() }
+        }
     }
+    private var showAllTurnedOn: AnyCancellable?
 
     /// Offline download records + connectivity state (docs/offline-spec.md
     /// §6). Set post-init by AppModel — while the machine is not `.online`
@@ -47,6 +63,15 @@ final class LibraryStore: ObservableObject {
     var online: OnlineStatusStore? {
         didSet { browseCache = nil }
     }
+    /// When the books came in (届いた順). Set post-init by AppModel; told
+    /// about every tree the server answers.
+    var arrivals: ArrivalDates?
+    /// The server answered with another tree.
+    var onTreeChanged: () -> Void = {}
+    /// How the folder names are read: the name searches and 題名（読み順）.
+    let titles: TitleReadings
+    /// The order the browse levels are in (`levelItems`).
+    let orders = LevelOrders()
 
     /// Connectivity gate for browse filtering — `connecting` shares the
     /// offline presentation (spec §6).
@@ -62,8 +87,9 @@ final class LibraryStore: ObservableObject {
     /// switching servers can't leak the previous server's tree.
     private let snapshotURL: URL
 
-    init(api: BookqAPI) {
+    init(api: BookqAPI, titles: TitleReadings = TitleReadings()) {
         self.api = api
+        self.titles = titles
         snapshotURL = FileManager.default.urls(for: .applicationSupportDirectory,
                                                in: .userDomainMask)[0]
             .appendingPathComponent(Self.snapshotFileName(host: api.baseURL.host))
@@ -101,8 +127,10 @@ final class LibraryStore: ObservableObject {
         }
         // Assign only on change: every @Published write re-renders the
         // whole browse grid, and a healthy 3 s poll would otherwise pay
-        // for an error→nil write that changes nothing.
-        if error != nil { error = nil }
+        // for an error→nil write that changes nothing. With a tree the last
+        // error stays until an answer comes: it is not shown then, and each
+        // poll of a server that fails would take it back and tell it again.
+        if error != nil, tree.isEmpty { error = nil }
         do {
             let result: TreeResult
             if loadedOnce && !force {
@@ -110,6 +138,7 @@ final class LibraryStore: ObservableObject {
             } else {
                 result = try await api.tree()
             }
+            if error != nil { error = nil }
             var treeChanged = false
             switch result {
             case .nodes(_, let tree, let gen, let etag):
@@ -122,13 +151,25 @@ final class LibraryStore: ObservableObject {
                 break
             }
             republishTopLevel()
+            arrivals?.treeLoaded(changed: treeChanged)
             if refreshVisibility { Task { await visibility?.refresh() } }
             if treeChanged {
                 saveSnapshot()
+                brokenCheck.start()
+                onTreeChanged()
             }
         } catch {
-            self.error = error.localizedDescription
+            let words = error.localizedDescription
+            if self.error != words { self.error = words }
         }
+    }
+
+    /// The server is reachable again: the tree, and the broken volumes also
+    /// when it did not change.
+    func loadAfterRecovery() async {
+        let asked = brokenCheck.starts
+        await load()
+        if brokenCheck.starts == asked { brokenCheck.start() }
     }
 
     /// Republish the top-level _fullPath set to the visibility store —
@@ -280,16 +321,17 @@ final class LibraryStore: ObservableObject {
     /// whose `BrowseIndex` / `ensureDerived` memo the same thing).
     ///
     /// Dropped when `tree` changes, when `offline` / `online` are
-    /// replaced, and when the online/offline gate flips. While offline a
-    /// change of the download records rebuilds it only when the surface
+    /// replaced, and when the online/offline gate flips. While `records`
+    /// count, a change of them rebuilds it only when the surface
     /// can see it (`offlineTreeInputsChanged`) — opening a chapter stamps
     /// `lastReadAt` (`touchRead`) and leaves it as it was.
     private struct BrowseCache {
         /// Built for the offline surface.
         var offline: Bool
-        /// `OfflineStore.recordsRevision` it was checked against (0 online).
+        /// `OfflineStore.recordsRevision` it was checked against (0 when no
+        /// record can show).
         var recordsRevision: Int
-        /// The records the offline surface was built from ([:] online).
+        /// The records it was built from (`shownRecords`).
         var records: ServerPathMap<OfflineStore.LeafRecord>
         var index: BrowseIndex
         /// `leafPaths(under:)` answers, per path.
@@ -302,22 +344,36 @@ final class LibraryStore: ObservableObject {
     /// The current browse surface, rebuilt first when an input changed.
     private var browse: BrowseIndex {
         let offlineNow = offlineMode
-        let revision = offlineNow ? (offline?.recordsRevision ?? 0) : 0
+        let revision = offlineNow || !pageless.isEmpty ? (offline?.recordsRevision ?? 0) : 0
         if let cache = browseCache, cache.offline == offlineNow {
             if cache.recordsRevision == revision { return cache.index }
-            let records = offline?.records ?? [:]
+            let records = shownRecords
             if !Self.offlineTreeInputsChanged(from: cache.records, to: records) {
                 browseCache?.recordsRevision = revision
                 browseCache?.records = records
                 return cache.index
             }
         }
-        let records = offlineNow ? (offline?.records ?? [:]) : [:]
-        let index = BrowseIndex(roots: offlineNow ? displayTree(records: records) : tree)
+        let records = shownRecords
+        let index = BrowseIndex(roots: displayTree(records: records))
         browseCache = BrowseCache(offline: offlineNow, recordsRevision: revision,
                                   records: records, index: index)
         browseBuilds += 1
+        titles.follow(index.roots)
         return index
+    }
+
+    /// The records that show in the browse surface: offline all of them,
+    /// online those of volumes the server lists without a page while every
+    /// page is here: with only some it is no book (`isBroken`).
+    private var shownRecords: ServerPathMap<OfflineStore.LeafRecord> {
+        guard let offline else { return [:] }
+        if offlineMode { return offline.records }
+        var whole: ServerPathMap<OfflineStore.LeafRecord> = [:]
+        for path in pageless where offline.isFullyDownloaded(leaf: path) {
+            whole[path] = offline.records[path]
+        }
+        return whole
     }
 
     /// Whether the offline surface built from `old` could differ from one
@@ -359,9 +415,9 @@ final class LibraryStore: ObservableObject {
         return shared || zip(a, b).allSatisfy { ServerPath.same($0, $1) }
     }
 
-    /// Offline browse surface — `tree` plus synthesized nodes for download
-    /// records missing from the snapshot (spec §8's works-record union;
-    /// web `_mergeOfflineTree`). Online the surface is `tree` itself.
+    /// The browse surface: `tree`, with their pages in the volumes it lists
+    /// without any, plus synthesized nodes for download records missing from
+    /// the snapshot (spec §8's works-record union; web `_mergeOfflineTree`).
     private func displayTree(records recs: ServerPathMap<OfflineStore.LeafRecord>) -> [TreeNode] {
         var merged = tree
         for (_, rec) in recs where rec.cachedCount > 0 && !rec.folder.isEmpty {
@@ -369,8 +425,12 @@ final class LibraryStore: ObservableObject {
             // the tree. node(at:) resolves flattened names by composed path,
             // so a record on an existing flattened leaf (`a`→`b/c`) is
             // skipped — synthesizing would double a `a/b` folder beside it.
-            if BrowseModel.node(at: rec.folder, in: merged) == nil {
+            guard let node = BrowseModel.node(at: rec.folder, in: merged) else {
                 ensureSynthPath(&merged, rec)
+                continue
+            }
+            if BrokenVolumes.isCandidate(node) {
+                BrokenVolumes.fill(rec.folder, with: rec.names, in: &merged)
             }
         }
         return merged
@@ -414,6 +474,29 @@ final class LibraryStore: ObservableObject {
 
     func node(at path: String) -> TreeNode? {
         browse.node(at: path)
+    }
+
+    // MARK: - Volumes that cannot be opened
+
+    private(set) lazy var brokenCheck = BrokenVolumeCheck(
+        api: api,
+        // Also those the device has a copy of (`isBroken`): it can go at any
+        // time, and then the answer has to be there.
+        candidates: { [weak self] in self?.pageless ?? [] },
+        showAll: { [weak self] in self?.visibility?.showAll ?? false },
+        isHidden: { [weak self] in self?.visibility?.guardPath($0) == .hidden },
+        willChange: { [weak self] in self?.objectWillChange.send() })
+
+    /// The server says that the file of `path` is damaged. True also for a
+    /// folder inside a damaged archive, which the tree no longer has.
+    func isDamaged(_ path: String) -> Bool { brokenCheck.volume(of: path) != nil }
+
+    /// `path` cannot be opened: its file is damaged, and not every page is on
+    /// the device. Offline some are enough, as for any other volume.
+    func isBroken(_ path: String) -> Bool {
+        guard isDamaged(path) else { return false }
+        return offlineMode ? !subtreeHasDownload(path)
+            : offline?.isFullyDownloaded(leaf: path) != true
     }
 
     // MARK: - Offline predicates (spec §6 — web app.js parity)
@@ -472,8 +555,8 @@ final class LibraryStore: ObservableObject {
         guard offlineMode else { return entries }
         let levelHasDl = path.isEmpty ? hasAnyDownload() : subtreeHasDownload(path)
         return entries.filter {
-            BrowseModel.hasOnlyImages($0.node) ? levelHasDl
-                                               : subtreeHasDownload($0.path)
+            BrowseModel.hasOnlyImages($0.node) || isBroken($0.path)
+                ? levelHasDl : subtreeHasDownload($0.path)
         }
     }
 
@@ -486,6 +569,14 @@ final class LibraryStore: ObservableObject {
 
     func volumes(of path: String) -> [String] {
         Self.volumes(in: levelFolders(path: path)).map(\.path)
+    }
+
+    /// The volumes to read on through from `path`: what its level lists,
+    /// also while the device lacks some of them. `isVisible`: another
+    /// judgment than the level's, which goes by 全表示モード.
+    func readingOrder(for path: String, isVisible: ((String) -> Bool)? = nil) -> ReadingOrder {
+        ReadingOrder(for: path, in: browse.roots, isBroken: { isBroken($0) },
+                     isVisible: isVisible ?? { self.isListed($0) })
     }
 
     /// Self/read tiles for a level (mixed children, or root loose images).
@@ -561,27 +652,23 @@ final class LibraryStore: ObservableObject {
 
     // MARK: - Local folder-name search (spec 7.4)
 
-    /// NFC + case-insensitive substring test. NFC first: a name written
-    /// with a decomposed "が" (macOS file names often are) must match the
-    /// precomposed form the keyboard types.
-    static func nameMatches(_ name: String, normalizedQuery: String) -> Bool {
-        name.precomposedStringWithCanonicalMapping
-            .range(of: normalizedQuery, options: .caseInsensitive) != nil
-    }
-
-    /// Folders whose own name contains `query`, in tree (preorder) order,
-    /// at most `limit`. Applies the same gates as the browse grid: hidden
-    /// roots stay hidden (unless showAll / fail-open), and while offline
-    /// only branches holding a download survive — so it works without a
-    /// network and never offers a work that cannot be read. The search's
-    /// artist/tag chips are judged here too (`BrowseModel.matchesFacets`),
+    /// Folders whose own name contains `query`, as written or as read
+    /// (`TitleIndex`), in tree (preorder) order, at most `limit`. Applies
+    /// the same gates as the browse grid: hidden roots stay hidden (unless
+    /// showAll / fail-open), and while offline only branches holding a
+    /// download survive — so it works without a network and never offers a
+    /// work that cannot be read. The search's artist/tag chips are judged
+    /// here too (`BrowseModel.matchesFacets`),
     /// before a match counts toward `limit`: filtering the first 100
     /// afterwards dropped a matching folder that came later, or emptied
     /// the section.
+    ///
+    /// A short query is part of a great many readings (every 第N巻 has a
+    /// だい in it), so names found by their reading only fill what those
+    /// found as written leave of `limit`.
     func folderMatches(_ query: String, limit: Int = 100,
                        artists: Set<String> = [], tags: Set<String> = []) -> [FolderMatch] {
-        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
-            .precomposedStringWithCanonicalMapping
+        let needle = TitleIndex.Query(query)
         guard !needle.isEmpty, limit > 0 else { return [] }
         let vis = visibility.flatMap { v in
             (!v.showAll && !v.failOpen(isOnline: !offlineMode)) ? v : nil
@@ -597,22 +684,30 @@ final class LibraryStore: ObservableObject {
             }
             downloaded = set
         }
-        var out: [FolderMatch] = []
+        let roots = browse.roots, titles = titles.index
+        var written: [(at: Int, match: FolderMatch)] = [], read = written
         func walk(_ nodes: [TreeNode], _ parent: String, _ chain: [String]) {
             for n in nodes where n.isFolder {
-                guard out.count < limit else { return }
+                guard written.count < limit else { return }
                 let full = BrowseModel.fullPath(parent, n.name)
                 if let vis, !vis.isVisible(full) { continue }
                 if let downloaded, !downloaded.contains(full) { continue }
-                if Self.nameMatches(n.name, normalizedQuery: needle),
+                if let how = titles.match(n.name, needle),
                    BrowseModel.matchesFacets(n.subtreeFacets, artists: artists, tags: tags) {
-                    out.append(FolderMatch(path: full, node: n, chain: chain))
+                    let found = (at: written.count + read.count,
+                                 match: FolderMatch(path: full, node: n, chain: chain))
+                    if how == .written {
+                        written.append(found)
+                    } else if read.count < limit {
+                        read.append(found)
+                    }
                 }
                 walk(n.children ?? [], full, chain + [full])
             }
         }
-        walk(browse.roots, "", [])
-        return out
+        walk(roots, "", [])
+        return (written + read.prefix(limit - written.count))
+            .sorted { $0.at < $1.at }.map(\.match)
     }
 
     // MARK: - Downloads (spec 7.5)
@@ -688,6 +783,17 @@ final class LibraryStore: ObservableObject {
         visibilityGate?.isVisible(path) ?? true
     }
 
+    /// Whether the reader may offer `path`, a leaf another device was reading
+    /// or the one to go back to: it is listed, still in the tree, and its
+    /// pages can be had.
+    func canOffer(_ path: String) -> Bool {
+        // The pictures at the top of the library belong to no folder: no node
+        // of the tree stands for them, only a tile, and nothing can hide them.
+        let isOnShelf = path.isEmpty ? selfTiles(path: path).contains { $0.path.isEmpty }
+            : isListed(path) && node(at: path) != nil
+        return isOnShelf && !isBroken(path) && (!offlineMode || workReadable(path))
+    }
+
     /// Downloads that write into `key`'s records: the path itself, an
     /// ancestor whose download spans it, one of its leaves, or one that
     /// lands its records under it. The Downloads tab offers 停止 for them
@@ -735,6 +841,9 @@ struct DownloadGroup: Identifiable, Equatable {
     var completeLeaves = 0
     /// Leaves of the work, as the tree lists them, with no saved page.
     var missingLeaves = 0
+    /// Of `leaves` and `bytes`, what the app keeps by itself.
+    var automaticLeaves = 0
+    var automaticBytes: Int64 = 0
     /// By bytes: NFC and NFD spellings are two works.
     var id: String { ServerPath.key(key) }
 
@@ -752,9 +861,19 @@ struct DownloadGroup: Identifiable, Equatable {
         return "一部 \(Int((fraction * 100).rounded()))%"
     }
 
+    /// Who had the volumes saved; nil while none has a page.
+    var originText: String? {
+        if leaves.isEmpty { return nil }
+        if automaticLeaves == 0 { return "ダウンロード済み" }
+        return automaticLeaves == leaves.count ? "自動保存" : "ダウンロード済み・自動保存"
+    }
+
     struct Summary: Equatable {
         var works: Int
         var bytes: Int64
+        /// Of `bytes`, what the app keeps by itself.
+        var automaticBytes: Int64 = 0
+        var downloadedBytes: Int64 { bytes - automaticBytes }
     }
 
     /// Works with saved pages and their bytes. A download still waiting
@@ -762,7 +881,8 @@ struct DownloadGroup: Identifiable, Equatable {
     /// counted yet.
     static func summary(_ groups: [DownloadGroup]) -> Summary {
         let saved = groups.filter { $0.cachedCount > 0 }
-        return Summary(works: saved.count, bytes: saved.reduce(0) { $0 + $1.bytes })
+        return Summary(works: saved.count, bytes: saved.reduce(0) { $0 + $1.bytes },
+                       automaticBytes: saved.reduce(0) { $0 + $1.automaticBytes })
     }
     var fraction: Double {
         pageCount > 0 ? min(1, Double(cachedCount) / Double(pageCount)) : 0
@@ -789,6 +909,10 @@ struct DownloadGroup: Identifiable, Equatable {
             g.bytes += rec.bytes
             g.addedAt = max(g.addedAt, rec.addedAt)
             if rec.cachedCount >= rec.pageCount { g.completeLeaves += 1 }
+            if rec.isAutomatic {
+                g.automaticLeaves += 1
+                g.automaticBytes += rec.bytes
+            }
             groups[key] = g
         }
         for key in groups.keys {
