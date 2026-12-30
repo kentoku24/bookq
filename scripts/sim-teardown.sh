@@ -72,25 +72,46 @@ import fcntl, json, os, signal, subprocess, sys
 
 owner_dir, udid, mode = sys.argv[1], sys.argv[2], sys.argv[3]
 rest = sys.argv[4:]
-try:
-    os.makedirs(owner_dir, exist_ok=True)
-    fd = os.open(os.path.join(owner_dir, udid + ".lock"),
-                 os.O_RDWR | os.O_CREAT, 0o644)
-except OSError as e:
-    print(f"owner lock open failed: {e}", file=sys.stderr)
-    sys.exit(2)
-try:
-    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-except OSError:
+
+
+def mac_lease_owns(target: str) -> bool:
+    """True when the calling command tree already holds mac_lease (#797).
+
+    The mac_lease flock is deliberately not inherited by children (a child
+    must not keep the device locked after the lease process dies). Cleanup
+    running inside that lease is nevertheless the owner's own controlled
+    operation, so it may proceed; the outer flock still excludes every other
+    worktree for the operation's lifetime.
+    """
+    leased = {x.upper() for x in os.environ.get(
+        "BOOKQ_MAC_LEASE_DEVICE_UDIDS", "").split(",") if x}
+    for key in os.environ.get("BOOKQ_MAC_LEASE_DEVICE_KEYS", "").split(","):
+        if key.startswith("udid:"):
+            leased.add(key.split(":", 1)[1].upper())
+    return target.upper() in leased
+
+
+lease_owned = mac_lease_owns(udid)
+if not lease_owned:
     try:
-        with open(os.path.join(owner_dir, udid + ".json")) as f:
-            info = json.load(f)
-    except Exception:
-        info = {}
-    print("OWNER pid={} label={!r}".format(
-        info.get("pid"), info.get("label")), file=sys.stderr)
-    sys.exit(3)
-os.set_inheritable(fd, True)
+        os.makedirs(owner_dir, exist_ok=True)
+        fd = os.open(os.path.join(owner_dir, udid + ".lock"),
+                     os.O_RDWR | os.O_CREAT, 0o644)
+    except OSError as e:
+        print(f"owner lock open failed: {e}", file=sys.stderr)
+        sys.exit(2)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        try:
+            with open(os.path.join(owner_dir, udid + ".json")) as f:
+                info = json.load(f)
+        except Exception:
+            info = {}
+        print("OWNER pid={} label={!r}".format(
+            info.get("pid"), info.get("label")), file=sys.stderr)
+        sys.exit(3)
+    os.set_inheritable(fd, True)
 if mode == "shutdown":
     os.execvp("xcrun", ["xcrun", "simctl", "shutdown", udid])
 elif mode == "delete":

@@ -45,9 +45,24 @@ quit() {
 
 if [ "$#" -ne 2 ]; then quit 1 "usage: $0 <library> <simulator UDID>"; fi
 # cargo and xcodebuild start elsewhere; resolve the path before the cd.
+SCRIPT_PATH="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 LIBRARY="$(cd "$1" 2>/dev/null && pwd)" || quit 2 "no such library: $1"
 UDID="$2"
 cd "$(dirname "$0")/.."
+
+# #797: measurement is the lease system's exclusive mode. Enter before
+# fixture validation, builds, server startup and simulator use so the whole
+# measurement is protected, not just xcodebuild's test action. In GitHub
+# Actions mac_lease.py is a pass-through.
+TAG="$(pwd | shasum -a 256 | cut -c1-8)"
+DD="${DERIVED_DATA_PATH:-$HOME/Library/Developer/Xcode/DerivedData/Bookq-perf-$TAG}"
+if [ -z "${BOOKQ_MAC_LEASE_ID:-}" ]; then
+  exec python3 scripts/mac_lease.py run --measure \
+    --device "$UDID" \
+    --derived-data "$DD" \
+    --label ios-perf-turns \
+    -- "$SCRIPT_PATH" "$LIBRARY" "$UDID"
+fi
 
 RUNS=3
 FORWARD=14
@@ -80,8 +95,6 @@ WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bookq-perf.XXXXXX")"
 # Optimised as shipped. DEBUG only brings back what the UI tests sign in and
 # start over with (-testToken, -uitestReset); that is why these products keep
 # to a DerivedData of their own, away from any real Release build.
-TAG="$(pwd | shasum -a 256 | cut -c1-8)"
-DD="${DERIVED_DATA_PATH:-$HOME/Library/Developer/Xcode/DerivedData/Bookq-perf-$TAG}"
 XCODE=(-project ios/Bookq.xcodeproj -scheme Bookq -configuration Release
        -destination "platform=iOS Simulator,id=$UDID" -derivedDataPath "$DD")
 echo "== build (Release)"

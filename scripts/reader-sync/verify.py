@@ -229,6 +229,52 @@ def main(argv=None) -> int:
               file=sys.stderr)
         return EXIT_UNSUPPORTED
 
+    # #797: the two simulator UDIDs are machine-wide scarce resources.
+    # Enter the user-wide lease before any URL/device preparation. Invalid
+    # UDIDs are deliberately left unleashed: they can never name a simulator,
+    # and SimulatorDriver's existing validation remains responsible for the
+    # env-unavailable error (this also keeps unit tests with synthetic UDIDs
+    # out of the machine-wide queue).
+    if args.driver == "simulator":
+        def valid_udid(udid: str) -> bool:
+            return bool(udid) and len(udid) == 36 and all(
+                c in "0123456789abcdefABCDEF-" for c in udid)
+
+        leased = set(filter(None, os.environ.get(
+            "BOOKQ_MAC_LEASE_DEVICE_UDIDS", "").split(",")))
+        leased.update(filter(None, os.environ.get(
+            "BOOKQ_MAC_LEASE_DEVICES", "").split(",")))
+        leased.update(filter(None, os.environ.get(
+            "BOOKQ_MAC_LEASE_DEVICE_KEYS", "").split(",")))
+
+        def lease_covers(udid: str) -> bool:
+            return bool(os.environ.get("BOOKQ_MAC_LEASE_ID")) and (
+                udid in leased or udid.upper() in leased
+                or "udid:" + udid.upper() in leased)
+
+        # Reexec only for the real CLI process (argv is None). Tests and
+        # embedding code call main(argv) in-process; replacing that process
+        # image would make the runner itself vanish.
+        if (argv is None
+                and valid_udid(args.leader_udid) and valid_udid(args.follower_udid)
+                and not (lease_covers(args.leader_udid)
+                         and lease_covers(args.follower_udid))):
+            repo = Path(__file__).resolve().parents[2]
+            original = list(sys.argv[1:] if argv is None else argv)
+            cmd = [
+                sys.executable, str(repo / "scripts" / "mac_lease.py"), "run",
+                "--device", args.leader_udid,
+                "--device", args.follower_udid,
+                "--label", "reader-sync-verify",
+                "--", sys.executable, str(Path(__file__).resolve()),
+                *original,
+            ]
+            print("[verify] entering mac_lease for "
+                  f"{args.leader_udid},{args.follower_udid}", file=sys.stderr)
+            # exec before any evidence/driver state exists: the pre-lease
+            # process must not write a second partial evidence bundle.
+            os.execv(sys.executable, cmd)
+
     base_url = args.url
     if args.dev_env:
         try:

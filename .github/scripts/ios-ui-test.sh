@@ -21,6 +21,7 @@
 #        IOS_SIM_ERASE=1 (force `simctl erase` instead of app uninstall)
 set -u
 set -o pipefail
+SCRIPT_PATH="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 cd "$(dirname "$0")/../.."
 
 SERVER_URL="${1:-http://127.0.0.1:8080}"
@@ -30,6 +31,18 @@ SCHEME="Bookq"
 # CI は DERIVED_DATA_PATH を明示するので従来どおり。
 WT_TAG=$(printf '%s' "$(git rev-parse --show-toplevel 2>/dev/null || pwd)" | shasum -a 256 | cut -c1-8)
 DD="${DERIVED_DATA_PATH:-$HOME/Library/Developer/Xcode/DerivedData/Bookq-ci-$WT_TAG}"
+DEVICE_NAME="${IOS_DEVICE_NAME:-bookq-ci-tests}"
+
+# #797: local runs enter the user-wide mac lease before touching the
+# simulator or xcodebuild. In GitHub Actions mac_lease.py is a pass-through;
+# locally it also prevents simulator creation/parallel clones via its shims.
+if [ -z "${BOOKQ_MAC_LEASE_ID:-}" ]; then
+  exec python3 scripts/mac_lease.py run \
+    --device "$DEVICE_NAME" \
+    --derived-data "$DD" \
+    --label ios-ui-test \
+    -- "$SCRIPT_PATH" "$@"
+fi
 
 # 内蔵ディスクの事前チェック (CI には helper が無いので no-op)。
 if [[ -x "$HOME/.local/bin/disk-guard" ]]; then

@@ -68,6 +68,26 @@ def _sim_owner_json(udid: str) -> Path:
     return _SIM_OWNER_DIR / f"{udid}.json"
 
 
+def _mac_lease_claimed_udids() -> set[str]:
+    """UDIDs already held by an enclosing mac_lease.py run (#797).
+
+    verify.py enters the cross-worktree lease before constructing this
+    driver. flock(2) excludes even a second claim by a descendant, so the
+    #596 per-run claim below must become a no-op for those UDIDs; the outer
+    mac_lease flock is the same /tmp/bookq-sim-owners token and remains the
+    source of truth.
+    """
+    out = set()
+    for value in filter(None, os.environ.get(
+            "BOOKQ_MAC_LEASE_DEVICE_UDIDS", "").split(",")):
+        out.add(value.upper())
+    for value in filter(None, os.environ.get(
+            "BOOKQ_MAC_LEASE_DEVICE_KEYS", "").split(",")):
+        if value.startswith("udid:"):
+            out.add(value.split(":", 1)[1].upper())
+    return out
+
+
 def _read_sim_owner(udid: str) -> dict | None:
     try:
         d = json.loads(_sim_owner_json(udid).read_text())
@@ -76,12 +96,15 @@ def _read_sim_owner(udid: str) -> dict | None:
         return None
 
 
-def _claim_sim_owner(udid: str, label: str) -> int:
+def _claim_sim_owner(udid: str, label: str) -> int | None:
     """Claim exclusive ownership of a simulator UDID. Returns the fd
     holding the flock — keep it open for the run's lifetime and pass it
-    to _release_sim_owner (or just exit; the kernel drops the lock)."""
+    to _release_sim_owner (or just exit; the kernel drops the lock).
+    Returns None when an enclosing mac_lease.py already owns the UDID."""
     if not udid or not all(c in "0123456789abcdefABCDEF-" for c in udid):
         raise EnvError(f"invalid simulator UDID: {udid!r}")
+    if udid.upper() in _mac_lease_claimed_udids():
+        return None
     try:
         _SIM_OWNER_DIR.mkdir(parents=True, exist_ok=True)
     except OSError as e:

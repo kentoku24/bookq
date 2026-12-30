@@ -7,7 +7,18 @@ description: Use when verifying bookq on real Safari via iOS Simulator — PWA o
 
 Real Safari via `xcrun simctl` (Tier2). `BROWSER=webkit` is Tier1 emulation on CI; this skill is the **actual WebKit** on macOS.
 
-**bookq is PWA — do not `simctl install`.** Open dev URL in Safari: `xcrun simctl openurl booted <dev-url>`.
+**bookq is PWA — do not `simctl install`.** Open dev URL in Safari through `./scripts/open-simulator.sh <dev-url>`.
+
+## Mac-wide lease (#797)
+
+Simulator state changes and Xcode build/test work are machine-wide scarce
+resources. Do **not** invoke mutating `simctl` subcommands or
+`xcodebuild build/test` directly: use `./scripts/open-simulator.sh`,
+`.github/scripts/ios-ui-test.sh`, `scripts/ios-perf-turns.sh`, or an explicit
+`python3 scripts/mac_lease.py run --device <UDID-or-name> -- <command>`.
+Those entry points serialize same-device work across worktrees; read-only
+`simctl list`/screenshot commands remain direct. `sim-teardown.sh` is the
+mandatory cleanup path and already respects the ownership locks.
 
 ## When to Use
 
