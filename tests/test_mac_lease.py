@@ -672,6 +672,30 @@ def test_low_disk_uses_the_derived_data_output_volume(lease_env):
     assert str(custom_root) in (cp.stdout + cp.stderr)
 
 
+def test_low_disk_on_the_baseline_volume_does_not_start(lease_env):
+    le = lease_env
+    custom_root = le.tmp / "custom-dd-root"
+    custom_root.mkdir()
+    custom_dd = custom_root / "Bookq-perf-custom"
+    df_py = le.bindir / "df"
+    df_py.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        f"high = sys.argv[-1].startswith({str(custom_root)!r}) or sys.argv[-1].startswith({str(le.derived)!r})\n"
+        "avail = 100 if high else 20\n"
+        "print('Filesystem 1024-blocks Used Available Capacity Mounted on')\n"
+        "print(f'/dev/disk1 104857600 1000 {avail * 1024 * 1024} 1% /')\n"
+    )
+    df_py.chmod(0o755)
+
+    log = le.tmp / "events.log"
+    args = run_args(D1, worker_cmd(le, log, "must-not-start", 0.05),
+                    extra=("--derived-data", str(custom_dd)))
+    cp = run_lease(le, args)
+    assert cp.returncode == 1
+    assert "must-not-start" not in events(log)
+
+
 def test_no_device_is_created_or_cloned(lease_env):
     le = lease_env
     xcrun_log = le.tmp / "xcrun.log"

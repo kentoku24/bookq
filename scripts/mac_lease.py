@@ -70,9 +70,9 @@ def derived_root() -> Path:
 
 def poll_interval() -> float:
     try:
-        return max(0.02, float(os.environ.get(ENV_POLL, "0.1")))
+        return max(0.02, float(os.environ.get(ENV_POLL, "0.5")))
     except ValueError:
-        return 0.1
+        return 0.5
 
 
 def stale_days() -> float:
@@ -1108,12 +1108,13 @@ def df_probe_path(path: Path) -> Path:
     return probe
 
 
-def disk_probe_paths(derived) -> list[Path]:
-    # The lease can reclaim only DerivedData, so its backpressure belongs to
-    # the volume(s) receiving DerivedData — not to the tiny lease-state dir.
-    # This distinction matters on Macs where Xcode data is deliberately
-    # relocated to an external SSD while the internal disk is nearly full.
-    raw = [derived_root(), *(Path(x) for x in (derived or []))]
+def disk_probe_paths(home: Path, derived) -> list[Path]:
+    # DerivedData is the reclaimable large output, but it is not the only
+    # output: logs, result bundles and temporary build files still land on
+    # the volume holding the user's home/worktree. Check both that baseline
+    # volume and every explicit DerivedData target. This also handles Macs
+    # where Xcode data is deliberately relocated to an external SSD.
+    raw = [home, derived_root(), *(Path(x) for x in (derived or []))]
     out = []
     seen = set()
     for path in raw:
@@ -1144,7 +1145,7 @@ def low_disk_paths(paths, threshold: int) -> dict[str, int]:
 def ensure_disk_or_report(home: Path, derived=()) -> bool:
     ensure_state_dirs(home)
     threshold = min_free_bytes()
-    paths = disk_probe_paths(derived)
+    paths = disk_probe_paths(home, derived)
     low = low_disk_paths(paths, threshold)
     if not low:
         return True
