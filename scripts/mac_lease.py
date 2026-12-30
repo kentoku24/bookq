@@ -1015,12 +1015,19 @@ def gc_collect(home: Path, root: Path):
     recorded_paths = set()
     for rec in records:
         dd = str(rec.get("path"))
-        wt = str(rec.get("worktree") or "")
+        wts = []
+        for key in ("worktree", "last_worktree"):
+            value = str(rec.get(key) or "")
+            if value and value not in wts:
+                wts.append(value)
+        wt = wts[-1] if wts else ""
         recorded_paths.add(dd)
         reasons = []
-        if wt and not Path(wt).exists():
+        existing_wts = [path for path in wts if Path(path).exists()]
+        if wts and not existing_wts:
             reasons.append("worktree-gone")
-        elif wt and worktree_is_merged(wt):
+        elif existing_wts and all(
+                worktree_is_merged(path) for path in existing_wts):
             reasons.append("worktree-merged")
         try:
             age = now - float(rec.get("last_used_at") or 0)
@@ -1029,16 +1036,18 @@ def gc_collect(home: Path, root: Path):
         if age >= stale_after:
             reasons.append("unused")
 
-        in_use = dd in active_paths or (wt and wt in active_worktrees)
+        in_use = dd in active_paths or any(
+            path in active_worktrees for path in wts)
         if not in_use:
             for cwd in cwds:
-                if (wt and path_is_within(cwd, wt)) or path_is_within(cwd, dd):
+                if (any(path_is_within(cwd, path) for path in wts)
+                        or path_is_within(cwd, dd)):
                     in_use = True
                     break
         if not in_use:
             for proc in procs:
                 cmd = proc.get("command", "")
-                if dd in cmd or (wt and wt in cmd):
+                if dd in cmd or any(path in cmd for path in wts):
                     in_use = True
                     break
         if reasons and not in_use and directory_has_open_files(dd):

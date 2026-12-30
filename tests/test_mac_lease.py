@@ -626,6 +626,20 @@ def test_gc_removes_outputs_of_gone_merged_and_unused_worktrees(lease_env):
     assert active_dd.exists()
 
 
+def test_gc_keeps_a_shared_output_while_any_recorded_worktree_is_live(lease_env):
+    le = lease_env
+    first_wt = le.tmp / "first-shared-wt"
+    last_wt = le.tmp / "last-shared-wt"
+    dd = le.derived / "Bookq-ci-shared"
+    lease_once_with_derived(le, first_wt, dd)
+    lease_once_with_derived(le, last_wt, dd)
+    shutil.rmtree(first_wt)
+
+    cp = run_lease(le, ["gc", "--apply"])
+    assert cp.returncode == 0, cp.stderr + cp.stdout
+    assert dd.exists()
+
+
 def test_gc_keeps_what_is_in_use(lease_env):
     le = lease_env
     wt = le.tmp / "busy-wt"
