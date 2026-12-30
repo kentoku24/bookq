@@ -91,23 +91,33 @@ done
 DEVICE_NAME="${IOS_DEVICE_NAME:-bookq-ci-tests}"
 echo "== prepare simulator '$DEVICE_NAME' (app containers cleaned each run)"
 
-# Locate our device by name across all runtimes.
-find_device_udid() {
+# Locate our device by name or UDID across all runtimes. The error path
+# below tells the caller either spelling is accepted, so both must work;
+# keep the resolved display name separate from the input variable.
+find_device_info() {
   python3 - "$DEVICE_NAME" <<'PY'
 import json, subprocess, sys
-name = sys.argv[1]
+query = sys.argv[1]
 devs = json.loads(subprocess.check_output(
     ["xcrun", "simctl", "list", "devices", "-j"]))["devices"]
 for ds in devs.values():
     for d in ds:
-        if d["name"] == name:
-            print(d["udid"])
+        if d["name"] == query or d.get("udid", "").lower() == query.lower():
+            print(d["udid"] + "\t" + d["name"])
             sys.exit(0)
 PY
 }
+use_device_info() {
+  local info="$1"
+  UDID=""
+  if [ -n "$info" ]; then
+    UDID="${info%%$'\t'*}"
+    DEVNAME="${info#*$'\t'}"
+  fi
+}
 UDID=""
 DEVNAME="$DEVICE_NAME"
-UDID="$(find_device_udid)"
+use_device_info "$(find_device_info)"
 
 if [ -z "$UDID" ] && [ "${GITHUB_ACTIONS:-}" != "true" ]; then
   # #797 C13: local leased runs never create a simulator, not even the
@@ -156,7 +166,7 @@ if [ -z "$UDID" ]; then
     sleep 1
   done
   # Another worktree may have created it while we waited for the lock.
-  UDID="$(find_device_udid)"
+  use_device_info "$(find_device_info)"
   if [ -n "$UDID" ]; then
     rm -f "$PROVISION_LOCK"
   fi

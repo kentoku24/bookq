@@ -125,6 +125,39 @@ cmd_screenshot() {
   echo "Screenshot saved to $dest (device: $udid)"
 }
 
+device_state() {
+  xcrun simctl list devices -j 2>/dev/null | python3 -c '
+import sys, json
+target = sys.argv[1].lower()
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+for devs in data.get("devices", {}).values():
+    for dev in devs:
+        if dev.get("udid", "").lower() == target:
+            print(dev.get("state", ""))
+            break
+' "$1" 2>/dev/null || true
+}
+
+shutdown_one() {
+  local target="$1"
+  if xcrun simctl shutdown "$target"; then
+    echo "Simulator shutdown ($target)"
+    return 0
+  fi
+  # Another lease owner can finish its cleanup while this batch was waiting.
+  # That is the desired end state, not a failure, and it must not prevent the
+  # remaining explicitly leased devices from being shut down.
+  if [ "$(device_state "$target")" = "Shutdown" ]; then
+    echo "Simulator already shutdown ($target)"
+    return 0
+  fi
+  echo "Error: could not shutdown simulator ($target)" >&2
+  return 1
+}
+
 cmd_shutdown() {
   if ! command -v xcrun >/dev/null 2>&1; then
     linux_skip
@@ -156,15 +189,14 @@ cmd_shutdown() {
     local -a targets=()
     local IFS=','
     read -r -a targets <<< "$udids"
+    local shutdown_failed=0
     for target in "${targets[@]}"; do
       [ -n "$target" ] || continue
-      xcrun simctl shutdown "$target"
-      echo "Simulator shutdown ($target)"
+      shutdown_one "$target" || shutdown_failed=1
     done
-    return 0
+    return "$shutdown_failed"
   fi
-  xcrun simctl shutdown "$udid"
-  echo "Simulator shutdown ($udid)"
+  shutdown_one "$udid"
 }
 
 cmd_tap() {

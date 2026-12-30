@@ -105,10 +105,10 @@ def lease_env(tmp_path):
     )
 
 
-def run_lease(le, args, cwd=None, timeout=15):
+def run_lease(le, args, cwd=None, timeout=15, env=None):
     return subprocess.run(
         [sys.executable, str(MAC_LEASE), *args],
-        cwd=cwd or le.tmp, env=le.env, text=True,
+        cwd=cwd or le.tmp, env=env or le.env, text=True,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
     )
 
@@ -1356,6 +1356,49 @@ def test_open_simulator_shutdown_uses_the_snapshot_of_booted_udids(lease_env):
     assert "simctl shutdown booted" not in lines
 
 
+def test_open_simulator_shutdown_continues_after_a_target_already_stopped(lease_env):
+    le = lease_env
+    xcrun_log = le.tmp / "xcrun-shutdown-race.log"
+    xcrun = le.bindir / "xcrun"
+    xcrun.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        f"log = {str(xcrun_log)!r}\n"
+        f"d1 = {D1!r}; d2 = {D2!r}\n"
+        "args = sys.argv[1:]\n"
+        "with open(log, 'a') as f: f.write(' '.join(args) + '\\n')\n"
+        "def payload(states):\n"
+        "    return {'devices': {'iOS': [\n"
+        "        {'udid': d1, 'name': 'first', 'state': states[0]},\n"
+        "        {'udid': d2, 'name': 'second', 'state': states[1]},\n"
+        "    ]}}\n"
+        "if args[:4] == ['simctl', 'list', 'devices', 'booted'] and '-j' in args:\n"
+        "    print(json.dumps(payload(['Booted', 'Booted'])))\n"
+        "    raise SystemExit(0)\n"
+        "if args[:3] == ['simctl', 'list', 'devices'] and '-j' in args:\n"
+        "    print(json.dumps(payload(['Shutdown', 'Booted'])))\n"
+        "    raise SystemExit(0)\n"
+        "if args[:2] == ['simctl', 'shutdown'] and len(args) >= 3:\n"
+        "    if args[2] == d1:\n"
+        "        sys.stderr.write('Unable to shutdown device in current state: Shutdown\\n')\n"
+        "        raise SystemExit(1)\n"
+        "    raise SystemExit(0)\n"
+        "raise SystemExit(0)\n"
+    )
+    xcrun.chmod(0o755)
+
+    cp = subprocess.run(
+        [str(REPO_ROOT / "scripts" / "open-simulator.sh"), "shutdown"],
+        cwd=le.tmp, env=le.env, text=True, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, timeout=10)
+    assert cp.returncode == 0, cp.stderr + cp.stdout
+    lines = xcrun_log.read_text().splitlines()
+    assert f"simctl shutdown {D1}" in lines
+    assert f"simctl shutdown {D2}" in lines
+    assert f"Simulator already shutdown ({D1})" in cp.stdout
+    assert f"Simulator shutdown ({D2})" in cp.stdout
+
+
 def mac_lease_use_check(script_path: Path, wt: Path, env) -> int:
     text = script_path.read_text()
     start = text.index("mac_lease_uses_worktree() {")
@@ -1538,10 +1581,14 @@ def opencode_decision(rules: dict, command: str) -> str:
 def test_opencode_denies_the_same_commands():
     configs = [REPO_ROOT / "opencode.json",
                REPO_ROOT / ".opencode" / "opencode.json"]
-    commands = c9_blocked_commands() + c9_allowed_commands() + [
+    destructive_wrapped = [
+        "python3 scripts/mac_lease.py run --device " + D1 + " -- rm -rf /tmp/bookq-target",
+        "python3 scripts/mac_lease.py run --device " + D1 + " -- git push origin main --force",
+    ]
+    commands = (c9_blocked_commands() + c9_allowed_commands() + [
         "xcodebuild -version && xcodebuild test -scheme Bookq",
         "echo mac_lease.py; xcodebuild test -scheme Bookq",
-    ]
+    ] + destructive_wrapped)
     for path in configs:
         data = json.loads(path.read_text())
         rules = data["permission"]["bash"]
@@ -1550,7 +1597,9 @@ def test_opencode_denies_the_same_commands():
         for command in c9_blocked_commands() + [
             "xcodebuild -version && xcodebuild test -scheme Bookq",
             "echo mac_lease.py; xcodebuild test -scheme Bookq",
-        ]:
+            # Lease permission must not become a wrapper that re-allows the
+            # repository's pre-existing destructive-command denials.
+        ] + destructive_wrapped:
             assert decisions[command] == "deny", (path, command,
                                                   decisions[command])
         for command in c9_allowed_commands():
@@ -1683,6 +1732,28 @@ def test_a_leased_build_records_its_derived_data(lease_env):
         assert str(wt) in data["worktrees"]
         assert time.time() - float(data["last_used_at"]) < 60
         assert data.get("lease_id")
+
+
+def test_a_symlinked_derived_output_is_recorded_once(lease_env):
+    le = lease_env
+    _write_exe(le.bindir / "xcodebuild", "#!/bin/sh\nexit 0\n")
+    real_root = le.tmp / "real-dd-root"
+    real_root.mkdir()
+    link_root = le.tmp / "linked-dd-root"
+    link_root.symlink_to(real_root, target_is_directory=True)
+    linked_dd = link_root / "Bookq-perf-shared"
+
+    cp = run_lease(le, run_args(
+        D1,
+        ["xcodebuild", "test", "-scheme", "Bookq",
+         "-derivedDataPath", str(linked_dd)],
+        extra=["--derived-data", str(linked_dd)]))
+    assert cp.returncode == 0, cp.stderr + cp.stdout
+
+    records = derived_records(le)
+    assert len(records) == 1
+    data = json.loads(records[0].read_text())
+    assert data["path"] == str((real_root / "Bookq-perf-shared").resolve())
 
 
 def test_gc_removes_outputs_of_gone_merged_and_unused_worktrees(lease_env):
@@ -1850,7 +1921,13 @@ def test_low_disk_cleans_first_then_starts(lease_env):
     df_py.chmod(0o755)
 
     log = le.tmp / "events.log"
-    cp = run_lease(le, run_args(D1, worker_cmd(le, log, "started", 0.05)))
+    # DERIVED_DATA_PATH names this one output, not the DerivedData root. Even
+    # when it is exported in the caller's environment, GC must remain able to
+    # reclaim the stale output instead of treating it as an undeletable root.
+    env = dict(le.env)
+    env["DERIVED_DATA_PATH"] = str(stale_dd)
+    cp = run_lease(le, run_args(D1, worker_cmd(le, log, "started", 0.05)),
+                   env=env)
     assert cp.returncode == 0, cp.stderr + cp.stdout
     assert not stale_dd.exists()
     assert "started" in events(log)
@@ -2268,6 +2345,32 @@ def test_a_missing_device_is_reported_not_created(lease_env):
     assert not any(" simctl create " in line or line.endswith("simctl create")
                    for line in lines), lines
 
+    # The preparation guidance explicitly allows a UDID. Accepting only the
+    # display name would make that correct guidance unusable on a Mac without
+    # the script-owned device.
+    owner = spawn_lease(le, run_args(
+        D1, worker_cmd(le, le.tmp / "udid-owner-events.log", "owner", 20)))
+    proc = None
+    try:
+        assert wait_for_status(le, lambda s: len(s["active"]) == 1)
+        udid_env = dict(env)
+        udid_env["IOS_DEVICE_NAME"] = D1
+        proc = subprocess.Popen(
+            ["bash", str(REPO_ROOT / ".github/scripts/ios-ui-test.sh"),
+             "http://127.0.0.1:18993"],
+            cwd=le.tmp, env=udid_env, text=True, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE)
+        assert wait_for_status(
+            le, lambda s: any(q.get("label") == "ios-ui-test"
+                              for q in s["waiting"]), timeout=6)
+        entry = next(q for q in status(le)["waiting"]
+                     if q.get("label") == "ios-ui-test")
+        assert entry.get("device_udids") == [D1]
+    finally:
+        if proc is not None:
+            cleanup_processes([proc])
+        cleanup_processes([owner])
+
 
 def test_no_device_is_created_or_cloned(lease_env):
     le = lease_env
@@ -2280,13 +2383,27 @@ def test_no_device_is_created_or_cloned(lease_env):
     ]}})
     _write_exe(
         le.bindir / "xcrun",
-        "#!/bin/sh\n"
-        f"echo xcrun \"$@\" >> {xcrun_log}\n"
-        "if [ \"$1 $2 $3\" = \"simctl list devices\" ]; then\n"
-        f"  cat <<'JSON'\n{devices_json}\nJSON\n"
-        "fi\n"
-        "if [ \"$1 $2\" = \"simctl create\" ]; then echo 0A11CE00-0000-4000-8000-000000000099; fi\n"
-        "exit 0\n",
+        "#!/usr/bin/env python3\n"
+        "import os, sys\n"
+        f"log = {str(xcrun_log)!r}\n"
+        f"devices_json = {devices_json!r}\n"
+        "args = sys.argv[1:]\n"
+        "with open(log, 'a') as f: f.write('xcrun ' + ' '.join(args) + '\\n')\n"
+        "if len(args) >= 2 and args[0] in ['--find', '-f'] and args[1] == 'xcodebuild':\n"
+        "    print('/fake/xcodebuild')\n"
+        "    raise SystemExit(0)\n"
+        "if args[:3] == ['simctl', 'list', 'devices']:\n"
+        "    print(devices_json)\n"
+        "    raise SystemExit(0)\n"
+        "if args[:2] == ['simctl', 'create']:\n"
+        "    print('0A11CE00-0000-4000-8000-000000000099')\n"
+        "    raise SystemExit(0)\n"
+        "if 'xcodebuild' in args:\n"
+        "    i = args.index('xcodebuild')\n"
+        "    real = os.environ.get('BOOKQ_MAC_LEASE_REAL_XCODEBUILD')\n"
+        "    if real:\n"
+        "        os.execv(real, [real] + args[i + 1:])\n"
+        "raise SystemExit(0)\n",
     )
     _write_exe(
         le.bindir / "xcodebuild",
@@ -2323,14 +2440,34 @@ def test_no_device_is_created_or_cloned(lease_env):
     ]))
     assert cp.returncode == 0, cp.stderr + cp.stdout
 
+    # Launcher options belong to the final real xcrun invocation. Losing
+    # --sdk/--toolchain while passing through the xcodebuild shim would build
+    # with the default toolchain instead of the requested one.
+    cp = run_lease(le, run_args(D1, [
+        "xcrun", "--sdk", "iphonesimulator",
+        "--toolchain", "com.apple.dt.toolchain.XcodeDefault",
+        "--run", "xcodebuild", "test", "-project", "ios/Bookq.xcodeproj",
+    ]))
+    assert cp.returncode == 0, cp.stderr + cp.stdout
+
+    # --find is a query, not a launch: it must not execute xcodebuild.
+    cp = run_lease(le, run_args(D1, ["xcrun", "-f", "xcodebuild"]))
+    assert cp.returncode == 0, cp.stderr + cp.stdout
+    assert "/fake/xcodebuild" in cp.stdout
+
     xcrun_lines = xcrun_log.read_text().splitlines() if xcrun_log.exists() else []
     assert not any(" simctl create " in line or " simctl clone " in line
                    or line.endswith("simctl create") or line.endswith("simctl clone")
                    for line in xcrun_lines), xcrun_lines
     assert not any("direct-create" in line or "clone1" in line
                    for line in xcrun_lines), xcrun_lines
+    launcher_lines = [line for line in xcrun_lines
+                      if "--sdk iphonesimulator" in line]
+    assert len(launcher_lines) == 1, xcrun_lines
+    assert "--toolchain com.apple.dt.toolchain.XcodeDefault" in launcher_lines[0]
+    assert " xcodebuild test " in launcher_lines[0]
     xcode_lines = xcodebuild_log.read_text().splitlines()
-    assert len(xcode_lines) == 3
+    assert len(xcode_lines) == 4
     for line in xcode_lines:
         parts = line.split()
         assert "-parallel-testing-enabled" in parts

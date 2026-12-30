@@ -71,11 +71,13 @@ def owner_dir() -> Path:
 
 
 def derived_root() -> Path:
+    # DERIVED_DATA_PATH is one build output, not the root that contains all
+    # outputs. Treating it as the root makes that exact output undeletable,
+    # which defeats low-disk cleanup precisely when reusing the customary
+    # ios-ui-test/ios-perf-turns path could reclaim several GiB.
     return Path(os.environ.get(
         ENV_DERIVED_ROOT,
-        os.environ.get(
-            "DERIVED_DATA_PATH",
-            str(Path.home() / "Library" / "Developer" / "Xcode" / "DerivedData")))
+        str(Path.home() / "Library" / "Developer" / "Xcode" / "DerivedData"))
     ).expanduser()
 
 
@@ -944,6 +946,15 @@ import time
 
 real = os.environ.get("BOOKQ_MAC_LEASE_REAL_XCODEBUILD") or "/usr/bin/xcodebuild"
 args = sys.argv[1:]
+launcher_json = os.environ.pop("BOOKQ_MAC_LEASE_XCRUN_LAUNCHER", None)
+launcher = []
+if launcher_json:
+    try:
+        parsed = json.loads(launcher_json)
+        if isinstance(parsed, list) and all(isinstance(x, str) for x in parsed):
+            launcher = parsed
+    except Exception:
+        launcher = []
 
 actions = {"build", "build-for-testing", "test", "test-without-building", "archive"}
 info_flags = {"-version", "-list", "-showsdks",
@@ -959,7 +970,6 @@ if is_work:
             break
     if not dd:
         root = (os.environ.get("BOOKQ_MAC_LEASE_DERIVED_ROOT")
-                or os.environ.get("DERIVED_DATA_PATH")
                 or os.path.expanduser("~/Library/Developer/Xcode/DerivedData"))
         worktree = os.environ.get("BOOKQ_MAC_LEASE_WORKTREE") or os.getcwd()
         digest = hashlib.sha256(worktree.encode()).hexdigest()[:10]
@@ -968,6 +978,10 @@ if is_work:
         args += ["-derivedDataPath", dd]
     if not os.path.isabs(dd):
         dd = os.path.abspath(dd)
+    # The lease normalizes declared outputs with Path.resolve(). Record the
+    # same canonical path here so a home-directory symlink to an external
+    # XcodeData volume does not produce two records for one output.
+    dd = os.path.realpath(os.path.expanduser(dd))
 
     home = os.environ.get("BOOKQ_MAC_LEASE_STATE_HOME")
     worktree = os.environ.get("BOOKQ_MAC_LEASE_WORKTREE") or os.getcwd()
@@ -1031,11 +1045,15 @@ if any(token in {"test", "test-without-building"} for token in args):
     if not have_flag:
         normalized += ["-parallel-testing-enabled", "NO"]
     args = normalized
+if launcher:
+    real_xcrun = os.environ.get("BOOKQ_MAC_LEASE_REAL_XCRUN") or "/usr/bin/xcrun"
+    os.execv(real_xcrun, [real_xcrun] + launcher + ["xcodebuild"] + args)
 os.execv(real, [real] + args)
 '''
 
 
 XCRUN_SHIM = r'''#!/usr/bin/env python3
+import json
 import os
 import sys
 
@@ -1044,16 +1062,23 @@ args = sys.argv[1:]
 
 # xcrun accepts launcher options before the tool name. Parse them so
 # `xcrun --run simctl ...` cannot bypass the no-create/clone or xcodebuild
-# shim rules.
+# shim rules. -f/--find is a query mode rather than a launch; forward it
+# untouched or the found tool would be executed instead of printed.
+query_mode = False
 i = 0
 while i < len(args):
     token = args[i]
     if token in ("--sdk", "--toolchain"):
         i += 2
+    elif token in ("--find", "-f"):
+        query_mode = True
+        i += 1
     elif token.startswith("-"):
         i += 1
     else:
         break
+if query_mode:
+    os.execv(real, [real] + args)
 tool = args[i] if i < len(args) else ""
 tool_args = args[i + 1:] if i < len(args) else []
 
@@ -1071,6 +1096,11 @@ if tool == "simctl" and operation in ("create", "clone"):
     sys.exit(1)
 if tool == "xcodebuild":
     sibling = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "xcodebuild")
+    # The xcodebuild shim must register DerivedData and force serial testing,
+    # but xcrun launcher options such as --sdk/--toolchain still belong to the
+    # real xcrun invocation. Hand them across the exec boundary as JSON; the
+    # xcodebuild shim consumes and removes this variable before exec.
+    os.environ["BOOKQ_MAC_LEASE_XCRUN_LAUNCHER"] = json.dumps(args[:i])
     os.execv(sibling, [sibling] + tool_args)
 os.execv(real, [real] + args)
 '''
