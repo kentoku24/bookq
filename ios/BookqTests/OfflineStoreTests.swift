@@ -575,6 +575,37 @@ final class OfflineStoreTests: XCTestCase {
         XCTAssertNil(s.records["S/vol1"], "once stopped, it deletes")
     }
 
+    /// What this build and those before it wrote for a download has no mark:
+    /// it is the user's, and nothing may take it away.
+    func testRecordsWithoutTheMarkAreDownloads() throws {
+        let scope = root.appendingPathComponent("anon")
+        let leaf = scope.appendingPathComponent("w")
+        try FileManager.default.createDirectory(at: leaf, withIntermediateDirectories: true)
+        for name in ["1.jpg", "2.jpg"] { try Data([1]).write(to: leaf.appendingPathComponent(name)) }
+        try Data(#"""
+        {"version":2,"records":{"w":{"folder":"w","pageCount":2,"cachedCount":2,"bytes":2,
+        "thumb":"1.jpg","names":["1.jpg","2.jpg"],"addedAt":5,"lastReadAt":6}}}
+        """#.utf8)
+            .write(to: scope.appendingPathComponent(OfflineStore.recordsFile))
+        let s = OfflineStore(apiProvider: { nil }, root: root)
+        XCTAssertEqual(s.records["w"]?.lastReadAt, 6, "the record was not read")
+        XCTAssertEqual(s.records["w"]?.isAutomatic, false)
+        XCTAssertEqual(s.buttonState("w", leaves: ["w"]), .complete)
+        s.removeAutomatic(["w"])
+        XCTAssertNotNil(s.records["w"])
+        XCTAssertEqual(s.downloadedNames(leaf: "w"), ["1.jpg", "2.jpg"])
+
+        // The mark itself outlives the store.
+        s.testPut(.init(folder: "w", pageCount: 2, cachedCount: 2, bytes: 2, thumb: "1.jpg",
+                        names: ["1.jpg", "2.jpg"], addedAt: 5, lastReadAt: 6, automatic: true))
+        let again = OfflineStore(apiProvider: { nil }, root: root)
+        XCTAssertEqual(again.records["w"]?.isAutomatic, true)
+        XCTAssertEqual(again.buttonState("w", leaves: ["w"]), .idle)
+        again.removeAutomatic(["w"])
+        XCTAssertNil(again.records["w"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: leaf.path))
+    }
+
     // MARK: - abort semantics (test_download_button 03/04 parity)
 
     /// Single-tap stop mid-download keeps the pages already on disk as a

@@ -1,4 +1,6 @@
 import BookqCore
+import Combine
+import os
 import XCTest
 @testable import Bookq
 
@@ -515,6 +517,107 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertEqual(s.browseBuilds, builds)
     }
 
+    /// The reader names a book only when it may be listed, is still there,
+    /// and its pages can be had.
+    func testOnlyBooksThatCanBeOpenedAreOffered() async {
+        func book(_ name: String) -> [String: Any] {
+            ["name": name, "type": "folder", "children": [["name": "p1.png", "type": "image"]]]
+        }
+        let s = await loadedOfflineStore([book("Other"), book("Long")])
+        let online = OnlineStatusStore(apiProvider: { nil }, probeTimeout: 0.05,
+                                       backoffs: [], maxAttempts: 1)
+        s.online = online
+        online.reportSuccess()
+        let visibility = VisibilityStore(
+            apiProvider: { nil },
+            cacheDir: FileManager.default.temporaryDirectory
+                .appendingPathComponent("vis-\(UUID().uuidString)", isDirectory: true))
+        s.visibility = visibility
+        XCTAssertFalse(s.canOffer("Other"), "what is hidden is not known yet")
+        visibility.testApply(owner: "u", revision: 1, roots: [])
+        XCTAssertTrue(s.canOffer("Other"))
+
+        visibility.testApply(owner: "u", revision: 2, roots: ["Other"])
+        XCTAssertFalse(s.canOffer("Other"), "hidden")
+        visibility.testApply(owner: "u", revision: 3, roots: [])
+        XCTAssertTrue(s.canOffer("Other"))
+
+        let gone = StubURLProtocol.json(["kind": "tree", "nodes": [book("Long")], "generation": 2])
+        let back = StubURLProtocol.json(["kind": "tree", "nodes": [book("Other"), book("Long")],
+                                         "generation": 3])
+        StubURLProtocol.handler = { _ in gone }
+        await s.load(force: true)
+        XCTAssertFalse(s.canOffer("Other"), "no longer in the tree")
+        XCTAssertTrue(s.canOffer("Long"))
+        StubURLProtocol.handler = { _ in back }
+        await s.load(force: true)
+        XCTAssertTrue(s.canOffer("Other"))
+
+        _ = await online.reportFail()?.value
+        XCTAssertFalse(online.isOnline)
+        XCTAssertFalse(s.canOffer("Other"), "offline, not on the device")
+        s.offline?.testPut(leafRec("Other"))
+        XCTAssertTrue(s.canOffer("Other"), "offline, downloaded")
+
+        let damaged: [String: Any] = ["name": "Other", "type": "folder", "archive": true,
+                                      "children": [Any]()]
+        let tree = StubURLProtocol.json(["kind": "tree", "nodes": [damaged, book("Long")],
+                                         "generation": 4])
+        let works = StubURLProtocol.json(["works": [["id": "w", "title": "W", "books": [
+            ["path": "Other", "label": "Other", "kind": "volume", "pages": 0],
+        ]]]])
+        let none = StubURLProtocol.json([:], status: 404)
+        StubURLProtocol.handler = {
+            ["/api/v1/tree": tree, "/api/v1/works": works][$0.url!.path] ?? none
+        }
+        online.reportSuccess()
+        await s.load(force: true)
+        await s.brokenCheck.running?.value
+        XCTAssertTrue(s.canOffer("Other"), "damaged, downloaded")
+        var part = leafRec("Other", ["p1.png", "p2.png"])
+        part.cachedCount = 1
+        s.offline?.testPut(part)
+        XCTAssertFalse(s.canOffer("Other"), "damaged, one page of two")
+        s.offline = offlineStore()
+        XCTAssertFalse(s.canOffer("Other"), "damaged")
+        XCTAssertTrue(s.canOffer("Long"))
+    }
+
+    /// The pictures at the top of the library are no node of the tree: they
+    /// can be led back to whenever the shelf's tile would open them, and are
+    /// called what it is.
+    func testThePicturesAtTheTopAreOfferedAsTheirTileIs() async {
+        let picture: [String: Any] = ["name": "p1.png", "type": "image"]
+        let book: [String: Any] = ["name": "Long", "type": "folder", "children": [picture]]
+        for (isOnline, hasPictures, isSaved, isOffered) in [
+            (true, true, false, true), (false, true, false, false), (false, true, true, true),
+            (true, false, false, false), (false, false, false, false),
+            // Gone from the server, still on the device.
+            (true, false, true, false), (false, false, true, true),
+        ] {
+            let what = "online \(isOnline), pictures \(hasPictures), saved \(isSaved)"
+            let s = await loadedOfflineStore((hasPictures ? [picture] : []) + [book])
+            XCTAssertEqual(s.tree.count, hasPictures ? 2 : 1)
+            if isOnline { s.online?.reportSuccess() }
+            XCTAssertEqual(s.online?.isOnline, isOnline)
+            if isSaved { s.offline?.testPut(leafRec("")) }
+            XCTAssertEqual(s.canOffer(""), isOffered, what)
+            let hasTile = s.selfTiles(path: "").contains { $0.path.isEmpty }
+            XCTAssertEqual(hasTile && !s.tileUnavailable(path: "", episodeLike: true), isOffered, what)
+            XCTAssertEqual(WorkTitle.full("", in: s), "このフォルダを読む")
+
+            // Online, and what is hidden is not known yet: that cannot be the
+            // pictures, which keep their tile.
+            let visibility = VisibilityStore(
+                apiProvider: { nil },
+                cacheDir: FileManager.default.temporaryDirectory
+                    .appendingPathComponent("vis-\(UUID().uuidString)", isDirectory: true))
+            s.visibility = visibility
+            XCTAssertEqual(s.canOffer(""), isOffered, what)
+            XCTAssertFalse(s.canOffer("Long"), what)
+        }
+    }
+
     // MARK: - Reader presentation pauses the poll (spec 7.1)
 
     /// A cover on screen stops the 3 s tree poll; dismissing resumes it —
@@ -590,6 +693,98 @@ final class LibraryStoreTests: XCTestCase {
             XCTAssertFalse(s.tree.isEmpty)
             XCTAssertNil(s.error)
         }
+    }
+
+    /// The 3 s poll mostly learns nothing new, and then nothing is told: what
+    /// is told redraws the shelf, and that makes the items of an open
+    /// long-press menu anew under the finger.
+    func testAPollThatLearnsNothingRedrawsNothing() async throws {
+        let answers = OSAllocatedUnfairLock(initialState: (tree: 200, seen: 200, roots: ["Secret"]))
+        let tree = StubURLProtocol.json(envelope(1))
+        StubURLProtocol.handler = { request in
+            let now = answers.withLock { $0 }
+            guard request.url?.path == "/api/v1/tree" else {
+                return StubURLProtocol.json(
+                    ["owner": "o", "revision": now.roots.count, "hiddenRoots": now.roots],
+                    status: now.seen)
+            }
+            return now.tree == 200 ? tree : .init(status: now.tree, body: Data())
+        }
+        let cache = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: cache) }
+        let api = api()
+        let visibility = VisibilityStore(apiProvider: { api }, cacheDir: cache)
+        let s = LibraryStore(api: api)
+        s.visibility = visibility
+        var told: [String] = []
+        let watches = [s.objectWillChange.sink { told.append("library") },
+                       visibility.objectWillChange.sink { told.append("visibility") }]
+        defer { watches.forEach { $0.cancel() } }
+        func poll() async -> Set<String> {
+            told = []
+            await s.load()
+            // The one that `load` starts is joined or made up for.
+            await visibility.refresh(afterChange: true)
+            return Set(told)
+        }
+
+        var first = await poll()
+        XCTAssertEqual(first, ["library", "visibility"], "the first answers")
+        XCTAssertFalse(s.tree.isEmpty)
+        XCTAssertEqual(visibility.status, .ready)
+
+        for (tree, seen) in [(304, 200), (500, 500), (503, 401)] {
+            answers.withLock { ($0.tree, $0.seen) = (tree, seen) }
+            first = await poll()
+            XCTAssertEqual(first.isEmpty, tree == 304, "\(tree) \(seen): the first time")
+            let asked = StubURLProtocol.requests.count
+            for _ in 0..<2 {
+                let again = await poll()
+                XCTAssertEqual(again, [], "\(tree) \(seen): and again")
+            }
+            XCTAssertGreaterThanOrEqual(StubURLProtocol.requests.count, asked + 4)
+        }
+
+        answers.withLock { ($0.tree, $0.seen, $0.roots) = (304, 200, ["Secret", "Other"]) }
+        let changed = await poll()
+        XCTAssertEqual(changed, ["library", "visibility"], "the errors are over, another is hidden")
+        XCTAssertNil(s.error)
+        XCTAssertTrue(visibility.isHidden("Other"))
+        // The other spelling of a name is another folder.
+        for name in ["\u{304C}", "\u{304B}\u{3099}"] {
+            answers.withLock { $0.roots = [name] }
+            let spelled = await poll()
+            XCTAssertEqual(spelled, ["visibility"])
+            XCTAssertEqual(visibility.hiddenRoots.first.map { Array($0.utf8) }, Array(name.utf8))
+        }
+    }
+
+    /// While there is no tree, that one is on its way does show, and that it
+    /// is over: with an empty library nothing else says so.
+    func testLoadingIsToldWhileThereIsNoTree() async {
+        let status = OSAllocatedUnfairLock(initialState: 500)
+        let empty = StubURLProtocol.json(["kind": "tree", "generation": 1, "nodes": [Any]()])
+        StubURLProtocol.handler = { _ in
+            let status = status.withLock { $0 }
+            return status == 200 ? empty : .init(status: status, body: Data())
+        }
+        let s = LibraryStore(api: api())
+        // Each one speaks before it is changed.
+        var told: [Bool] = []
+        let watch = s.objectWillChange.sink { told.append(s.loading) }
+        defer { watch.cancel() }
+        await s.load()
+        XCTAssertEqual(told, [false, true, true], "it begins, the error, it is over")
+        XCTAssertFalse(s.loading)
+
+        status.withLock { $0 = 200 }
+        await s.load()
+        XCTAssertNil(s.error)
+        status.withLock { $0 = 304 }
+        told = []
+        await s.load()
+        XCTAssertEqual(told, [false, true], "it begins, it is over")
+        XCTAssertFalse(s.loading)
     }
 
     /// Without a connection there is no server to ask for a scan: the pull
@@ -821,6 +1016,491 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertEqual(s.folderMatches("vol").count, 100, "without chips: the first 100")
         XCTAssertEqual(s.folderMatches("vol", artists: ["hokusai"]).map(\.path), ["vol149"])
         XCTAssertTrue(s.folderMatches("vol", artists: ["hiroshige"]).isEmpty)
+    }
+
+    // MARK: - Volumes that cannot be opened
+
+    private func broken(_ s: LibraryStore) -> [String] {
+        BrokenVolumes.candidates(in: s.tree).filter { s.isBroken($0) }
+    }
+
+    /// Of four empty archives only the one that both answers call damaged
+    /// counts. A hidden one is asked about in 全表示 alone.
+    func testBrokenVolumesAreConfirmedByTheServer() async {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vis-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let vis = VisibilityStore(apiProvider: { nil }, cacheDir: dir)
+        vis.testApply(owner: "o", revision: 1, roots: ["H"])
+        StubLibrary(
+            tree: ["S/A.zip", "S/B.zip", "S/C.zip", "S/D.zip", "H/E.zip"].map { ($0, 0) },
+            works: ["S/A.zip": 0, "S/B.zip": 0, "S/C.zip": 0],
+            hidden: ["H/E.zip": 0],
+            book: ["S/B.zip": 503, "S/C.zip": 200]).serve()
+        let s = LibraryStore(api: api())
+        s.visibility = vis
+        await s.loadAndCheck()
+        XCTAssertEqual(broken(s), ["S/A.zip"])
+        XCTAssertEqual(StubLibrary.hits("api/v1/book", "path", "S/A.zip"), 1)
+        XCTAssertEqual(StubLibrary.hits("api/v1/book", "path", "S/D.zip"), 0)
+        XCTAssertEqual(StubLibrary.hits("api/v1/book", "path", "H/E.zip"), 0)
+        XCTAssertEqual(StubLibrary.hits("api/v1/works", "hidden", "only"), 0)
+
+        vis.showAll = true
+        await s.brokenCheck.running?.value
+        XCTAssertEqual(broken(s), ["S/A.zip", "H/E.zip"])
+
+        // Back in normal mode nothing is asked about it.
+        let asked = StubURLProtocol.requests.count
+        vis.showAll = false
+        await settle()
+        XCTAssertEqual(StubURLProtocol.requests.count, asked)
+        await s.loadAndCheck()
+        XCTAssertEqual(StubLibrary.hits("api/v1/book", "path", "H/E.zip"), 1)
+        XCTAssertEqual(StubLibrary.hits("api/v1/works", "hidden", "only"), 1)
+    }
+
+    func testNoAnswerNeverMarksAVolumeBroken() async {
+        let s = LibraryStore(api: api())
+        var stub = StubLibrary.shelf(["S/A.zip", "S/B.zip"], broken: ["S/A.zip"])
+        for status in [404, 500] {
+            stub.worksStatus = status
+            stub.serve()
+            await s.loadAndCheck()
+            XCTAssertEqual(broken(s), [], "\(status)")
+        }
+        XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/works"), 2)
+        StubURLProtocol.failWith = .notConnectedToInternet
+        await s.loadAfterRecovery()
+        await s.brokenCheck.running?.value
+        XCTAssertEqual(broken(s), [], "no answer")
+        XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/works"), 3)
+        StubURLProtocol.failWith = nil
+
+        // What is known stays while nobody answers, and goes with an answer.
+        stub.worksStatus = 200
+        stub.serve()
+        await s.loadAndCheck()
+        XCTAssertEqual(broken(s), ["S/A.zip"])
+        StubURLProtocol.failWith = .notConnectedToInternet
+        await s.loadAfterRecovery()
+        await s.brokenCheck.running?.value
+        XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/works"), 5)
+        XCTAssertEqual(broken(s), ["S/A.zip"])
+        StubURLProtocol.failWith = nil
+        stub.book = ["S/A.zip": 503]
+        stub.serve()
+        await s.loadAndCheck()
+        XCTAssertEqual(broken(s), [])
+
+        // Nothing looks broken: nothing to ask.
+        StubURLProtocol.requests = []
+        StubLibrary.shelf(["S/A.zip", "S/B.zip"], broken: []).serve()
+        await s.loadAndCheck()
+        XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/tree"), 1)
+        XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/works"), 0)
+    }
+
+    /// The list of works comes, the volume's own answer does not.
+    func testAnUnansweredVolumeStaysAsItWas() async {
+        var stub = StubLibrary.shelf(["S/A.zip", "S/B.zip"], broken: ["S/A.zip", "S/B.zip"])
+        stub.serve()
+        let s = LibraryStore(api: api())
+        StubURLProtocol.isUnanswered = { $0.url?.path == "/api/v1/book" }
+        await s.loadAndCheck()
+        XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/works"), 1)
+        XCTAssertEqual(StubURLProtocol.hits(path: "api/v1/book"), 1)
+        XCTAssertEqual(broken(s), [])
+
+        StubURLProtocol.isUnanswered = nil
+        stub.book = ["S/B.zip": 503]
+        stub.serve()
+        await s.loadAndCheck()
+        XCTAssertEqual(broken(s), ["S/A.zip"])
+
+        let asked = StubURLProtocol.hits(path: "api/v1/book")
+        StubURLProtocol.isUnanswered = { $0.url?.path == "/api/v1/book" }
+        await s.loadAndCheck()
+        XCTAssertGreaterThan(StubURLProtocol.hits(path: "api/v1/book"), asked)
+        XCTAssertEqual(broken(s), ["S/A.zip"])
+    }
+
+    /// 全表示, and only the list of hidden works does not come: nothing is
+    /// learnt about a hidden volume, one way or the other.
+    func testAnUnansweredHiddenListLeavesHiddenVolumesAsTheyWere() async {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vis-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let vis = VisibilityStore(apiProvider: { nil }, cacheDir: dir)
+        vis.testApply(owner: "o", revision: 1, roots: ["H"])
+        vis.showAll = true
+        StubLibrary(tree: [("S/A.zip", 0), ("H/E.zip", 0)], works: ["S/A.zip": 0],
+                    hidden: ["H/E.zip": 0]).serve()
+        let s = LibraryStore(api: api())
+        s.visibility = vis
+        let unanswered: (URLRequest) -> Bool = { $0.url?.query == "hidden=only" }
+        StubURLProtocol.isUnanswered = unanswered
+        await s.loadAndCheck()
+        XCTAssertEqual(StubLibrary.hits("api/v1/works", "hidden", "only"), 1)
+        XCTAssertEqual(broken(s), ["S/A.zip"])
+
+        StubURLProtocol.isUnanswered = nil
+        await s.loadAndCheck()
+        XCTAssertEqual(broken(s), ["S/A.zip", "H/E.zip"])
+
+        StubURLProtocol.isUnanswered = unanswered
+        await s.loadAndCheck()
+        XCTAssertEqual(StubLibrary.hits("api/v1/works", "hidden", "only"), 3)
+        XCTAssertEqual(broken(s), ["S/A.zip", "H/E.zip"])
+    }
+
+    /// The level is on screen when the verdict comes: it is told to draw
+    /// again.
+    func testALateVerdictIsAnnounced() async {
+        let gate = AsyncGate()
+        StubLibrary.shelf(["S/A.zip", "S/B.zip"], broken: ["S/A.zip"])
+            .serve(holdingBookUntil: gate)
+        let s = LibraryStore(api: api())
+        await s.load()
+        let isAsked = await eventually { StubURLProtocol.hits(path: "api/v1/book") == 1 }
+        XCTAssertTrue(isAsked)
+        XCTAssertEqual(broken(s), [])
+        var changes = 0
+        let watch = s.objectWillChange.sink { changes += 1 }
+        defer { watch.cancel() }
+        await settle()
+        XCTAssertEqual(changes, 0)
+
+        gate.resume()
+        await s.brokenCheck.running?.value
+        XCTAssertEqual(changes, 1)
+        XCTAssertEqual(broken(s), ["S/A.zip"])
+    }
+
+    func testABrokenVolumeRecoversWithTheTree() async {
+        let volumes = ["S/A.zip", "S/B.zip"]
+        let damaged = StubLibrary.shelf(volumes, broken: ["S/A.zip"])
+        damaged.serve()
+        let s = LibraryStore(api: api())
+        await s.loadAndCheck()
+        XCTAssertEqual(broken(s), ["S/A.zip"])
+
+        // Its pages are in the tree: no longer broken, without asking.
+        var mended = damaged
+        mended.tree = [("S/A.zip", 3), ("S/B.zip", 2)]
+        mended.serve()
+        await s.load()
+        XCTAssertFalse(s.isBroken("S/A.zip"))
+        await s.brokenCheck.running?.value
+
+        damaged.serve()
+        await s.loadAndCheck()
+        XCTAssertEqual(broken(s), ["S/A.zip"])
+
+        // Its pages are in the list of works only, the tree is behind.
+        var listed = damaged
+        listed.works["S/A.zip"] = 3
+        listed.serve()
+        await s.loadAndCheck()
+        XCTAssertEqual(broken(s), [])
+    }
+
+    func testABrokenVolumeIsListedButNotCounted() async {
+        let volumes = ["S/第1巻.zip", "S/第2巻.zip", "S/第3巻.zip"]
+        StubLibrary.shelf(volumes, broken: ["S/第2巻.zip"]).serve()
+        let s = LibraryStore(api: api())
+        await s.loadAndCheck()
+        XCTAssertTrue(s.isBroken("S/第2巻.zip"))
+        XCTAssertEqual(s.levelFolders(path: "S").map(\.path), volumes)
+        let tiles = s.levelItems(path: "S", sort: .title)
+        XCTAssertEqual(tiles.map(\.path), volumes)
+        XCTAssertEqual(tiles.map(\.isBroken), [false, true, false])
+        let counted = LibraryStore.volumes(in: s.levelFolders(path: "S")).map(\.path)
+        XCTAssertEqual(counted, ["S/第1巻.zip", "S/第3巻.zip"])
+        let finished = ReadingProgressStore.Entry(page: 1, total: 2, ts: 1, title: nil,
+                                                  lastVisible: nil)
+        XCTAssertEqual(SeriesHeader.primary(works: counted, leaves: s.leafPaths(under: "S"),
+                                            entry: { $0 == "S/第1巻.zip" ? finished : nil }),
+                       .next(path: "S/第3巻.zip"))
+
+        // Offline it stays among the volumes of a series with a download,
+        // and one that is on the device itself is not broken there.
+        s.offline = offlineStore()
+        s.online = OnlineStatusStore(apiProvider: { nil })
+        s.offline?.testPut(leafRec("S/第1巻.zip"))
+        XCTAssertEqual(s.levelFolders(path: "S").map(\.path), volumes)
+        s.offline?.testPut(leafRec("S/第2巻.zip"))
+        XCTAssertFalse(s.isBroken("S/第2巻.zip"))
+    }
+
+    /// S holds A, a broken B, a hidden C, and D.
+    func testReadingOrderFollowsTheLibrary() async {
+        StubLibrary(tree: [("S/A", 2), ("S/B", 0), ("S/C", 2), ("S/D", 2)],
+                    works: ["S/A": 2, "S/B": 0, "S/D": 2]).serve()
+        let s = LibraryStore(api: api())
+        s.visibility = visibilityStore(hiding: ["S/C"])
+        await s.loadAndCheck()
+        XCTAssertTrue(s.isBroken("S/B"))
+        func paths() -> [String] { s.readingOrder(for: "S/A").chapters.map(\.fullPath) }
+        func skipped(_ from: String, _ to: String) -> [String] {
+            s.readingOrder(for: "S/A").skipped(between: from, and: to)
+        }
+        XCTAssertEqual(paths(), ["S/A", "S/D"])
+        XCTAssertEqual(skipped("S/A", "S/D"), ["B"])
+
+        s.visibility?.showAll = true
+        XCTAssertEqual(paths(), ["S/A", "S/C", "S/D"])
+        XCTAssertEqual(skipped("S/A", "S/C"), ["B"])
+        XCTAssertEqual(skipped("S/C", "S/D"), [])
+
+        // Offline, with no list of hidden folders kept: only then is C
+        // taken for visible. What is not on the device stays in the order.
+        s.visibility = VisibilityStore(apiProvider: { nil }, cacheDir:
+            FileManager.default.temporaryDirectory
+                .appendingPathComponent("vis-\(UUID().uuidString)", isDirectory: true))
+        XCTAssertEqual(paths(), ["S/A"], "online the list may still come")
+        s.offline = offlineStore()
+        s.online = OnlineStatusStore(apiProvider: { nil })
+        s.offline?.testPut(leafRec("S/A"))
+        XCTAssertEqual(paths(), ["S/A", "S/C", "S/D"])
+        XCTAssertEqual(skipped("S/A", "S/C"), ["B"])
+    }
+
+    func testSearchResultsCarryTheBrokenMark() async {
+        let volumes = ["S/第1巻.zip", "S/第2巻.zip", "S/第3巻.zip"]
+        StubLibrary.shelf(volumes, broken: ["S/第2巻.zip"]).serve()
+        let s = LibraryStore(api: api())
+        await s.loadAndCheck()
+        let items = SearchResultsView.localItems(s.folderMatches("第"), besides: [], in: s)
+        XCTAssertEqual(items.map(\.path), volumes)
+        XCTAssertEqual(items.map(\.isBroken), [false, true, false])
+    }
+
+    // MARK: - Readings and order
+
+    private func leaf(_ name: String) -> [String: Any] {
+        ["name": name, "type": "folder", "children": [["name": "p.jpg", "type": "image"]]]
+    }
+
+    private func shelf(_ name: String, _ children: [[String: Any]]) -> [String: Any] {
+        ["name": name, "type": "folder", "children": children]
+    }
+
+    private func visibilityStore(hiding roots: [String]) -> VisibilityStore {
+        let vis = VisibilityStore(apiProvider: { nil }, cacheDir:
+            FileManager.default.temporaryDirectory
+                .appendingPathComponent("vis-\(UUID().uuidString)", isDirectory: true))
+        vis.testApply(owner: "o", revision: 1, roots: roots)
+        return vis
+    }
+
+    /// The names of `s` can be found by their reading.
+    private func readingsAreIn(_ s: LibraryStore, _ name: String = "潮風の町",
+                               _ typed: String = "しおかぜ") async -> Bool {
+        _ = s.folderMatches(typed)      // builds the browse surface
+        return await eventually { s.titles.index.matches(name, .init(typed)) }
+    }
+
+    func testLevelFilterFindsByReading() async {
+        let s = await loadedOnlineStore([shelf("a", [
+            shelf("潮風の町", [leaf("1")]), shelf("灯台", [leaf("1")])])])
+        let ready = await readingsAreIn(s)
+        XCTAssertTrue(ready)
+        func found(_ typed: String) -> [String] {
+            s.levelItems(path: "a", query: typed, sort: .title).map(\.path)
+        }
+        for typed in ["しおかぜ", "shiokaze", "シオカセ", "潮風"] {
+            XCTAssertEqual(found(typed), ["a/潮風の町"], typed)
+        }
+        XCTAssertEqual(found("a/"), ["a/潮風の町", "a/灯台"], "the path is searched too")
+        XCTAssertEqual(found("zzqx"), [])
+        XCTAssertEqual(found(" "), ["a/潮風の町", "a/灯台"], "a blank filter is none")
+    }
+
+    /// A reading finds nothing the browse levels do not show.
+    func testReadingMatchesObeyTheGates() async {
+        let nodes = [shelf("潮風の町", [leaf("1")]), leaf("灯台")]
+        let s = await loadedOnlineStore(nodes)
+        let vis = visibilityStore(hiding: ["潮風の町"])
+        s.visibility = vis
+        let ready = await readingsAreIn(s)
+        XCTAssertTrue(ready)
+        XCTAssertEqual(s.folderMatches("しおかぜ").count, 0, "hidden")
+        XCTAssertEqual(s.levelItems(path: "", query: "しおかぜ", sort: .title).count, 0)
+        XCTAssertEqual(s.levelItems(path: "", sort: .title).map(\.path), ["灯台"])
+        vis.showAll = true
+        XCTAssertEqual(s.folderMatches("しおかぜ").map(\.path), ["潮風の町"])
+        XCTAssertEqual(s.levelItems(path: "", query: "しおかぜ", sort: .title).map(\.path), ["潮風の町"])
+
+        let offline = await loadedOfflineStore(nodes)
+        offline.offline?.testPut(leafRec("灯台"))
+        let readyOffline = await readingsAreIn(offline)
+        XCTAssertTrue(readyOffline)
+        XCTAssertEqual(offline.folderMatches("しおかぜ").count, 0, "not on the device")
+        XCTAssertEqual(offline.folderMatches("とうだい").map(\.path), ["灯台"])
+        offline.offline?.testPut(leafRec("潮風の町/1"))
+        XCTAssertEqual(offline.folderMatches("しおかぜ").map(\.path), ["潮風の町"])
+    }
+
+    /// An order by arrival over `added` (path of a book → its time).
+    private func order(_ s: LibraryStore, byArrival added: [String: Int]) async -> ArrivalDates {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("works-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let works = KeptWorks(scopeProvider: { "order" }, root: root)
+        await works.keep(WorksListing(works: added.map { path, time in
+            .init(id: path, title: path, books: [.init(path: path, label: path, pages: 1, added: time)])
+        }), tag: nil)
+        let vis = visibilityStore(hiding: [])
+        let arrivals = ArrivalDates(apiProvider: { nil }, works: works, isWanted: { true },
+                                    isListed: { _ in true }, showAll: vis.$showAll)
+        s.arrivals = arrivals
+        return arrivals
+    }
+
+    private func positions(_ ts: [String: Int]) -> ServerPathMap<ReadingProgressStore.Entry> {
+        var map: ServerPathMap<ReadingProgressStore.Entry> = [:]
+        for (path, ts) in ts { map[path] = .init(page: 1, total: 3, ts: ts) }
+        return map
+    }
+
+    func testSelfTileStaysLastInEveryOrder() async {
+        // Loose pages at the top, and a folder with pages and a subfolder.
+        let page: [String: Any] = ["name": "p.jpg", "type": "image"]
+        let s = await loadedOnlineStore([page, shelf("わに", [page, leaf("1")]), leaf("あめ"),
+                                         shelf("棚", [shelf("二", [page, leaf("1")]), shelf("一", [leaf("1")])])])
+        let ready = await readingsAreIn(s, "棚", "たな")
+        XCTAssertTrue(ready)
+        _ = await order(s, byArrival: ["わに/1": 9, "あめ": 5, "棚/一/1": 1])
+        let read = positions(["わに/1": 100, "あめ": 300])
+        for (sort, folders) in [(BrowseSort.title, ["あめ", "棚", "わに"]),
+                                (.added, ["わに", "あめ", "棚"]), (.read, ["あめ", "わに", "棚"])] {
+            let items = s.levelItems(path: "", sort: sort, positions: read)
+            XCTAssertEqual(items.map(\.path), folders + [""], "\(sort)")
+            XCTAssertEqual(items.last?.kind, .selfTile)
+            let below = s.levelItems(path: "棚", sort: sort, positions: read)
+            XCTAssertEqual(below.map(\.kind), [.folder, .folder, .selfTile], "\(sort)")
+            XCTAssertEqual(below.last?.path, "棚/二")
+        }
+    }
+
+    /// Volumes stay in the order they are read, whatever is chosen.
+    func testVolumeLevelsKeepTheServerOrder() async {
+        let s = await loadedOnlineStore([shelf("作品", [leaf("第二話"), leaf("第十話")]),
+                                         leaf("第二話"), leaf("第十話")])
+        let ready = await readingsAreIn(s, "作品", "さくひん")
+        XCTAssertTrue(ready)
+        _ = await order(s, byArrival: ["作品/第二話": 1, "作品/第十話": 2, "第十話": 3, "第二話": 1])
+        let read = positions(["作品/第二話": 1, "作品/第十話": 2])
+        for sort in BrowseSort.allCases {
+            XCTAssertEqual(s.levelItems(path: "作品", sort: sort, positions: read).map(\.path),
+                           ["作品/第二話", "作品/第十話"], "\(sort)")
+        }
+        // At the top the same names are works like any other.
+        XCTAssertEqual(s.levelItems(path: "", sort: .added).map(\.path), ["第十話", "作品", "第二話"])
+    }
+
+    /// だい is in the reading of every 第N巻: those must not use up the
+    /// limit before the names that have it as written.
+    func testReadingMatchesLeaveRoomForWrittenOnes() async {
+        let s = await loadedOnlineStore([shelf("棚", (1...5).map { leaf("第\($0)巻") }),
+                                         leaf("だいすき"), leaf("灯台"), leaf("まだいる")])
+        let ready = await readingsAreIn(s, "第1巻", "だい")
+        XCTAssertTrue(ready)
+        func found(_ typed: String, _ limit: Int) -> [String] {
+            s.folderMatches(typed, limit: limit).map(\.path)
+        }
+        XCTAssertEqual(found("だい", 1), ["だいすき"])
+        XCTAssertEqual(found("だい", 2), ["だいすき", "まだいる"])
+        // What is left goes to the readings, and all is in tree order.
+        XCTAssertEqual(found("だい", 4), ["棚/第1巻", "棚/第2巻", "だいすき", "まだいる"])
+        XCTAssertEqual(found("だい", 100), (1...5).map { "棚/第\($0)巻" } + ["だいすき", "灯台", "まだいる"])
+    }
+
+    /// A level is put in order when something its order depends on is new,
+    /// not every time it is drawn.
+    func testLevelsAreOrderedOnlyWhenSomethingIsNew() async {
+        let nodes = [leaf("わに"), leaf("潮風の町"), leaf("あめ")]
+        let s = await loadedOnlineStore(nodes)
+        let vis = visibilityStore(hiding: [])
+        s.visibility = vis
+        let ready = await readingsAreIn(s)
+        XCTAssertTrue(ready)
+        func level(_ sort: BrowseSort, _ read: [String: Int] = [:], _ query: String = "") -> [String] {
+            s.levelItems(path: "", query: query, sort: sort, positions: positions(read)).map(\.path)
+        }
+        XCTAssertEqual(level(.title), ["あめ", "潮風の町", "わに"])
+        let count = s.orders.count
+        // The poll that finds nothing new, a page saved, a filter typed.
+        StubURLProtocol.handler = { _ in .init(status: 304, body: Data()) }
+        await s.load()
+        XCTAssertEqual(level(.title), ["あめ", "潮風の町", "わに"])
+        XCTAssertEqual(level(.title, ["わに": 5]), ["あめ", "潮風の町", "わに"])
+        XCTAssertEqual(level(.title, [:], "しおかぜ"), ["潮風の町"])
+        XCTAssertEqual(s.orders.count, count)
+
+        XCTAssertEqual(level(.read, ["わに": 5]), ["わに", "あめ", "潮風の町"])
+        XCTAssertEqual(level(.read, ["わに": 5]), ["わに", "あめ", "潮風の町"])
+        XCTAssertEqual(s.orders.count, count + 1)
+        XCTAssertEqual(level(.read, ["わに": 5, "潮風の町": 6]), ["潮風の町", "わに", "あめ"])
+        XCTAssertEqual(s.orders.count, count + 2)
+
+        XCTAssertEqual(level(.title), ["あめ", "潮風の町", "わに"])
+        vis.testApply(owner: "o", revision: 2, roots: ["潮風の町"])
+        XCTAssertEqual(level(.title), ["あめ", "わに"])
+        XCTAssertEqual(s.orders.count, count + 4)
+    }
+
+    /// The readings of the last run are in place from the first screen on;
+    /// where there are none, the server's order stays until they are made.
+    func testTitlesAreInOrderFromTheStart() async {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("readings-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let files = ScopedFiles(root: root)
+        var nodes = [leaf("わに"), leaf("潮風の町"), leaf("あめ")]
+        StubURLProtocol.handler = { _ in
+            StubURLProtocol.json(["kind": "tree", "nodes": nodes, "generation": 1])
+        }
+        /// The next run of the app; its readings are made when `gate` opens.
+        func launch(_ scope: String, _ gate: AsyncGate) -> LibraryStore {
+            LibraryStore(api: api(), titles: TitleReadings(files: files, scope: scope) { names in
+                await gate.wait()
+                return TitleIndex(names)
+            })
+        }
+        func level(_ s: LibraryStore) -> [String] {
+            s.levelItems(path: "", sort: .title).map(\.path)
+        }
+        let server = ["わに", "潮風の町", "あめ"], read = ["あめ", "潮風の町", "わに"]
+
+        let gate = AsyncGate(), first = launch("a", gate)
+        await first.load()
+        XCTAssertEqual(level(first), server)
+        XCTAssertEqual(first.levelItems(path: "", sort: .read, positions: positions(["潮風の町": 1]))
+            .map(\.path), ["潮風の町", "わに", "あめ"])
+        await settle()
+        XCTAssertEqual(level(first), server)
+        gate.resume()
+        let isInOrder = await eventually { level(first) == read }
+        XCTAssertTrue(isInOrder)
+        let isKept = await eventually { files.read(TitleIndex.self, from: "readings.json", scope: "a") != nil }
+        XCTAssertTrue(isKept)
+
+        // From the kept tree, before anything was asked or made.
+        let held = AsyncGate(), second = launch("a", held)
+        XCTAssertEqual(level(second), read)
+        XCTAssertEqual(second.folderMatches("しおかぜ").map(\.path), ["潮風の町"])
+        // A new name waits after the others until it was read.
+        nodes = [leaf("わに"), leaf("海"), leaf("潮風の町"), leaf("あめ")]
+        await second.load()
+        XCTAssertEqual(level(second), read + ["海"])
+        held.resume()
+        let hasNew = await eventually { level(second) == ["あめ", "海", "潮風の町", "わに"] }
+        XCTAssertTrue(hasNew)
+
+        XCTAssertEqual(level(launch("b", AsyncGate())), ["わに", "海", "潮風の町", "あめ"],
+                       "another account has its own")
     }
 
     // MARK: - Hierarchy helpers

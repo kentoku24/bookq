@@ -43,7 +43,7 @@ mkdir -p "$RESULTS"
 # xcodebuild refuses to reuse an existing -resultBundlePath, and the
 # results dir survives between local runs — clean last run's bundles.
 rm -rf "$RESULTS/build.xcresult" "$RESULTS/tests.xcresult" \
-  "$RESULTS"/tests.attempt*.log
+  "$RESULTS"/tests.attempt*.log "$RESULTS"/tests.attempt*.xcresult
 
 # Warm the Xcode build service in the background: the first real
 # xcodebuild invocation otherwise sits silent for minutes before printing
@@ -445,16 +445,25 @@ fi
 # retry to excuse — and a genuinely broken launch fails its retry too.
 # It is the same transport class as the "Failed to get background
 # assertion" entry ai/ios-reading-ux-rewrite carries.
-# (Idea from ai/ios-reading-ux-rewrite 09bade0b.) The console patterns
-# are meant for xcodebuild's runner-level messages; "timed out waiting"
-# and "encountered an error" there are broad enough that a test failure
-# printing them would still be retried — narrowing them changes which
-# runs retry and is left to its own change.
+# (Idea from ai/ios-reading-ux-rewrite 09bade0b.)
+#
+# The console patterns are for what xcodebuild says about the session as a
+# whole. The console also has the failure message and the steps of each
+# test and what the app logs and prints ("[bookq] …"); lines of those
+# shapes are left out, or one test would speak for the others (from
+# claude/ci-macos-requeue a646e3f1). The bare word "CoreSimulator" is no
+# signature: it is in the path of every simulator runtime, which a harmless
+# objc warning prints on every run — so every failure was retried, and the
+# second pass ran into the job's time limit. test_ios_ui_test.sh pins all
+# this.
 BUNDLE="$RESULTS/tests.xcresult"
 
 infra_failure() {
   local log="$1"
-  grep -qE "Failed to clone device|CoreSimulator|remained in Creating|Failed to install|Lost connection|timed out waiting|test runner crashed|encountered an error|died unexpectedly" "$log" && return 0
+  # Not a pipe: grep -q stops at the first match, and pipefail would turn the
+  # SIGPIPE of the other grep into "no match".
+  grep -qE "Failed to clone device|com\.apple\.CoreSimulator\.SimError|[Dd]omain[=:] ?com\.apple\.CoreSimulator\.|CoreSimulatorService (connection|was )|remained in Creating|Failed to install|Lost connection|timed out waiting|test runner crashed|encountered an error|died unexpectedly" \
+    <(grep -avE ": error: -\[|^(✘|↳) |^ +t = +[0-9.nan]+s |Bookq[^ ]*\[[0-9]+:[0-9]+\] |\[bookq\] " "$log") && return 0
   [ -d "$BUNDLE" ] || return 1
   xcrun xcresulttool get test-results tests --path "$BUNDLE" 2>/dev/null | python3 -c '
 import json, re, sys
@@ -494,9 +503,9 @@ for attempt in 1 2; do
   fi
   [ "$attempt" -eq 1 ] || break
   echo "== infra error on attempt $attempt — retrying once"
-  # xcodebuild refuses to reuse an existing -resultBundlePath; the
-  # attempt-1 bundle holds only the infra failure, so drop it.
-  rm -rf "$BUNDLE"
+  # xcodebuild refuses to reuse an existing -resultBundlePath. What this
+  # attempt recorded stays beside it: a retried failure is looked into there.
+  [ ! -d "$BUNDLE" ] || mv "$BUNDLE" "$RESULTS/tests.attempt${attempt}.xcresult"
   sleep 10
 done
 exit 1

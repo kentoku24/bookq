@@ -9,6 +9,10 @@ import SwiftUI
 /// Lifecycle: idle → connecting → waiting(leader)/pending(follower) →
 /// paired (phase from STATE drives the reader) → ended. RESUME rebinds a
 /// member within the server's 300s window; nothing is ever replayed.
+///
+/// The line and the pair are two things. Losing the line (`hangUp`) keeps
+/// the seat, the last STATE and the page; they go (`clearPair`) only when
+/// the pair is over or another one begins.
 protocol PairTransporting: Actor {
     func connect(url: URL, token: String?) -> AsyncStream<PairSocket.Event>
     /// Pre-encoded JSON text — wire frames are regular JSON (canonical
@@ -67,6 +71,9 @@ final class PairStore: ObservableObject {
         var role: String        // "leader" | "follower"
         var resumeToken: String
         var trust: String?      // member | guest — immutable after admission
+        /// In the saved copy only: when the line was lost, or the app left
+        /// the screen. nil: it was in use when last saved.
+        var lostAt: TimeInterval?
     }
 
     var paired: Bool {
@@ -76,6 +83,85 @@ final class PairStore: ObservableObject {
     var role: PairRole? { member.flatMap { PairRole(rawValue: $0.role) } }
     var phase: PairPhase? { lastState?.phase }
     var bound: Bool { member != nil && status != .idle && status != .connecting }
+    /// The pair stands, but this device has no line to the server.
+    var isReconnecting: Bool { member != nil && status == .connecting }
+    /// The line stands and has said where the pair is. Between RESUME and
+    /// the STATE after it, what is known is still from the old line.
+    var isLive: Bool { bound && isCurrent }
+    /// A work has been opened in this pair.
+    var hasBook: Bool { (lastState?.manifestVersion ?? 0) > 0 }
+    /// This device decides which work both read — also while it reconnects.
+    var leadsBook: Bool {
+        role == .leader && (paired || (isReconnecting && phase != .waiting))
+    }
+    /// There is a seat to give up: in use, or saved by an earlier launch.
+    var hasSeat: Bool { member != nil || credStore != nil }
+
+    // MARK: - The shared reader on this device
+
+    /// Where the book stood when the user closed its reader; nil while the
+    /// reader may show.
+    @Published private(set) var closedMark: PairBookMark?
+    /// Set by the presentation: a solo reader covers the shared one.
+    @Published var soloReaderIsUp = false {
+        didSet { noteReader() }
+    }
+    /// Follower only: the shared reader was on screen when the pair was last
+    /// whole. Only then does a cut turn it black; whoever had their own book
+    /// or the shelf comes back to the shelf.
+    @Published private var readerWasUp = false
+    /// The folder of the chapter both are in — kept while the leader looks
+    /// for another work, when there is no page to show.
+    @Published private(set) var sharedFolder: String?
+    /// The leader went to look for another work, and has closed the reader for
+    /// that. The server forgets it when the app goes to the background, so it
+    /// is said again on the way back.
+    @Published private(set) var isBrowsing = false
+    /// The server has to be told again, by `sayBrowsing`.
+    private var browsingIsForgotten = false
+    /// The leader's way back to the reader, until the server has answered:
+    /// what it says of browsing before that is out of date.
+    private var reopening: UUID?
+    /// The last OPEN_WORK, until it is known what became of it, and whether
+    /// the server has begun to load the work.
+    private var pick: (requestId: String, isLoading: Bool)?
+
+    /// The shared reader wants the screen. For the follower it waits while
+    /// the pair is cut, unless it was there already.
+    var readerIsOpen: Bool {
+        readerIsWanted && (role != .follower || isWhole || readerWasUp)
+    }
+
+    /// A leader looking for the next work needs the shelf.
+    private var readerIsWanted: Bool {
+        closedMark == nil && PairReaderGate.presents(phase)
+            && !(role == .leader && phase == .selecting && hasBook)
+    }
+
+    /// To the follower: its own line stands, and the leader is there.
+    private var isWhole: Bool { isLive && leaderIsHere }
+
+    /// The follower sees nothing while the pair is cut.
+    var isBlackedOut: Bool {
+        role == .follower && readerIsOpen && !soloReaderIsUp && !isWhole
+    }
+
+    /// To be called whenever `readerIsWanted` or `soloReaderIsUp` may have
+    /// changed.
+    private func noteReader() {
+        let isUp = role == .follower && readerIsWanted && !soloReaderIsUp
+        if readerWasUp != isUp, isWhole || !isUp { readerWasUp = isUp }
+    }
+
+    var leaderIsHere: Bool {
+        presence.values.first { $0.role == .leader }?.status == "active"
+    }
+
+    /// Whether the book can be moved from here. `mayMove` is the app's say:
+    /// not while this device does not show the page.
+    var canMove: Bool {
+        isLive && phase == .reading && !isBlackedOut && mayMove?() != false
+    }
 
     /// Peer display info (the other member in presence).
     var peer: PairPresenceEntry? {
@@ -99,6 +185,16 @@ final class PairStore: ObservableObject {
     var openWorkResolver: ((String, Bool) async -> PairPageRef?)?
     /// Folder a hidden-root check must veto before it reaches the wire.
     var visibilityBlocks: ((String) -> Bool)?
+    var mayMove: (() -> Bool)?
+    /// The first STATE after an entry or a RESUME has arrived.
+    var onLive: (() -> Void)?
+    /// The pair is over, and not because this device left it. `wasLive` is
+    /// false for a pair of an earlier launch that could not be taken up.
+    var onEnded: ((_ reason: String, _ wasLive: Bool) -> Void)?
+    /// This device left the pair, or put it aside.
+    var onLeft: (() -> Void)?
+    /// The server refused the sign-in; the next try needs a fresh one.
+    var renewToken: (() async -> Void)?
     /// Leader bootstrap: which work to share when paired with no manifest.
     var bootstrapWork: (() async -> (folder: String, page: PairPageRef)?)?
 
@@ -106,14 +202,17 @@ final class PairStore: ObservableObject {
     private var eventTask: Task<Void, Never>?
     private var linkGen = 0
     private var pending: [String: CheckedContinuation<Void, Error>] = [:]
-    private var ridSeq = 0
 
-    // protocol mirrors (pairClient.js _seen/_applied/_readyFor/_deferredState)
+    /// The last frame handed to the line. The next one waits for it, so
+    /// frames go out in the order they were asked for.
+    private var lastSend: Task<Void, Never>?
+    @Published private var isCurrent = false
+
+    // protocol mirrors (pairClient.js _seen/_applied/_readyFor)
     private var seen = (epoch: -1, rev: -1)
     private var applied = (epoch: -1, rev: -1)
     private var seenMv = 0
     private var readyFor: String?
-    private var deferredState: [String: Any]?
     private var manifestMV: Int?
     private var manifestEpoch: Int?
     private var chunks: (key: String, digest: String, count: Int,
@@ -122,53 +221,118 @@ final class PairStore: ObservableObject {
     private var appliedPending: [Int: String] = [:]   // revision -> requestId
 
     // reconnect machine
-    private var offlineSince: Date?
+    private var offlineSince: TimeInterval?
     private var retryCount = 0
     private var retryTask: Task<Void, Never>?
+    private var windowTask: Task<Void, Never>?
+    /// Follower only: since when the leader has been away.
+    private var leaderAwaySince: TimeInterval?
+    /// The server numbers every STATE, and makes one for each coming and
+    /// going. A leader who came back and left again while this device had no
+    /// line made two, on top of the two this device makes by losing its line
+    /// and taking it up again. Three mean something else went unheard, such
+    /// as this device's own last word before it slept.
+    private static let statesOfAReturn = 4
+    private var leaderTask: Task<Void, Never>?
+    private var entryTask: Task<Void, Never>?
     private var livenessTask: Task<Void, Never>?
-    private var lastRx = Date.distantPast
+    private var lastRx = -TimeInterval.infinity
+    /// 4 missed server PINGs — a black-holed path.
+    private static let quietLimit: TimeInterval = 20
     private var attemptingResume = false
     private var entryType: String?
     private var entryPayload: [String: Any] = [:]
     private let resumeWindow: TimeInterval
     private var bootstrapTried = false
+    private var pickSeq = 0
     private var suspended = false
+    private var inBackground = false
+    /// `leave()` came before the entry's ACK: the server cannot take a LEAVE
+    /// from a member it has not bound yet, so it follows the ACK.
+    private var leavesOnceBound = false
+
+    private let clock: PairClock
+    /// 0..<1, spreads the retries.
+    private let random: () -> Double
 
     private let persistKey: () -> String
+    /// The key the seat in hand was saved under. A sign-out or a server
+    /// switch changes `persistKey` before the pair hears of it.
+    private var seatKey: String?
     private var credStore: Member? {
         get {
-            guard let data = UserDefaults.standard.data(forKey: persistKey()),
+            guard let data = UserDefaults.standard.data(forKey: savedMemberKey),
                   let m = try? JSONDecoder().decode(Member.self, from: data)
             else { return nil }
+            // The server has let that one go.
+            if let lostAt = m.lostAt, isOver(lostAt) { return nil }
             return m
         }
         set {
-            let key = persistKey()
+            let key = savedMemberKey
             if let n = newValue, let d = try? JSONEncoder().encode(n) {
+                seatKey = key
                 UserDefaults.standard.set(d, forKey: key)
             } else {
                 UserDefaults.standard.removeObject(forKey: key)
             }
         }
     }
+    /// Saves the seat, with the time its 300 s count from should the app
+    /// not come back to it.
+    private func saveSeat() {
+        guard var seat = member else { return }
+        seat.lostAt = offlineSince ?? (inBackground ? clock.now() : nil)
+        credStore = seat
+    }
+    /// The UserDefaults key the seat is kept under.
+    var savedMemberKey: String { seatKey ?? persistKey() }
+
+    /// Where a seat is saved for one account on one server ("host|email").
+    nonisolated static func storageKey(scope: String) -> String {
+        "bookq.pairSync.v2.\(scope)"
+    }
 
     init(url: @escaping () -> URL?, token: @escaping () -> String?,
          transportFactory: @escaping () -> PairTransporting = { PairSocket() },
-         persistKey: @escaping () -> String = { "bookq.pairSync.v1" },
-         resumeWindow: TimeInterval = 300) {
+         persistKey: @escaping () -> String = { PairStore.storageKey(scope: "anon|anon") },
+         resumeWindow: TimeInterval = 300,
+         clock: PairClock = .live,
+         random: @escaping () -> Double = { .random(in: 0..<1) }) {
         self.urlProvider = url
         self.tokenProvider = token
         self.transportFactory = transportFactory
         self.persistKey = persistKey
         self.resumeWindow = resumeWindow
+        self.clock = clock
+        self.random = random
     }
 
     // MARK: - Entry ops
 
-    /// Silent boot resume (web boot()): adopt persisted creds if any.
+    /// `bootResume` was asked for in the background.
+    private var bootResumeWaits = false
+
+    /// Silent boot resume (web boot()): adopt persisted creds if any. Asked
+    /// for whenever the server may be in reach — launch, sign-in, back
+    /// online — and done once.
     func bootResume() {
-        guard status == .idle, credStore != nil else { return }
-        Task { _ = try? await resume() }
+        // Nobody reads in the background.
+        bootResumeWaits = inBackground
+        guard !inBackground, status == .idle, member == nil else { return }
+        guard var seat = credStore else {
+            credStore = nil
+            return
+        }
+        let now = clock.now()
+        offlineSince = min(seat.lostAt ?? now, now)
+        seat.lostAt = nil
+        seatKey = savedMemberKey
+        member = seat
+        saveSeat()
+        status = .connecting
+        armWindow()
+        takeLineUp()
     }
 
     func create() async throws {
@@ -191,14 +355,21 @@ final class PairStore: ObservableObject {
     }
 
     func resume() async throws {
-        guard let creds = member ?? credStore else {
+        guard var creds = member ?? credStore else {
             finishEnded(reason: "credentials_lost"); return
         }
-        if offlineSince == nil { offlineSince = Date() }
-        try await entry(.resume, type: "RESUME",
-                            payload: ["memberId": creds.memberId,
-                                      "resumeToken": creds.resumeToken],
-                            sessionId: creds.sessionId, memberOverride: creds)
+        creds.lostAt = nil
+        if offlineSince == nil {
+            offlineSince = clock.now()
+            armWindow()
+        }
+        if seatKey == nil { seatKey = persistKey() }
+        try await entry(.resume, type: "RESUME", payload: Self.resumePayload(creds),
+                        sessionId: creds.sessionId, memberOverride: creds)
+    }
+
+    static func resumePayload(_ seat: Member) -> [String: Any] {
+        withLifecycleFeature(["memberId": seat.memberId, "resumeToken": seat.resumeToken])
     }
 
     private enum EntryMode { case create, join, match, resume }
@@ -206,23 +377,20 @@ final class PairStore: ObservableObject {
     private func entry(_ mode: EntryMode, type: String,
                        payload: [String: Any], sessionId: String?,
                        memberOverride: Member? = nil) async throws {
-        // Leave politely first, then reset (web _leaveBound + _teardownLink).
-        if bound { _ = try? await sendRequest("LEAVE", payload: [:]) }
-        // The resume window must survive the entry teardown — teardown()
-        // clears offlineSince/retryCount, which the reconnect machine owns.
-        let priorOffline = offlineSince
-        let priorRetry = retryCount
-        let priorSuspended = suspended
-        teardown()
-        offlineSince = priorOffline
-        retryCount = priorRetry
-        suspended = priorSuspended
+        if mode != .resume {
+            // Leave politely first, then reset (web _leaveBound + _teardownLink).
+            if bound { _ = try? await sendRequest("LEAVE", payload: [:]) }
+            else if isReconnecting { leave() }
+            clearPair()
+        }
+        hangUp()
         attemptingResume = (mode == .resume)
         if let mo = memberOverride { member = mo }
         entryType = type
-        entryPayload = withLifecycleFeature(payload)
+        entryPayload = Self.withLifecycleFeature(payload)
         status = .connecting
         openSocket()
+        guard transport != nil else { throw PairError.disconnected }
         // The entry request is sent from onHello; ACK/REJECT resolves it.
         try await withCheckedThrowingContinuation { cont in
             entryCont = cont
@@ -234,7 +402,7 @@ final class PairStore: ObservableObject {
     private var relayEpoch: String?
     private var memberEpochSeen = false
 
-    private func withLifecycleFeature(_ payload: [String: Any]) -> [String: Any] {
+    private static func withLifecycleFeature(_ payload: [String: Any]) -> [String: Any] {
         var out = payload
         var features = payload["features"] as? [String] ?? []
         if !features.contains("pair-lifecycle-v1") {
@@ -244,17 +412,13 @@ final class PairStore: ObservableObject {
         return out
     }
 
+    /// An entry that is not answered within 10 s has no line.
     private func armEntryTimeout() {
-        let budget: TimeInterval = 10
-        Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(budget * 1_000_000_000))
-            guard let self, !Task.isCancelled else { return }
-            await MainActor.run { [weak self] in
-                guard let self, let c = self.entryCont else { return }
-                self.entryCont = nil
-                self.linkDead()
-                c.resume(throwing: PairError.disconnected)
-            }
+        entryTask?.cancel()
+        entryTask = Task { [weak self, clock, gen = linkGen] in
+            guard (try? await clock.sleep(10)) != nil else { return }
+            guard let self, gen == self.linkGen, self.status == .connecting else { return }
+            self.linkDead()
         }
     }
 
@@ -286,96 +450,182 @@ final class PairStore: ObservableObject {
         case .open:
             break
         case .frame(let text):
-            lastRx = Date(); armLiveness()
+            lastRx = clock.now(); armLiveness()
             guard let data = text.data(using: .utf8),
                   let f = (try? JSONSerialization.jsonObject(with: data))
                           as? [String: Any]
             else { return }   // undecodable — drop, link stays up
             dispatch(f)
-        case .closed, .failed:
+        case .closed(let code, _):
+            if code == PairSocket.signInExpired { Task { await renewToken?() } }
+            linkDead()
+        case .failed:
             linkDead()
         }
     }
 
     private func armLiveness() {
         livenessTask?.cancel()
-        livenessTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 20_000_000_000)
-            guard let self, !Task.isCancelled else { return }
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                // 4 missed server PINGs — treat as a black-holed path.
-                if Date().timeIntervalSince(self.lastRx) >= 20 {
-                    self.linkDead()
-                }
-            }
+        livenessTask = Task { [weak self, clock] in
+            guard (try? await clock.sleep(Self.quietLimit)) != nil, let self else { return }
+            if self.isQuiet { self.linkDead() }
         }
     }
 
+    private var isQuiet: Bool { clock.now() - lastRx >= Self.quietLimit }
+
+    /// The line is gone. The seat is kept for `resumeWindow`, and so is what
+    /// is on screen; only the line is made anew.
     private func linkDead() {
-        // Reject all in-flight requests; nothing is replayed (§3.5).
-        let pend = pending; pending.removeAll()
-        for (_, c) in pend { c.resume(throwing: PairError.disconnected) }
-        if let c = entryCont {
-            entryCont = nil
-            c.resume(throwing: PairError.disconnected)
-        }
-        if member != nil {
-            if offlineSince == nil { offlineSince = Date() }
-            status = .connecting
-            scheduleRetry()
-        } else {
+        // A stopped process hears of a loss when it wakes up, long after it
+        // happened: the last frame is the last time the line was good.
+        lineLost(at: inBackground && isQuiet ? lastRx : clock.now())
+        scheduleRetry()
+    }
+
+    private func lineLost(at time: TimeInterval) {
+        hangUp()
+        guard member != nil else {
             status = .idle
+            return
         }
+        if offlineSince == nil {
+            offlineSince = time
+            armWindow()
+            saveSeat()
+        }
+        status = .connecting
+    }
+
+    /// What is left of the 300 s that began at `start`.
+    private func left(since start: TimeInterval) -> TimeInterval {
+        start + resumeWindow - clock.now()
+    }
+
+    /// A millisecond of grace: the sum of two times is not exact.
+    private func isOver(_ start: TimeInterval) -> Bool { left(since: start) <= 0.001 }
+
+    /// Does `end` when the 300 s that began at `start` are over. A sleep
+    /// stands still with the device: who comes back on screen asks again.
+    private func whenOver(_ start: TimeInterval,
+                          _ end: @escaping @MainActor (PairStore) -> Void) -> Task<Void, Never> {
+        Task { [weak self, clock] in
+            while let left = self?.left(since: start), left > 0.001 {
+                guard (try? await clock.sleep(left)) != nil else { return }
+            }
+            guard !Task.isCancelled, let self else { return }
+            end(self)
+        }
+    }
+
+    /// Ends the pair when the server lets the seat go, whatever the retries
+    /// are doing then.
+    private func armWindow() {
+        windowTask?.cancel()
+        guard let offlineSince else { return }
+        windowTask = whenOver(offlineSince) { $0.finishEnded(reason: "resume_expired") }
+    }
+
+    /// A leader on the web or on Android who only leaves the screen keeps
+    /// the line, and so the seat: the server would never end that pair. The
+    /// follower gives it up after the same 300 s, whatever is on its screen
+    /// — as the server does when a leader's line is gone.
+    private func watchLeader() {
+        leaderTask?.cancel(); leaderTask = nil
+        // Without a line there is no telling; the next STATE says.
+        guard isLive else { return }
+        guard role == .follower, paired, !leaderIsHere else {
+            leaderAwaySince = nil
+            return
+        }
+        let since = leaderAwaySince ?? clock.now()
+        leaderAwaySince = since
+        if isOver(since) {
+            giveLeaderUp()
+        } else {
+            leaderTask = whenOver(since) { $0.giveLeaderUp() }
+        }
+    }
+
+    private func giveLeaderUp() {
+        giveSeatBack()
+        finishEnded(reason: "resume_expired")
     }
 
     private func scheduleRetry() {
-        retryTask?.cancel()
-        let base = [0.5, 1.0, 2.0, 5.0][min(retryCount, 3)]
-        let jitter = Double.random(in: 0..<0.5)
+        retryTask?.cancel(); retryTask = nil
+        // Nobody reads in the background; `comeBack` takes the line up again.
+        guard member != nil, !inBackground else { return }
+        let pause = [0.5, 1.0, 2.0, 5.0][min(retryCount, 3)] + random() * 0.5
         retryCount += 1
-        // Beyond the resume window the session is gone — stop trying.
-        if let off = offlineSince,
-           Date().timeIntervalSince(off) + base + jitter > resumeWindow {
-            finishEnded(reason: "resume_expired")
-            return
-        }
-        retryTask = Task { [weak self] in
-            try? await Task.sleep(
-                nanoseconds: UInt64((base + jitter) * 1_000_000_000))
-            guard let self, !Task.isCancelled else { return }
-            await MainActor.run { [weak self] in
-                guard let self, self.member != nil else { return }
-                Task { try? await self.resume() }
-            }
+        let due = clock.now() + pause
+        retryTask = Task { [weak self, clock] in
+            guard (try? await clock.sleep(max(due - clock.now(), 0))) != nil,
+                  let self else { return }
+            self.takeLineUp()
         }
     }
 
-    private func teardown() {
+    /// In a task of its own: `entry` cancels the retry that got here.
+    private func takeLineUp() {
+        Task {
+            // The seat may have run out in this very moment.
+            guard member != nil else { return }
+            try? await resume()
+        }
+    }
+
+    /// Lets go of the line. Whoever waits for an answer gets none; nothing
+    /// is replayed (§3.5).
+    private func hangUp() {
+        linkGen += 1
+        isCurrent = false
         eventTask?.cancel(); eventTask = nil
+        entryTask?.cancel(); entryTask = nil
         livenessTask?.cancel(); livenessTask = nil
         retryTask?.cancel(); retryTask = nil
+        leaderTask?.cancel(); leaderTask = nil
         let t = transport; transport = nil
         if let t { Task { await t.closeSocket() } }
+        lastSend = nil
         for (_, c) in pending { c.resume(throwing: PairError.disconnected) }
         pending.removeAll()
-        // A superseding entry/teardown must release the in-flight entry
-        // waiter — nilling it leaks the awaiting create()/join() forever.
+        // A superseding entry must release the in-flight entry waiter —
+        // nilling it leaks the awaiting create()/join() forever.
         entryCont?.resume(throwing: PairError.disconnected)
         entryCont = nil
-        member = nil; code = nil; joinRequest = nil
+        joinRequest = nil
+        relayEpoch = nil
+        readyFor = nil; chunks = nil
+        appliedPending = [:]
+        attemptingResume = false
+        leavesOnceBound = false
+        reopening = nil
+        // Whether it got there or not, the next line knows.
+        pick?.isLoading = true
+    }
+
+    /// Forgets the pair: it is over, or another one begins.
+    private func clearPair() {
+        windowTask?.cancel(); windowTask = nil
+        member = nil; code = nil
+        seatKey = nil
         guestToken = nil; invite = nil
-        memberEpoch = 0; relayEpoch = nil; memberEpochSeen = false
+        memberEpoch = 0; memberEpochSeen = false
         lastState = nil; manifest = nil; projection = nil
         presence = [:]
         seen = (-1, -1); applied = (-1, -1); seenMv = 0
-        readyFor = nil; deferredState = nil
-        manifestMV = nil; manifestEpoch = nil; chunks = nil
-        appliedPending = [:]
+        manifestMV = nil; manifestEpoch = nil
         offlineSince = nil; retryCount = 0
+        leaderAwaySince = nil
         bootstrapTried = false
-        suspended = false
-        attemptingResume = false
+        suspended = inBackground
+        sharedFolder = nil
+        closedMark = nil
+        isBrowsing = false
+        browsingIsForgotten = false
+        pick = nil
+        readerWasUp = false
     }
 
     // MARK: - Frame dispatch (inbound)
@@ -412,6 +662,8 @@ final class PairStore: ObservableObject {
             finishEnded(reason: reason == "shutdown" ? "session_lost" : reason)
         case "ERROR":
             errorText = f["code"] as? String ?? "error"
+            // About the work that was loading, if one was.
+            if pick?.isLoading == true { pickFailed() }
         case "SIGNAL", "UI_SYNC", "TRANSPORT_STATE":
             break   // webrtc-dc / mirrored-browse not implemented
         default: break
@@ -431,12 +683,13 @@ final class PairStore: ObservableObject {
 
     /// requestId + pre-encoded frame text — Sendable so it can cross
     /// into the send Task without dragging `[String: Any]` along.
-    private struct OutRequest: Sendable {
+    struct OutRequest: Sendable {
         var requestId: String
         var text: String
     }
 
-    private func rid() -> String {
+    private static var ridSeq = 0
+    private static func rid() -> String {
         ridSeq += 1
         return "r\(ridSeq)\(Int.random(in: 0..<2176782336).radix36)"
     }
@@ -444,14 +697,20 @@ final class PairStore: ObservableObject {
     private func envelope(type: String, payload: [String: Any],
                           sessionId: String? = nil,
                           workEpoch: Int? = nil, baseRevision: Int? = nil) -> OutRequest {
+        Self.wireRequest(type, payload: withRelayEpoch(type: type, payload: payload),
+                         sessionId: sessionId ?? member?.sessionId,
+                         workEpoch: workEpoch ?? max(seen.epoch, 0),
+                         baseRevision: baseRevision ?? max(seen.rev, 0))
+    }
+
+    static func wireRequest(_ type: String, payload: [String: Any], sessionId: String?,
+                            workEpoch: Int = 0, baseRevision: Int = 0) -> OutRequest {
         let requestId = rid()
-        let stampedPayload = withRelayEpoch(type: type, payload: payload)
         let f: [String: Any] = [
             "v": 1, "requestId": requestId,
-            "sessionId": sessionId ?? member?.sessionId ?? NSNull(),
-            "workEpoch": workEpoch ?? max(seen.epoch, 0),
-            "baseRevision": baseRevision ?? max(seen.rev, 0),
-            "type": type, "payload": stampedPayload,
+            "sessionId": sessionId ?? NSNull(),
+            "workEpoch": workEpoch, "baseRevision": baseRevision,
+            "type": type, "payload": payload,
         ]
         let d = (try? JSONSerialization.data(withJSONObject: f)) ?? Data()
         return OutRequest(requestId: requestId,
@@ -476,28 +735,29 @@ final class PairStore: ObservableObject {
     func sendRequest(_ type: String, payload: [String: Any],
                      workEpoch: Int? = nil,
                      baseRevision: Int? = nil) async throws {
+        guard transport != nil else { throw PairError.disconnected }
         let req = envelope(type: type, payload: payload,
                            workEpoch: workEpoch, baseRevision: baseRevision)
         try await withCheckedThrowingContinuation { cont in
             pending[req.requestId] = cont
-            Task { [weak self] in
-                do {
-                    try await self?.transport?.send(req.text)
-                } catch {
-                    await MainActor.run { [weak self] in
-                        guard let self else { return }
-                        if let c = self.pending.removeValue(forKey: req.requestId) {
-                            c.resume(throwing: error)
-                        }
-                    }
-                }
+            enqueue(req.text) { [weak self] error in
+                self?.pending.removeValue(forKey: req.requestId)?.resume(throwing: error)
             }
         }
     }
 
+    private func enqueue(_ text: String, failed: ((Error) -> Void)? = nil) {
+        guard let t = transport else { return }
+        lastSend = Task { [before = lastSend] in
+            await before?.value
+            do { try await t.send(text) } catch { failed?(error) }
+        }
+    }
+
     private func onAck(_ f: [String: Any]) {
-        guard let rid = f["requestId"] as? String,
-              let cont = pending.removeValue(forKey: rid) else { return }
+        guard let rid = f["requestId"] as? String else { return }
+        if rid == pick?.requestId { pick?.isLoading = true }
+        guard let cont = pending.removeValue(forKey: rid) else { return }
         let data = f["data"] as? [String: Any] ?? [:]
         bindFromAck(data, requestType: f["request"] as? String)
         cont.resume(returning: ())
@@ -513,12 +773,13 @@ final class PairStore: ObservableObject {
         if let snap = f["snapshot"] as? [String: Any] {
             adoptSnapshot(snap)
         }
+        if let rid, rid == pick?.requestId { pickFailed() }
         if attemptingResume {
             // RESUME rejects: resume_in_use → retry, others → terminal.
             switch reason {
             case "resume_in_use":
                 cont?.resume(throwing: PairError.rejected(reason: reason, snapshot: nil))
-                scheduleRetry()
+                linkDead()
             case "bad_resume":
                 cont?.resume(throwing: PairError.rejected(reason: reason, snapshot: nil))
                 finishEnded(reason: "session_lost")
@@ -533,7 +794,8 @@ final class PairStore: ObservableObject {
         if wasEntry {
             // Dead-end entry (bad code etc.) — don't hold the socket.
             errorText = reason
-            teardown()
+            hangUp()
+            clearPair()
             status = .idle
         }
     }
@@ -547,7 +809,6 @@ final class PairStore: ObservableObject {
         if d["ambiguous"] as? Bool == true { return }
         member = Member(sessionId: sid, memberId: mid, role: role,
                         resumeToken: tok, trust: d["trust"] as? String)
-        credStore = member
         if let c = d["code"] as? String { code = c }
         if let gt = d["guestToken"] as? String { guestToken = gt }
         if let inv = d["invite"] as? [String: Any],
@@ -556,13 +817,25 @@ final class PairStore: ObservableObject {
         }
         readyFor = nil
         retryCount = 0; offlineSince = nil; attemptingResume = false
-        // JOIN binds a *pending* candidate — paired only once the leader's
-        // APPROVE lands and STATE shows both members active.
-        status = (requestType == "JOIN") ? .pending : .paired
-        // The server re-marks a resumed member 'active' — a locally
-        // asserted suspension must be re-sent or the session un-pauses
-        // for a member nobody can see.
-        if requestType == "RESUME", suspended { setActivity("suspended") }
+        windowTask?.cancel(); windowTask = nil
+        entryTask?.cancel(); entryTask = nil
+        saveSeat()
+        if phase == .waiting {
+            // Back in a pair that nobody has joined yet.
+            status = member?.role == "leader" ? .waiting : .pending
+        } else {
+            // JOIN binds a *pending* candidate — paired only once the leader's
+            // APPROVE lands and STATE shows both members active.
+            status = (requestType == "JOIN") ? .pending : .paired
+        }
+        if leavesOnceBound {
+            leave()
+        } else if requestType == "RESUME", suspended {
+            // The server re-marks a resumed member 'active' — a locally
+            // asserted suspension must be re-sent or the session un-pauses
+            // for a member nobody can see.
+            setActivity("suspended")
+        }
     }
 
     // MARK: - Invitation / member-epoch lifecycle
@@ -670,6 +943,10 @@ final class PairStore: ObservableObject {
         }
         let newer = epoch > seen.epoch || (epoch == seen.epoch && rev > seen.rev)
         guard newer else { return }   // dup / out-of-order
+        // Not known to have been away all along: better too late than too early.
+        if !isCurrent, epoch != seen.epoch || rev - seen.rev >= Self.statesOfAReturn {
+            leaderAwaySince = nil
+        }
         seen = (epoch, rev)
         seenMv = f["manifestVersion"] as? Int ?? 0
         errorText = nil
@@ -695,6 +972,11 @@ final class PairStore: ObservableObject {
             spreadId: f["spreadId"] as? String,
             offset: f["offset"] as? Int ?? 0,
             leaderSide: PairSide(rawValue: f["leaderSide"] as? String ?? "") ?? .left)
+        if let closed = closedMark {
+            let mark = PairBookMark(workEpoch: epoch, offset: snap.offset)
+            closedMark = closed.isSameBook(as: mark) ? mark : nil
+        }
+        let hasNewTable = lastState.map { $0.workEpoch != epoch } ?? false
         lastState = snap
 
         // Status follows the committed phase.
@@ -706,15 +988,50 @@ final class PairStore: ObservableObject {
                 status = .paired
             }
         }
-
-        // Apply only when we hold the manifest this STATE references.
-        let needMv = snap.manifestVersion
-        let haveManifest = manifest != nil &&
-            manifestEpoch == epoch && manifestMV == needMv
-        if needMv > 0 && !haveManifest {
-            deferredState = f
-            return
+        switch snap.phase {
+        case .selecting:
+            guard reopening == nil else { break }
+            isBrowsing = role == .leader && hasBook
+            // Known from the server alone after the app was started again.
+            if isBrowsing, closedMark == nil {
+                closedMark = PairBookMark(workEpoch: epoch, offset: snap.offset)
+            }
+        // While the reader stays closed the browsing goes on, whether the
+        // server has heard of it or not. Another work ends both.
+        case .loading, .reading, .paused: if closedMark == nil { isBrowsing = false }
+        case .waiting: isBrowsing = false
         }
+
+        let isBack = !isCurrent
+        isCurrent = true
+        noteReader()
+        if snap.phase == .selecting {
+            browsingIsForgotten = false
+        } else if isBack || hasNewTable {
+            // A shift that comes into force ends it for the server, too.
+            browsingIsForgotten = true
+        }
+        // The server names these phases only while no work is loading.
+        if pick?.isLoading == true, [.selecting, .reading, .waiting].contains(snap.phase) {
+            pick = nil
+        }
+        sayBrowsing()
+        // The book changed while the line was gone: the page of the old one
+        // is not where the pair is.
+        if isBack, hasBook, !holdsManifest(of: snap) { projection = nil }
+        applyCommitted()
+        if isBack { onLive?() }
+        watchLeader()
+    }
+
+    private func holdsManifest(of s: PairSnapshot) -> Bool {
+        manifest != nil && manifestEpoch == s.workEpoch && manifestMV == s.manifestVersion
+    }
+
+    /// Applies the last STATE, once the manifest it references is here.
+    private func applyCommitted() {
+        guard let snap = lastState, !hasBook || holdsManifest(of: snap) else { return }
+        let (epoch, rev) = seen
         if applied.epoch == epoch && applied.rev >= rev { return }
         if epoch < applied.epoch { return }
         applied = (epoch, rev)
@@ -727,14 +1044,13 @@ final class PairStore: ObservableObject {
 
     /// pairedView.apply — project the committed spread onto this device.
     private func applyState(_ s: PairSnapshot) {
-        guard s.phase == .reading || s.phase == .loading || s.phase == .paused,
-              let manifest, let sid = s.spreadId,
+        if s.phase == .selecting || s.phase == .waiting { projection = nil }
+        guard let manifest, let sid = s.spreadId,
               let si = manifest.spreadIndex(byId: sid),
-              let role else {
-            if s.phase == .selecting { projection = nil }
-            return
-        }
+              let role else { return }
         let spread = manifest.spreadTable[si]
+        sharedFolder = spread.chapterFolder
+        guard s.phase == .reading || s.phase == .loading || s.phase == .paused else { return }
         let proj = PairModel.project(spread: spread, role: role,
                                      leaderSide: s.leaderSide)
         projection = PairProjection(
@@ -815,10 +1131,7 @@ final class PairStore: ObservableObject {
         manifestEpoch = b.epoch
         manifestMV = b.mv
         sendReady()
-        if let d = deferredState {
-            deferredState = nil
-            onState(d)
-        }
+        applyCommitted()
     }
 
     /// READY once per (workEpoch, manifestVersion) — rides the manifest's
@@ -857,68 +1170,160 @@ final class PairStore: ObservableObject {
     }
 
     /// Polite leave — the server ENDs the session for both sides.
-    /// Faithful port of web `_leaveBound`:
-    ///  1. detach the transport so teardown cannot close it first;
-    ///  2. if an entry request is still awaiting its ACK, wait (bounded)
-    ///     for the bind — a LEAVE sent earlier is rejected NO_SESSION
-    ///     and the peer sits in peer-away until the resume window ends;
-    ///  3. send LEAVE → brief grace for the server END → close, chained
-    ///     on one task so the close can never overtake the send.
+    /// Faithful port of web `_leaveBound`: the transport is detached so that
+    /// nothing closes it before LEAVE is out; close runs right behind it.
+    /// An entry still awaiting its ACK is left once it is bound — a LEAVE
+    /// sent earlier is rejected NO_SESSION and the peer sits in peer-away
+    /// until the resume window ends. Without a line the seat is given back
+    /// on a line of its own (`PairFarewell`).
     func leave() {
-        credStore = nil
-        guard let t = transport else {
-            finishEnded(reason: "left")
+        if entryAwaitingAck {
+            leavesOnceBound = true
             return
         }
-        transport = nil
-        let req = envelope(type: "LEAVE", payload: [:])
-        Task { [weak self] in
-            let deadline = Date().addingTimeInterval(3)
-            while self?.entryAwaitingAck == true, Date() < deadline {
-                try? await Task.sleep(nanoseconds: 50_000_000)
+        giveSeatBack()
+        finishEnded(reason: "left", byUser: true)
+    }
+
+    private func giveSeatBack() {
+        if bound, let t = transport {
+            let bye = envelope(type: "LEAVE", payload: [:])
+            transport = nil
+            Task { [before = lastSend] in
+                await before?.value
+                // Web sends LEAVE then closes — the socket's close handshake
+                // flushes the queued frame (no post-send wait).
+                try? await t.send(bye.text)
+                await t.closeSocket()
             }
-            // Web sends LEAVE then closes — the socket's close handshake
-            // flushes the queued frame (no post-send wait).
-            try? await t.send(req.text)
-            await t.closeSocket()
-            await MainActor.run { [weak self] in
-                self?.finishEnded(reason: "left")
-            }
+        } else if let seat = member ?? credStore, let url = urlProvider() {
+            let farewell = PairFarewell(
+                seat: seat, url: url, token: tokenProvider(),
+                transportFactory: transportFactory, clock: clock,
+                until: (offlineSince ?? seat.lostAt ?? clock.now()) + resumeWindow)
+            Task { await farewell.say() }
         }
     }
 
     /// Entry frame sent but its ACK not yet arrived — the server has not
     /// bound member→link, so LEAVE would be rejected NO_SESSION. A
-    /// reconnect in progress (`offlineSince` set) is NOT this case —
-    /// web tears a gone link down immediately without waiting.
+    /// reconnect in progress is NOT this case: its seat is known.
     private var entryAwaitingAck: Bool {
-        status == .connecting && entryCont == nil && offlineSince == nil
+        status == .connecting && transport != nil && entryCont == nil && member == nil
     }
 
-    func setActivity(_ state: String) {
+    /// `taken` is called once the server has answered.
+    func setActivity(_ state: String, taken: (() -> Void)? = nil) {
         guard ["active", "suspended", "selecting"].contains(state) else { return }
         suspended = (state == "suspended")
-        Task { _ = try? await sendRequest("SET_ACTIVITY", payload: ["state": state]) }
+        Task {
+            guard (try? await sendRequest("SET_ACTIVITY", payload: ["state": state])) != nil
+            else { return }
+            taken?()
+        }
     }
 
-    /// scenePhase wiring: suspended while backgrounded (web pagehide).
-    /// The local flag tracks the scene even while unbound — during a
+    /// To the server, a leader who was away is not looking for a work any
+    /// more. Told again once it is known what happened meanwhile, and not
+    /// while a work may be opening: after that, this would take both out of
+    /// it again.
+    private func sayBrowsing() {
+        guard browsingIsForgotten, isBrowsing, pick == nil, bound, !suspended else { return }
+        browsingIsForgotten = false
+        setActivity("selecting")
+    }
+
+    private func pickFailed() {
+        pick = nil
+        sayBrowsing()
+    }
+
+    /// scenePhase wiring, of the app and not of a window: suspended while
+    /// backgrounded (web pagehide).
+    /// `.inactive` alone (notification centre, app switcher) is not leaving.
+    /// The local flag tracks the phase even while unbound — during a
     /// reconnect `bound` is false and skipping the update left the flag
     /// stale, so the RESUME bind re-asserted "suspended" for an app that
     /// was already foregrounded, wedging the session paused (#216).
     func scenePhase(_ phase: ScenePhase) {
-        suspended = (phase != .active)
-        guard bound else { return }
-        setActivity(phase == .active ? "active" : "suspended")
+        switch phase {
+        case .background:
+            guard !inBackground else { return }
+            inBackground = true
+            suspended = true
+            retryTask?.cancel(); retryTask = nil
+            // The app may be ended without another word.
+            saveSeat()
+            if bound { setActivity("suspended") }
+        case .active:
+            guard inBackground else { return }
+            inBackground = false
+            suspended = false
+            comeBack()
+            if bootResumeWaits { bootResume() }
+        default:
+            break
+        }
     }
 
-    // MARK: - Reader intents (sendIntent port — gated on phase==reading)
+    /// The app is on screen again. The process may have been stopped, with
+    /// nothing noticed since: a line that has been quiet for too long broke
+    /// when it last spoke.
+    private func comeBack() {
+        guard member != nil else { return }
+        if bound, isQuiet { lineLost(at: lastRx) }
+        guard !bound else {
+            saveSeat()
+            // What the server said while the process was stopped is heard
+            // only now, and before this answer.
+            setActivity("active") { [weak self, isBrowsing] in
+                guard let self, isBrowsing else { return }
+                self.browsingIsForgotten = true
+                self.sayBrowsing()
+            }
+            watchLeader()
+            return
+        }
+        if let offlineSince, isOver(offlineSince) {
+            finishEnded(reason: "resume_expired")
+            return
+        }
+        armWindow()
+        retryCount = 0
+        takeLineUp()
+    }
 
-    private var readingGated: Bool { lastState?.phase == .reading }
+    /// The user closed the shared reader. For the leader, closing it while
+    /// both read means looking for another work (web sidebar-open); in the
+    /// other phases, and for the follower, it is a look at the shelf.
+    func closeReader() {
+        closedMark = lastState.map { PairBookMark(workEpoch: $0.workEpoch, offset: $0.offset) }
+        noteReader()
+        guard role == .leader, PairReaderGate.closeSignalsSelecting(phase) else { return }
+        isBrowsing = true
+        browsingIsForgotten = false
+        // Off the line it is said after RESUME.
+        if bound { setActivity("selecting") }
+    }
+
+    /// The user goes back to the shared reader.
+    func reopenReader() {
+        closedMark = nil
+        noteReader()
+        guard isBrowsing, bound else { return }
+        isBrowsing = false
+        let this = UUID()
+        reopening = this
+        setActivity("active") { [weak self] in
+            if self?.reopening == this { self?.reopening = nil }
+        }
+    }
+
+    // MARK: - Reader intents (sendIntent port — gated on canMove)
 
     @discardableResult
     func turn(delta: Int, crossChapter: Bool, fromChapter: String?) -> Bool {
-        guard readingGated, delta == 1 || delta == -1 else { return false }
+        guard canMove, delta == 1 || delta == -1 else { return false }
         send(type: "TURN", payload: [
             "delta": delta, "crossChapter": crossChapter,
             "fromChapter": fromChapter ?? NSNull(),
@@ -928,7 +1333,7 @@ final class PairStore: ObservableObject {
 
     @discardableResult
     func goto(page: PairPageRef) -> Bool {
-        guard readingGated else { return false }
+        guard canMove else { return false }
         send(type: "GOTO", payload: [
             "page": ["folder": page.folder, "name": page.name],
             "manifestVersion": seenMv])
@@ -937,7 +1342,7 @@ final class PairStore: ObservableObject {
 
     @discardableResult
     func setOffset(_ offset: Int) -> Bool {
-        guard readingGated, offset == 0 || offset == 1 else { return false }
+        guard canMove, offset == 0 || offset == 1 else { return false }
         send(type: "SET_OFFSET", payload: ["offset": offset,
                                            "manifestVersion": seenMv])
         return true
@@ -945,7 +1350,7 @@ final class PairStore: ObservableObject {
 
     @discardableResult
     func swapSides() -> Bool {
-        guard readingGated, let cur = lastState?.leaderSide else { return false }
+        guard canMove, let cur = lastState?.leaderSide else { return false }
         send(type: "SWAP_SIDES",
              payload: ["leaderSide": cur == .right ? "left" : "right",
                        "manifestVersion": seenMv])
@@ -964,7 +1369,9 @@ final class PairStore: ObservableObject {
             "page": ["folder": page.folder, "name": page.name],
             "manifestVersion": seenMv]
         if let offset { p["offset"] = offset }
-        send(type: "OPEN_WORK", payload: p)
+        let req = envelope(type: "OPEN_WORK", payload: p)
+        pick = (req.requestId, isLoading: false)
+        sendReq(req)
         return true
     }
 
@@ -975,44 +1382,58 @@ final class PairStore: ObservableObject {
 
     /// Send a framed request without tracking its ACK (fire-and-forget).
     private func sendReq(_ req: OutRequest) {
-        let t = transport
-        Task { try? await t?.send(req.text) }
+        enqueue(req.text)
     }
 
     /// Encode + send an ad-hoc frame (PONG) outside the request pipeline.
     private func sendRaw(_ frame: [String: Any]) {
         guard let d = try? JSONSerialization.data(withJSONObject: frame) else { return }
-        let text = String(decoding: d, as: UTF8.self)
-        let t = transport
-        Task { try? await t?.send(text) }
+        enqueue(String(decoding: d, as: UTF8.self))
     }
 
     /// Leader picking a work through the shared resolver (openWork intent).
     /// `fromStart` (「最初から読む」) opens the pair at the first page, not
     /// at the saved one — it was dropped, so the button's name and the
-    /// page the pair opened on disagreed.
+    /// page the pair opened on disagreed. Of two picks the later one counts,
+    /// whichever finds its page first.
     func pickWork(folder: String, fromStart: Bool = false) async -> Bool {
         guard role == .leader, paired else { return false }
         if visibilityBlocks?(folder) == true { return false }
-        guard let page = await openWorkResolver?(folder, fromStart) else { return false }
+        pickSeq += 1
+        let seq = pickSeq
+        guard let page = await openWorkResolver?(folder, fromStart), seq == pickSeq
+        else { return false }
         return openWork(folder: folder, page: page)
     }
 
     // MARK: - Teardown
 
-    private func finishEnded(reason: String) {
-        let wasBound = bound || member != nil
-        teardown()
+    private func finishEnded(reason: String, byUser: Bool = false) {
+        let wasLive = lastState != nil
+        if member != nil || byUser { credStore = nil }
+        hangUp()
+        clearPair()
         status = .ended(reason: reason)
         endReason = reason
-        if wasBound { credStore = nil }
+        if byUser { onLeft?() } else { onEnded?(reason, wasLive) }
     }
 
     /// Stop the session locally without sending LEAVE (connection gone).
     func disconnect() {
-        credStore = nil
-        teardown()
+        let key = savedMemberKey
+        setAside()
+        UserDefaults.standard.removeObject(forKey: key)
+    }
+
+    /// The line only: the seat stays saved, for when the same reader signs
+    /// in again within the resume window.
+    func setAside() {
+        if offlineSince == nil { offlineSince = clock.now() }
+        saveSeat()
+        hangUp()
+        clearPair()
         status = .idle
+        onLeft?()
     }
 }
 

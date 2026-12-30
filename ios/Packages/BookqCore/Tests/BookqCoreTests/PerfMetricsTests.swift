@@ -313,6 +313,23 @@ final class PerfMetricsTests: XCTestCase {
                        (0.05 - 1.0 / 120) * 1000 / 0.55, accuracy: 1e-9)
     }
 
+    /// Hitches of a page turn are told from those of the shelf and of
+    /// opening a book; `turnFrames` shows that turns were watched at all.
+    func testHitchesWhileTurningAreCountedApart() {
+        var r = PerfRecorder()
+        func frame(hitch: Bool) -> FrameHitchDetector.Frame {
+            .init(duration: hitch ? 0.05 : 1.0 / 60, expected: 1.0 / 60, isHitch: hitch)
+        }
+        for _ in 0..<2 { r.record(frame(hitch: true)) }
+        r.record(frame(hitch: true), turning: true)
+        for _ in 0..<3 { r.record(frame(hitch: false), turning: true) }
+        let hitch = PerfReport.compact(r).split(separator: ";").first { $0.hasPrefix("hitch:") }
+        let fields = hitch?.dropFirst("hitch:".count).split(separator: ",") ?? []
+        XCTAssertTrue(fields.contains("n=3"), "\(fields)")
+        XCTAssertTrue(fields.contains("turning=1"), "\(fields)")
+        XCTAssertTrue(fields.contains("turnFrames=4"), "\(fields)")
+    }
+
     // MARK: - Report
 
     func testCompactReportIsParseable() {

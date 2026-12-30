@@ -1,9 +1,10 @@
 import BookqCore
+import Combine
 import SwiftUI
 
 /// Reader entry point. Builds the `ReaderSession` once from the
 /// environment and layers the UIKit engine, the chrome, transient views
-/// (chapter banner, end card, loading/error) and the overview.
+/// (end face, chapter banner, loading/error) and the overview.
 struct ReaderScreen: View {
     let path: String
     let startFromBeginning: Bool
@@ -14,8 +15,7 @@ struct ReaderScreen: View {
     }
 
     @EnvironmentObject private var model: AppModel
-    @EnvironmentObject private var progress: ReadingProgressStore
-    @Environment(OfflineStore.self) private var offline
+    @Environment(Vigil.self) private var vigil: Vigil?
     /// Environment objects are not available in `init`, so the session is
     /// created on the first body pass and kept for the view's lifetime.
     @State private var holder = SessionHolder()
@@ -30,19 +30,48 @@ struct ReaderScreen: View {
             // not. `model.external`, not an environment subscription, keeps
             // ReaderScreen itself out of it.
             .modifier(ExternalAccessoryModifier(ext: model.external))
+            .modifier(ReaderOfferChecks(session: holder.session(make: makeSession),
+                                        library: model.library))
     }
 
     private func makeSession() -> ReaderSession {
         ReaderSession(
             path: path,
-            deps: .init(api: model.api,
-                        tree: model.library?.tree ?? [],
-                        progress: progress,
-                        offline: offline,
-                        originalImages: model.config.originalImages,
-                        external: model.external),
+            deps: .init(model: model, vigil: vigil),
             prefs: .shared,
-            startFromBeginning: startFromBeginning)
+            startFromBeginning: startFromBeginning,
+            hop: model.takeReaderHop(to: path))
+    }
+}
+
+extension ReaderSession.Dependencies {
+    /// Those of a reader in the app. `vigil` is its window's.
+    @MainActor
+    init(model: AppModel, vigil: Vigil? = nil) {
+        self.init(
+            api: model.api,
+            tree: model.library?.tree ?? [],
+            progress: model.progress,
+            offline: model.offline,
+            originalImages: model.config.originalImages,
+            external: model.external,
+            vigil: vigil,
+            bookFacts: model.bookFacts,
+            previews: model.previews,
+            stripDepths: model.stripDepths,
+            canOffer: { [weak model] in model?.library?.canOffer($0) == true },
+            knowsHidden: { [weak model] in
+                guard let visibility = model?.visibility else { return false }
+                return visibility.showAll || visibility.isCurrent
+            },
+            fullTitle: { [weak model] in WorkTitle.full($0, in: model?.library) },
+            openBook: { [weak model] in model?.openBook($0) == true },
+            notes: model.notes,
+            readingOrder: { [weak model] in
+                model?.library?.readingOrder(for: $0) ?? ReadingOrder(for: $0, in: [])
+            },
+            reads: { [weak model] in model?.readerReads($0) },
+            notices: model.notices.eraseToAnyPublisher())
     }
 }
 
@@ -63,31 +92,38 @@ private final class SessionHolder {
 /// The composed reader. Takes only the session, so `ReaderScreen`
 /// re-rendering (environment object updates) never re-evaluates this body
 /// unless the session's own observed state changed.
-private struct ReaderSessionView: View {
+struct ReaderSessionView: View {
     @Bindable var session: ReaderSession
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.displayScale) private var displayScale
+    @State private var panelTop: CGFloat?
 
     var body: some View {
         let background = session.prefs.background
         ZStack {
-            background.color
+            background.color(on: session.tone)
                 .ignoresSafeArea()
-            ReaderEngineView(session: session, background: background,
-                             isCovered: session.overviewPresented || session.settingsPresented,
+            ReaderEngineView(session: session, background: background, tone: session.tone,
+                             isCovered: session.overviewPresented || session.settingsPresented
+                                 || session.endReached,
                              onClose: close)
-                .ignoresSafeArea()
                 // Full-screen geometry: pages fit the whole display, the
-                // chrome above keeps its own safe-area insets.
+                // chrome above keeps its own safe-area insets. Read inside of
+                // `ignoresSafeArea`: outside of it the size is what the bars
+                // leave, and every page would grow and shrink with them.
                 .onGeometryChange(for: CGSize.self) { proxy in
                     proxy.size
                 } action: { size in
                     session.viewportChanged(size)
                 }
+                .ignoresSafeArea()
+            ReaderEndLayer(session: session)
             ReaderChrome(session: session, onClose: close)
-            ReaderTransientLayer(session: session, onClose: close)
+                .onPreferenceChange(ReaderPanelTop.self) { [$panelTop] in $panelTop.wrappedValue = $0 }
+            ReaderOfferLayer(session: session)
+            ReaderTransientLayer(session: session, panelTop: panelTop, onClose: close)
             if session.overviewPresented {
                 OverviewView(session: session)
                     .transition(.opacity)
@@ -107,7 +143,7 @@ private struct ReaderSessionView: View {
         // invisible over the white (白) canvas. Follow the canvas instead;
         // the overview always draws its own dark canvas.
         .preferredColorScheme(session.overviewPresented
-                              ? .dark : background.chromeColorScheme)
+                              ? .dark : session.chromeColorScheme)
         .persistentSystemOverlays(session.chromeVisible ? .automatic : .hidden)
         .onAppear {
             session.setDisplayScale(displayScale)
@@ -118,7 +154,14 @@ private struct ReaderSessionView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { session.flush() }
+            // The room may have changed while the app was away.
+            if phase == .active { session.followPaper() }
         }
+        .onChange(of: session.wantsToClose) { close() }
+        // One setting for the app: the readers in other windows follow it.
+        .onChange(of: session.prefs.paper) { session.followPaper() }
+        .onChange(of: session.prefs.trimsMargins) { session.followTrimsMargins() }
+        .onChange(of: session.prefs.direction) { session.followDirection() }
         .onDisappear {
             session.close()
         }

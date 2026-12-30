@@ -108,6 +108,10 @@ public struct ReaderWork: Equatable {
     public var idxToSpread: [Int]            // global idx → spread index (-1 spacer)
     public var pageMode: ReaderPageMode
     public var isCrossChapter: Bool { chapters.count > 1 }
+    /// Global indices of the pages known to be long strips (`LongStrip`).
+    public var longStrips: Set<Int> = []
+    /// What else is known that tells which pages pair up.
+    public var evidence = PairEvidence()
 
     /// Sibling leaf folders of `path` — `getSiblingLeafFolders` (app.js).
     /// Returns the parent node's children that are leaf folders
@@ -199,10 +203,10 @@ public struct ReaderWork: Equatable {
     }
 
     /// Assemble the work: boundaries + spacer padding (cross-chapter only)
-    /// + real-index maps + spreads. Spacer padding uses mode/offset AT LOAD —
-    /// runtime toggles rebuild spreads only (web parity).
+    /// + real-index maps + spreads. The padding does not depend on the mode:
+    /// a global index means the same page however the device is held.
     public static func assemble(clickedPath: String, chapters: [ReaderChapter],
-                         pageMode: ReaderPageMode, spreadOffset: Int) -> ReaderWork {
+                         pageMode: ReaderPageMode) -> ReaderWork {
         var images: [PageRef] = []
         var boundaries: [Int] = []
         if chapters.count > 1 {
@@ -210,13 +214,11 @@ public struct ReaderWork: Equatable {
                 boundaries.append(images.count)
                 images.append(contentsOf: ch.images)
             }
-            // Padding contract (#441, web parity): pad = (startIdx -
-            // spreadOff + 2) % 2 on the post-shift index, spacer before
+            // Padding contract (#441, web parity without its cover shift):
+            // pad = startIdx % 2 on the post-shift index, spacer before
             // each chapter boundary; later boundaries shift too.
-            let spreadOff = pageMode == .spread ? spreadOffset : 0
             for c in 0..<chapters.count {
-                let startIdx = boundaries[c]
-                let pad = (startIdx - spreadOff + 2) % 2
+                let pad = boundaries[c] % 2
                 if pad > 0 {
                     images.insert(.spacer, at: boundaries[c])
                     for j in (c + 1)..<boundaries.count { boundaries[j] += pad }
@@ -240,51 +242,72 @@ public struct ReaderWork: Equatable {
             realCount: images.count - spacerCount,
             spreads: [], idxToSpread: [],
             pageMode: pageMode)
-        return work.rebuildSpreads(offset: spreadOffset)
+        return work.rebuildSpreads()
     }
 
-    /// Spread-mode grouping shared by `.spread` display spreads and the
-    /// single-mode pair map: `offset` solo pages then consecutive pairs
-    /// over global indices (spacers included — filtered per use).
-    static func spreadGroups(n: Int, offset: Int) -> [[Int]] {
-        var groups: [[Int]] = []
-        var i = 0
-        while i < offset && i < n { groups.append([i]); i += 1 }
-        while i < n {
-            let g = (i + 1 < n) ? [i, i + 1] : [i]
-            groups.append(g)
-            i += g.count
+    /// The same work read on into `more` chapters after its last. Every page
+    /// it already has keeps its index and its spread.
+    public func appending(_ more: [ReaderChapter]) -> ReaderWork {
+        var work = self
+        for chapter in more {
+            // As in `assemble`: a chapter starts at an even index.
+            if work.images.count % 2 > 0 {
+                work.images.append(.spacer)
+                work.globalToReal.append(-1)
+            }
+            work.boundaries.append(work.images.count)
+            work.chapters.append(chapter)
+            work.images += chapter.images
+            work.globalToReal += work.realCount..<(work.realCount + chapter.images.count)
+            work.realCount += chapter.images.count
         }
-        return groups
+        return work.rebuildSpreads()
     }
 
-    /// `rebuildSpreads` (spread.js) — groups pages into spreads, filters
-    /// spacers, marks chapter-start spreads.
-    public func rebuildSpreads(offset: Int) -> ReaderWork {
-        let n = images.count
-        let groups = pageMode == .spread
-            ? Self.spreadGroups(n: n, offset: offset)
-            : (0..<n).map { [$0] }
-        var spreads: [[Int]] = []
-        var i2s = [Int](repeating: -1, count: n)
-        for g in groups {
-            let pages = g.filter { !images[$0].isSpacer }
-            if pages.isEmpty { continue }
-            let s = spreads.count
-            for p in pages { i2s[p] = s }
-            spreads.append(pages)
-        }
+    /// Global indices of chapter `c`'s pages.
+    public func pages(ofChapter c: Int) -> Range<Int> {
+        guard boundaries.indices.contains(c), chapters.indices.contains(c) else { return 0..<0 }
+        return boundaries[c]..<boundaries[c] + chapters[c].images.count
+    }
+
+    /// The spread of `page` shows the last page of its chapter.
+    public func showsChapterEnd(at page: Int) -> Bool {
+        spreads.indices.contains(spreadOf(page))
+            && spreads[spreadOf(page)].last == pages(ofChapter: chapterInfo(at: page).chapterIdx).last
+    }
+
+    /// Groups the pages into spreads for the mode and by what is known about
+    /// them. A spacer is in none.
+    private func rebuildSpreads() -> ReaderWork {
         var w = self
-        w.spreads = spreads
-        w.idxToSpread = i2s
+        w.spreads = []
+        w.idxToSpread = [Int](repeating: -1, count: images.count)
+        for face in chapters.indices.flatMap(faces(ofChapter:)) {
+            for page in face { w.idxToSpread[page] = w.spreads.count }
+            w.spreads.append(Array(face))
+        }
         return w
     }
 
-    /// New work after a mode/offset change (runtime toggle — no re-pad).
-    public func withMode(_ mode: ReaderPageMode, offset: Int) -> ReaderWork {
+    /// New work after a mode change (runtime toggle).
+    public func withMode(_ mode: ReaderPageMode) -> ReaderWork { regrouped(mode: mode) }
+
+    /// New work after something else was learned about its pages, too. What
+    /// is not given stays as it is.
+    public func regrouped(mode: ReaderPageMode? = nil, longStrips: Set<Int>? = nil,
+                          evidence: PairEvidence? = nil) -> ReaderWork {
         var w = self
-        w.pageMode = mode
-        return w.rebuildSpreads(offset: offset)
+        w.pageMode = mode ?? pageMode
+        w.longStrips = longStrips ?? self.longStrips
+        w.evidence = evidence ?? self.evidence
+        return w.rebuildSpreads()
+    }
+
+    /// The long strip that spread `s` consists of; nil for any other spread.
+    public func longStrip(inSpread s: Int) -> Int? {
+        guard spreads.indices.contains(s), let page = spreads[s].first,
+              longStrips.contains(page) else { return nil }
+        return page
     }
 
     /// Page-mode rule shared by the device reader and the external-display

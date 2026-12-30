@@ -51,4 +51,14 @@ final class BrowseGridItemTests: XCTestCase {
         XCTAssertNotEqual(same, BrowseGridItem(kind: .folder, path: "S", node: base,
                                                meta: meta).signature)
     }
+
+    /// The verdict on a volume comes after its tile: the tile is drawn
+    /// again, in place.
+    func testTheBrokenMarkChangesTheSignature() {
+        let node = TreeNode(name: "v2.zip", type: "folder", children: [], archive: true)
+        let before = BrowseGridItem(kind: .folder, path: "S/v2.zip", node: node)
+        let after = BrowseGridItem(kind: .folder, path: "S/v2.zip", node: node, isBroken: true)
+        XCTAssertEqual(before.id, after.id)
+        XCTAssertNotEqual(before.signature, after.signature)
+    }
 }

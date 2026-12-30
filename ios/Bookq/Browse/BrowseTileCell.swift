@@ -10,11 +10,12 @@ struct BrowseTileCell: View {
     let path: String
     let node: TreeNode
     var meta: ComicMetadata? = nil
+    /// The file is damaged: the tile stays, says so, and does nothing.
+    var isBroken = false
     /// Explicit cell width from the row-chunked grid (points).
     let width: CGFloat
     @ObservedObject var library: LibraryStore
     let onTap: () -> Void
-    var onSaveError: (String) -> Void = { _ in }
 
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var progress: ReadingProgressStore
@@ -47,27 +48,29 @@ struct BrowseTileCell: View {
                 FolderTileView(
                     path: path, node: node, layout: layout,
                     progress: fraction, meta: meta, vis: pres,
-                    unavailable: unavailable,
+                    unavailable: unavailable, isBroken: isBroken,
                     thumbWidth: BrowseCover.thumbWidth(layout: layout, cellWidth: width,
                                                        scale: displayScale),
                     coverSize: BrowseCover.coverSize(layout: layout, cellWidth: width))
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .disabled(isBroken)
             .accessibilityLabel(name)
-            .accessibilityValue(fraction > 0 ? "\(Int((min(fraction, 1) * 100).rounded()))% 読了" : "")
+            .accessibilityValue(isBroken ? BrokenVolumes.notice
+                : fraction > 0 ? "\(Int((min(fraction, 1) * 100).rounded()))% 読了" : "")
             // The dimming alone says nothing to VoiceOver (the web marks
             // it aria-disabled); the tile stays tappable for the notice.
             .accessibilityHint(unavailable ? "ダウンロードしていないため、オフラインでは読めません" : "")
             .accessibilityIdentifier("tile:\(path)")
             .accessibilityAddTraits(.isButton)
-            .contextMenu { menu(leaves: leaves, pres: pres) }
+            // An empty menu does not open.
+            .contextMenu { if !isBroken { menu(leaves: leaves, pres: pres) } }
 
             if pres?.toggle == true {
                 // Tile: bottom-trailing corner of the cover; rows: left of
                 // the download button.
-                VisibilityEyeButton(path: path, hidden: pres?.hidden == true,
-                                    onError: onSaveError)
+                VisibilityEyeButton(path: path, hidden: pres?.hidden == true)
                     .padding(rowMode
                              ? EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 44)
                              : EdgeInsets(top: max(0, width / Theme.coverAspect - 44),
@@ -124,14 +127,7 @@ struct BrowseTileCell: View {
         }
         if let pres, pres.toggle {
             Button {
-                Task {
-                    do {
-                        try await VisibilityEyeButton.toggle(
-                            path, hidden: pres.hidden, in: visibility)
-                    } catch {
-                        onSaveError("保存失敗")
-                    }
-                }
+                model.visibilityPrompt.ask(path, hides: !pres.hidden)
             } label: {
                 pres.hidden
                     ? Label("表示", systemImage: "eye")
@@ -203,7 +199,7 @@ struct SelfTileCell: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("このフォルダを読む")
+            .accessibilityLabel(WorkTitle.ownPages)
             .accessibilityHint(unavailable ? "ダウンロードしていないため、オフラインでは読めません" : "")
             .accessibilityIdentifier("selfTile:\(path)")
             .accessibilityAddTraits(.isButton)
@@ -248,7 +244,7 @@ struct SelfTileView: View {
                         }
                         .overlay(alignment: .bottomLeading) { glyph }
                         .readerZoomSource("self:\(path)")
-                    Text("このフォルダを読む")
+                    Text(WorkTitle.ownPages)
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(2)
                 }
@@ -260,7 +256,7 @@ struct SelfTileView: View {
                         .overlay { cover }
                         .clipShape(RoundedRectangle(cornerRadius: Theme.coverCorner * 0.6))
                         .readerZoomSource("self:\(path)")
-                    Text("このフォルダを読む").font(.body.weight(.semibold))
+                    Text(WorkTitle.ownPages).font(.body.weight(.semibold))
                     Spacer(minLength: 0)
                 }
                 .padding(.vertical, 6)
@@ -302,23 +298,16 @@ struct SelfTileView: View {
 }
 
 /// Shared eye toggle (browse + search results) — visibility.js
-/// `.visibility-toggle`: self match unhides by the stored key. The glyph
-/// stays small; the hit area is a full 44 pt.
+/// `.visibility-toggle`. The glyph stays small; the hit area is a full
+/// 44 pt.
 struct VisibilityEyeButton: View {
     let path: String
     let hidden: Bool
-    var onError: (String) -> Void = { _ in }
-    @EnvironmentObject private var visibility: VisibilityStore
+    @EnvironmentObject private var model: AppModel
 
     var body: some View {
         Button {
-            Task {
-                do {
-                    try await Self.toggle(path, hidden: hidden, in: visibility)
-                } catch {
-                    onError("保存失敗")
-                }
-            }
+            model.visibilityPrompt.ask(path, hides: !hidden)
         } label: {
             Image(systemName: hidden ? "eye.slash.fill" : "eye.fill")
                 .font(.system(size: 12, weight: .semibold))
@@ -331,14 +320,5 @@ struct VisibilityEyeButton: View {
         .buttonStyle(.plain)
         .accessibilityLabel(hidden ? "再表示する" : "非表示にする")
         .accessibilityIdentifier("visToggle:\(path)")
-    }
-
-    /// A self match unhides by the stored key (it may differ in case or
-    /// normalization from the tapped path); anything else hides the path.
-    static func toggle(_ path: String, hidden: Bool,
-                       in visibility: VisibilityStore) async throws {
-        let m = visibility.hiddenMatch(path)
-        let target = (m?.kind == .self_) ? (m?.key ?? path) : path
-        try await visibility.setHidden(target, hidden: !hidden)
     }
 }

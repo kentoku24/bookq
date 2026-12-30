@@ -3,8 +3,9 @@ import SwiftUI
 
 /// One browse level. The root reads 続きを読む (continue shelf) →
 /// すべての作品 → grid; a drilled level whose direct children include
-/// works opens with the series header. Tile order mirrors `render.js`
-/// (folders, then the mixed folders' "read self" tiles).
+/// works opens with the series header. Tile order: folders as chosen in
+/// the ⋯ menu, then the mixed folders' "read self" tiles
+/// (`LibraryStore.levelItems`).
 struct FolderLevelView: View {
     let path: String
     @ObservedObject var library: LibraryStore
@@ -19,11 +20,12 @@ struct FolderLevelView: View {
     @EnvironmentObject private var progress: ReadingProgressStore
     @Environment(OfflineStore.self) private var offline
     @State private var query = ""
-    @State private var saveError: String?
     @State private var partialPrompt: OfflinePartialPrompt?
     @State private var deleteRequest: OfflineDeleteRequest?
 
     private static let sideInset = BrowseGridCoordinator.sideInset
+    /// Spaces alone narrow nothing down.
+    private var isFiltered: Bool { !TitleIndex.Query(query).isEmpty }
 
     var body: some View {
         if searchExternal {
@@ -68,15 +70,11 @@ struct FolderLevelView: View {
     }
 
     private var levelScroll: some View {
-        let folders = BrowseModel.filter(library.levelFolders(path: path), query: query)
-        let selfTiles = query.isEmpty ? library.selfTiles(path: path) : []
-        let items = folders.map {
-            BrowseGridItem(kind: .folder, path: $0.path, node: $0.node, meta: $0.node.metadata)
-        } + selfTiles.map {
-            BrowseGridItem(kind: .selfTile, path: $0.path, node: $0.node)
-        }
+        let items = library.levelItems(path: path, query: query, sort: model.config.sort,
+                                       positions: progress.entries)
         // Works = image-only folders directly under this level (spec 7.3).
-        let works = path.isEmpty || !query.isEmpty ? [] : LibraryStore.volumes(in: folders)
+        let works = path.isEmpty || isFiltered ? [] : LibraryStore.volumes(
+            in: items.filter { $0.kind == .folder }.map { ($0.path, $0.node) })
         // The grid keeps its cells across updates (stable ids, diffable
         // snapshot) — see BrowseGrid for why there is no `.id(items)`.
         return BrowseGrid(
@@ -94,7 +92,6 @@ struct FolderLevelView: View {
                     deleteRequest = $0
                 }),
             onFolderTap: { onFolderTap(path: $0.path, node: $0.node) },
-            onSaveError: { saveError = $0 },
             // Pull to refresh: tree + visibility again; a pull during a
             // running poll waits for it and fetches once more.
             onRefresh: { [library] in await library.reload() },
@@ -113,7 +110,7 @@ struct FolderLevelView: View {
     private func levelHeader(itemCount: Int,
                              works: [(path: String, node: TreeNode)]) -> some View {
         VStack(alignment: .leading, spacing: 24) {
-            if path.isEmpty && query.isEmpty {
+            if path.isEmpty && !isFiltered {
                 ContinueShelf(library: library, sideInset: Self.sideInset)
             }
             if !works.isEmpty {
@@ -138,7 +135,7 @@ struct FolderLevelView: View {
     private var emptyState: some View {
         let offlineEmpty = !online.isOnline && !library.hasAnyDownload()
         Text(offlineEmpty ? "ダウンロード済みの作品がありません"
-                          : (query.isEmpty ? "作品がありません" : "一致する作品がありません"))
+                          : (isFiltered ? "一致する作品がありません" : "作品がありません"))
             .font(.callout)
             .foregroundStyle(Theme.secondaryText)
             .frame(maxWidth: .infinity)
@@ -162,16 +159,6 @@ struct FolderLevelView: View {
             .padding(.horizontal, 12).padding(.vertical, 6)
             .background(.ultraThinMaterial, in: Capsule())
             .padding(.bottom, 14)
-        } else if let saveError {
-            Text(saveError).font(.caption)
-                .padding(.horizontal, 12).padding(.vertical, 6)
-                .background(.ultraThinMaterial, in: Capsule())
-                .padding(.bottom, 14)
-                .task(id: saveError) {
-                    try? await Task.sleep(nanoseconds: 2_000_000_000)
-                    guard !Task.isCancelled else { return }
-                    self.saveError = nil
-                }
         }
     }
 

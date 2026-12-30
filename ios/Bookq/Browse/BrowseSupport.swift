@@ -12,13 +12,27 @@ enum ThumbWidth {
         let px = points * max(scale, 1)
         return buckets.first { CGFloat($0) >= px } ?? buckets[buckets.count - 1]
     }
+
+    /// Every bucket, `width` first and then the nearest; of two as near, the
+    /// sharper one.
+    static func nearest(to width: Int) -> [Int] {
+        let own = buckets.firstIndex { $0 >= width } ?? buckets.count - 1
+        return buckets.indices
+            .sorted { (abs($0 - own), -$0) < (abs($1 - own), -$1) }
+            .map { buckets[$0] }
+    }
 }
 
 /// Display strings for a leaf (continue shelf, downloads): the work it
 /// belongs to as the title, the leaf itself as the chapter line.
 enum WorkTitle {
+    /// The tile that reads a folder's own pages. For those at the top of the
+    /// library, which are in no folder, there is no other name.
+    static let ownPages = "このフォルダを読む"
+
     @MainActor
     static func of(_ path: String, in library: LibraryStore?) -> (title: String, chapter: String?) {
+        guard !path.isEmpty else { return (ownPages, nil) }
         let leafName = library?.node(at: path)?.name ?? lastComponent(path)
         let leaf = BrowseModel.splitDisplayName(leafName)
         let parentPath = library?.parentPath(of: path) ?? ""

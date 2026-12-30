@@ -12,17 +12,16 @@ import SwiftUI
 ///   (thumbnail + page number) and commits ONCE via `session.scrub(to:)`,
 ///   instead of paging through every intermediate spread.
 /// - Direction follows the book: in manga order the chapter starts at the
-///   RIGHT end. The vertical rail variant always starts at the top.
+///   RIGHT end.
 struct ReaderScrubber: View {
     let session: ReaderSession
-    var axis: Axis = .horizontal
 
-    init(session: ReaderSession, axis: Axis = .horizontal) {
+    init(session: ReaderSession) {
         self.session = session
-        self.axis = axis
     }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(Vigil.self) private var vigil: Vigil?
     /// Value under the finger; nil when idle. GestureState so a cancelled
     /// drag (system interruption) cannot leave a stale bubble behind.
     @GestureState private var dragValue: Int? = nil
@@ -32,7 +31,6 @@ struct ReaderScrubber: View {
     private static let hitSize: CGFloat = 44
     private static let knobSize: CGFloat = 22
     private static let trackThickness: CGFloat = 4
-    private static let bubbleThumbHeight: CGFloat = 116
     private static let coordinateSpaceName = "ReaderScrubberTrack"
 
     var body: some View {
@@ -46,7 +44,7 @@ struct ReaderScrubber: View {
     private var scrubber: some View {
         GeometryReader { proxy in
             let size = proxy.size
-            let span = max(length(of: size) - Self.hitSize, 1)
+            let span = max(size.width - Self.hitSize, 1)
             let shown = min(max(dragValue ?? session.sliderValue, 0), maxValue)
             let knobAt = along(progress: CGFloat(shown) / CGFloat(maxValue), span: span)
             let startAt = along(progress: 0, span: span)
@@ -54,40 +52,37 @@ struct ReaderScrubber: View {
             ZStack {
                 Capsule()
                     .fill(Color.primary.opacity(0.2))
-                    .frame(width: extent(abs(endAt - startAt), size: size).width,
-                           height: extent(abs(endAt - startAt), size: size).height)
-                    .position(point((startAt + endAt) / 2, size: size))
+                    .frame(width: abs(endAt - startAt), height: Self.trackThickness)
+                    .position(x: (startAt + endAt) / 2, y: size.height / 2)
                 // Read part of the chapter: from its start to the knob.
                 Capsule()
                     .fill(Color.primary)
-                    .frame(width: extent(abs(knobAt - startAt), size: size).width,
-                           height: extent(abs(knobAt - startAt), size: size).height)
-                    .position(point((startAt + knobAt) / 2, size: size))
+                    .frame(width: abs(knobAt - startAt), height: Self.trackThickness)
+                    .position(x: (startAt + knobAt) / 2, y: size.height / 2)
                 knob(span: span)
-                    .position(point(knobAt, size: size))
+                    .position(x: knobAt, y: size.height / 2)
                 if let dragValue {
-                    let bubbleSize = bubbleSize(for: dragValue)
-                    bubble(for: dragValue)
-                        .position(bubbleCenter(knobAt: knobAt, bubble: bubbleSize, track: size))
+                    let bubble = ReaderScrubberBubble(session: session, value: dragValue)
+                    bubble
+                        .position(bubbleCenter(knobAt: knobAt, bubble: bubble.size, track: size))
                         .transition(.opacity)
                 }
             }
             .coordinateSpace(.named(Self.coordinateSpaceName))
         }
-        .frame(width: axis == .vertical ? Self.hitSize : nil,
-               height: axis == .horizontal ? Self.hitSize : nil)
+        .frame(height: Self.hitSize)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: dragValue == nil)
         .sensoryFeedback(.selection, trigger: dragValue) { old, new in
             session.prefs.haptics && old != nil && new != nil && old != new
         }
         .accessibilityRepresentation {
             Slider(value: Binding(get: { Double(session.sliderValue) },
-                                  set: { commit(Int($0.rounded())) }),
+                                  set: { commit(Int($0.rounded())) }).wakingFirst(vigil),
                    in: 0...Double(maxValue), step: 1) {
-                Text("ページ位置")
+                Text(ReaderControl.scrubber.label)
             }
             .accessibilityValue(accessibilityValueText)
-            .accessibilityIdentifier("readerSlider")
+            .accessibilityIdentifier(ReaderControl.scrubber.identifier)
         }
     }
 
@@ -120,10 +115,9 @@ struct ReaderScrubber: View {
     /// space, so the moving knob never feeds back into its own drag.
     private func value(forTranslation t: CGSize, span: CGFloat) -> Int {
         let origin = CGFloat(min(max(session.sliderValue, 0), maxValue)) / CGFloat(maxValue)
-        let travel = axis == .horizontal ? t.width : t.height
         // RTL: dragging LEFT advances into the chapter.
-        let sign: CGFloat = axis == .horizontal && isRTL ? -1 : 1
-        let progress = min(max(origin + sign * travel / span, 0), 1)
+        let sign: CGFloat = isRTL ? -1 : 1
+        let progress = min(max(origin + sign * t.width / span, 0), 1)
         return Int((progress * CGFloat(maxValue)).rounded())
     }
 
@@ -135,76 +129,12 @@ struct ReaderScrubber: View {
 
     // MARK: - Bubble
 
-    /// Pages of the spread a slider value lands on (1–2, reading order).
-    private func pages(for value: Int) -> [Int] {
-        guard let first = session.pageIndex(forSliderValue: value) else { return [] }
-        guard let work = session.work else { return [first] }
-        let s = work.spreadOf(first)
-        guard work.spreads.indices.contains(s), work.spreads[s].contains(first) else { return [first] }
-        return work.spreads[s]
-    }
-
-    private func thumbWidth(_ page: Int) -> CGFloat {
-        let ar = session.aspectRatio(ofPage: page)
-        let safe = ar.isFinite && ar > 0 ? ar : 0.7
-        return min(max(Self.bubbleThumbHeight * safe, 56), 180)
-    }
-
-    private func bubbleSize(for value: Int) -> CGSize {
-        let ps = pages(for: value)
-        let thumbs = ps.reduce(0) { $0 + thumbWidth($1) } + CGFloat(max(ps.count - 1, 0)) * 2
-        let width = max(thumbs, 72) + 16
-        return CGSize(width: width, height: Self.bubbleThumbHeight + 44)
-    }
-
-    private func bubble(for value: Int) -> some View {
-        let ps = pages(for: value)
-        // Manga spreads put the first page on the right.
-        let ordered = isRTL ? Array(ps.reversed()) : ps
-        return VStack(spacing: 6) {
-            HStack(spacing: 2) {
-                ForEach(ordered, id: \.self) { page in
-                    RemoteImageView(url: session.thumbnailURL(ofPage: page, width: 200),
-                                    contentMode: .fit)
-                        .frame(width: thumbWidth(page), height: Self.bubbleThumbHeight)
-                        .background(Theme.placeholder)
-                }
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-            Text(pageLabel(ps))
-                .font(.footnote.monospacedDigit().weight(.semibold))
-                .lineLimit(1)
-        }
-        .padding(8)
-        .readerChromeSurface(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-    }
-
-    /// "p.12", or "p.12–13" for a two-page spread.
-    private func pageLabel(_ ps: [Int]) -> String {
-        guard let first = ps.first else { return "" }
-        let a = session.chapterLocalPageNumber(ofPage: first)
-        guard ps.count > 1, let last = ps.last else { return "p.\(a)" }
-        return "p.\(a)–\(session.chapterLocalPageNumber(ofPage: last))"
-    }
-
-    /// Above the knob on the horizontal track; to the left of it on the
-    /// right-hand rail. Clamped along the track so it never leaves the
+    /// Above the knob. Clamped along the track so it never leaves the
     /// panel's span.
     private func bubbleCenter(knobAt: CGFloat, bubble: CGSize, track: CGSize) -> CGPoint {
-        switch axis {
-        case .horizontal:
-            let half = bubble.width / 2
-            let x = track.width > bubble.width ? min(max(knobAt, half), track.width - half) : track.width / 2
-            return CGPoint(x: x, y: -bubble.height / 2 - 6)
-        case .vertical:
-            let half = bubble.height / 2
-            let y = track.height > bubble.height ? min(max(knobAt, half), track.height - half) : track.height / 2
-            // Clear of the rail's glass: inside a GlassEffectContainer,
-            // shapes closer than its spacing blend together.
-            return CGPoint(x: -bubble.width / 2 - 16, y: y)
-        }
+        let half = bubble.width / 2
+        let x = track.width > bubble.width ? min(max(knobAt, half), track.width - half) : track.width / 2
+        return CGPoint(x: x, y: -bubble.height / 2 - 6)
     }
 
     // MARK: - Accessibility
@@ -220,28 +150,10 @@ struct ReaderScrubber: View {
 
     // MARK: - Geometry
 
-    private var isRTL: Bool { session.prefs.direction == .rightToLeft }
+    private var isRTL: Bool { session.direction == .rightToLeft }
 
-    private func length(of size: CGSize) -> CGFloat {
-        axis == .horizontal ? size.width : size.height
-    }
-
-    /// Coordinate along the axis for a chapter progress (0 = start).
+    /// Coordinate along the track for a chapter progress (0 = start).
     private func along(progress: CGFloat, span: CGFloat) -> CGFloat {
-        let p = axis == .horizontal && isRTL ? 1 - progress : progress
-        return Self.hitSize / 2 + p * span
-    }
-
-    private func point(_ along: CGFloat, size: CGSize) -> CGPoint {
-        axis == .horizontal
-            ? CGPoint(x: along, y: size.height / 2)
-            : CGPoint(x: size.width / 2, y: along)
-    }
-
-    /// A track segment of `length` along the axis, `trackThickness` across.
-    private func extent(_ length: CGFloat, size: CGSize) -> CGSize {
-        axis == .horizontal
-            ? CGSize(width: length, height: Self.trackThickness)
-            : CGSize(width: Self.trackThickness, height: length)
+        Self.hitSize / 2 + (isRTL ? 1 - progress : progress) * span
     }
 }

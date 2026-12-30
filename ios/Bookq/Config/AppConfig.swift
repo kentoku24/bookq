@@ -1,3 +1,4 @@
+import BookqCore
 import Foundation
 import SwiftUI
 
@@ -22,6 +23,26 @@ final class AppConfig: ObservableObject {
         get { LayoutMode(rawValue: browseLayout) ?? .tile }
         set { browseLayout = newValue.rawValue }
     }
+
+    /// Order of the folders on every browse level.
+    @AppStorage("browseSort") var browseSort: String = BrowseSort.title.rawValue
+
+    var sort: BrowseSort {
+        get { BrowseSort(rawValue: browseSort) ?? .title }
+        set { browseSort = newValue.rawValue }
+    }
+
+    /// How much the volumes may take that the app keeps by itself, in GB.
+    @AppStorage(AppConfig.keptGigabytesKey) private var storedKeptGigabytes: Int = 4
+    nonisolated static let keptGigabytesKey = "keptGigabytes"
+    static let keptGigabytesChoices = [1, 2, 4, 8, 16, 32]
+
+    var keptGigabytes: Int {
+        get { Self.keptGigabytesChoices.contains(storedKeptGigabytes) ? storedKeptGigabytes : 4 }
+        set { storedKeptGigabytes = newValue }
+    }
+
+    var keptBytes: Int64 { Int64(keptGigabytes) * 1_000_000_000 }
 
     var baseURL: URL? {
         let s = serverURLString.trimmingCharacters(in: .whitespacesAndNewlines)
