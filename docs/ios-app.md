@@ -364,7 +364,9 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   ほどしか動かないので、帯の位置ではなく指の移動量で判定する。
   最初の巻の最初の spread での「前へ」はハプティクスのみ。
 - クロームは開いた直後だけ表示し、最初のページ送りで隠す。ステータスバーと
-  ホームインジケータも連動して隠す。
+  ホームインジケータも連動して隠す。めくりと縦長ページの一段送りで隠すときだけは、ページが
+  止まって 0.2 秒たってから隠す（`ReaderSession.followBars`）。続けてめくる間は残り、
+  縦長ページを指で動かし始めるとその場で隠れる。
 - キーボード: ←/→（RTL では ←=次）、スペース / Shift+スペース、PageUp/PageDown、
   Home/End=章頭・章末、G=一覧の開閉（Shift の有無を問わない）、Esc=一覧→リーダーの順に閉じる、Enter=クローム。
 - 縦=1 ページ、横=見開き（`landscapeSpread`）。横向きにすると読んでいたページを含む面、
@@ -1304,6 +1306,10 @@ ai/ios-reading-ux-rewrite 9e322b88 の `PerfMonitor` / `PerfHUD`（実行時に�
   - ページの部品作り。同時に要る 6 面分を、本を開くときと向きを変えたときに作っておく
     （`ReaderPagerController.fillPool`）。見開きでは、1 ページだけの面にも 2 ページ分持たせる。「再読み込み」などの失敗の表示は、失敗したページに
     だけ付ける（`PageImageView.showOrHideFailure`）。
+  - ステータスバーの出し入れ。iPad ではウインドウの中の高さが変わり、裏の棚もナビゲーション
+    バーごと並べ直しになる。最初のめくりでクロームと同時に隠すと、2 フレーム目に 11〜14ms の
+    仕事が重なった（60Hz の 1 フレームは 16.7ms）。ページが 0.2 秒止まってから隠す
+    （`ReaderSession.barsDelay`）。`ShelfWhileReadingTests`。
 - 決定的な fixture: `scripts/ios-perf-fixture.py`（依存は `uv` のスクリプト
   メタデータで Python 3.12・Pillow 13.0.0 に固定）。1200×1700 のグレースケール JPEG
   で、コマ枠・スクリーントーン・集中線・吹き出しを、パスの sha256 から作った種で

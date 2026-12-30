@@ -173,6 +173,167 @@ final class ShelfWhileReadingTests: XCTestCase {
         XCTAssertEqual(drawn, 2)
     }
 
+    // MARK: - The system's bars
+
+    /// The status bar's height is the shelf's, too: as it goes, everything
+    /// under the book is laid out anew. In the second frame of the first
+    /// turn, that took most of the frame.
+    func testTheBarsOutliveTheChromeUntilThePageLiesStill() async throws {
+        let engine = Engine()
+        let session = await opened(engine)
+        defer { session.close() }
+        XCTAssertTrue(session.barsVisible)
+
+        session.turn(.next)
+        engine.isSliding = true
+        XCTAssertFalse(session.chromeVisible)
+        XCTAssertTrue(session.barsVisible, "gone as the page sets out")
+        try await Task.sleep(for: ReaderSession.barsDelay * 3)
+        XCTAssertTrue(session.barsVisible, "gone under a moving page")
+
+        engine.isSliding = false
+        session.engineDidSettle(on: 1)
+        XCTAssertTrue(session.barsVisible, "gone in the frame the page lands in")
+        let gone = await eventually { !session.barsVisible }
+        XCTAssertTrue(gone)
+    }
+
+    /// The next turn sets out before the bars' time has come, again and again.
+    func testTheBarsWaitForTheLastOfManyTurns() async throws {
+        let engine = Engine()
+        let session = await opened(engine)
+        defer { session.close() }
+        for spread in 1...6 {
+            session.turn(.next)
+            engine.isSliding = true
+            try await Task.sleep(for: ReaderSession.barsDelay * 0.8)
+            engine.isSliding = false
+            let landing = ContinuousClock.now
+            session.engineDidSettle(on: spread)
+            try await Task.sleep(for: ReaderSession.barsDelay * 0.4)
+            // On a machine that was held up for that long they may be gone.
+            guard ContinuousClock.now - landing < ReaderSession.barsDelay else { break }
+            XCTAssertTrue(session.barsVisible, "gone between turns \(spread) and \(spread + 1)")
+        }
+        let gone = await eventually { !session.barsVisible }
+        XCTAssertTrue(gone)
+    }
+
+    /// A page is enlarged as soon as it has landed, and moved about: nobody
+    /// tells of the end of that.
+    func testTheBarsWaitForWhateverMovesNext() async throws {
+        let engine = Engine()
+        let session = await opened(engine)
+        defer { session.close() }
+        session.turn(.next)
+        session.engineDidSettle(on: 1)
+        engine.isSliding = true
+        try await Task.sleep(for: ReaderSession.barsDelay * 3)
+        XCTAssertTrue(session.barsVisible)
+        engine.isSliding = false
+        let gone = await eventually { !session.barsVisible }
+        XCTAssertTrue(gone)
+    }
+
+    /// A step down a long page lands nowhere: it ends where the page rests.
+    func testTheBarsWaitForTheEndOfAStep() async throws {
+        let engine = Engine()
+        let session = await opened(engine)
+        defer { session.close() }
+        session.turn(.next)
+        engine.isSliding = true
+        try await Task.sleep(for: ReaderSession.barsDelay * 0.8)
+        engine.isSliding = false
+        let rest = ContinuousClock.now
+        session.stripRested()
+        try await Task.sleep(for: ReaderSession.barsDelay * 0.4)
+        if ContinuousClock.now - rest < ReaderSession.barsDelay {
+            XCTAssertTrue(session.barsVisible, "counted from the step's start")
+        }
+        let gone = await eventually { !session.barsVisible }
+        XCTAssertTrue(gone)
+    }
+
+    /// A finger can take its time on a long page: the bars do not stay over
+    /// it for that long.
+    func testAFingerOnALongPageTakesTheBarsWithTheChrome() async throws {
+        let engine = Engine()
+        let session = await opened(engine)
+        defer { session.close() }
+        engine.isSliding = true
+        session.stripMoved(to: 40)
+        XCTAssertFalse(session.chromeVisible)
+        XCTAssertFalse(session.barsVisible)
+
+        // The page was turned to a moment ago: the chrome is gone already.
+        session.toggleChrome()
+        XCTAssertTrue(session.barsVisible)
+        session.turn(.next)
+        XCTAssertFalse(session.chromeVisible)
+        XCTAssertTrue(session.barsVisible)
+        session.stripMoved(to: 80, hidesChrome: false)
+        XCTAssertTrue(session.barsVisible, "it may still turn out to be a tap")
+        session.stripMoved(to: 80)
+        XCTAssertFalse(session.barsVisible)
+    }
+
+    /// The end face comes and goes in place: no page sets out.
+    func testTheBarsGoWithTheChromeAtTheEnd() async throws {
+        let engine = Engine()
+        let session = await opened(engine, at: Self.pages.count - 1)
+        defer { session.close() }
+        session.turn(.next)
+        XCTAssertTrue(session.endReached)
+        XCTAssertFalse(session.chromeVisible)
+        XCTAssertFalse(session.barsVisible)
+        session.toggleChrome()
+        XCTAssertTrue(session.barsVisible)
+        session.turn(.previous)
+        XCTAssertFalse(session.endReached)
+        XCTAssertFalse(session.chromeVisible)
+        XCTAssertFalse(session.barsVisible)
+    }
+
+    /// Closed while the page is under way, it ends nothing later.
+    func testNothingBecomesOfTheBarsOfAClosedBook() async throws {
+        let engine = Engine()
+        let session = await opened(engine)
+        session.turn(.next)
+        session.close()
+        session.stripRested()
+        try await Task.sleep(for: ReaderSession.barsDelay * 3)
+        XCTAssertTrue(session.barsVisible)
+    }
+
+    /// Nothing moves: the bars come and go with the chrome.
+    func testTheBarsGoWithTheChromeOverAPageThatLiesStill() async throws {
+        let engine = Engine()
+        let session = await opened(engine)
+        defer { session.close() }
+        // After a turn as before the first one.
+        session.turn(.next)
+        session.engineDidSettle(on: 1)
+        session.toggleChrome()
+        for visible in [false, true, false] {
+            session.toggleChrome()
+            XCTAssertEqual(session.chromeVisible, visible)
+            XCTAssertEqual(session.barsVisible, visible)
+        }
+    }
+
+    /// Asked for again before the bars were gone, the chrome keeps them.
+    func testTheChromeShownAgainKeepsTheBars() async throws {
+        let engine = Engine()
+        let session = await opened(engine)
+        defer { session.close() }
+        session.turn(.next)
+        session.engineDidSettle(on: 1)
+        session.toggleChrome()
+        XCTAssertTrue(session.chromeVisible)
+        try await Task.sleep(for: ReaderSession.barsDelay * 3)
+        XCTAssertTrue(session.barsVisible)
+    }
+
     // MARK: - Fixtures
 
     nonisolated private static let pages = (0..<9).map { "p\($0).jpg" }
