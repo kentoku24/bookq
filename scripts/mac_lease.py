@@ -1372,13 +1372,38 @@ def worktree_is_merged(worktree: str) -> bool:
     return False
 
 
-def process_cwds():
-    """Return (process cwds, scan_failed); failure is fail-closed for GC."""
+def scan_pid_set(pids):
+    if pids is None:
+        return None
+    out = set()
+    for pid in pids:
+        try:
+            out.add(int(pid))
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
+def process_cwds(pids=None):
+    """Return (process cwds, scan_failed); failure is fail-closed for GC.
+
+    GC already has a process-table snapshot. Inspect the kernel state for
+    those visible pids rather than every unrelated process on a shared CI
+    machine: an unreadable or concurrently disappearing pid outside the
+    snapshot must not make every recorded output look permanently busy.
+    """
     cwds = set()
+    wanted = scan_pid_set(pids)
     proc = Path("/proc")
     if proc.is_dir():
+        if wanted is not None and not wanted:
+            return cwds, False
         failed = False
-        for child in proc.iterdir():
+        if wanted is None:
+            children = list(proc.iterdir())
+        else:
+            children = [proc / str(pid) for pid in sorted(wanted)]
+        for child in children:
             if not child.name.isdigit():
                 continue
             try:
@@ -1396,8 +1421,13 @@ def process_cwds():
             except Exception:
                 failed = True
         return cwds, failed
+    if wanted is not None and not wanted:
+        return cwds, False
+    command = ["lsof", "-a", "-d", "cwd", "-Fn"]
+    if wanted is not None:
+        command += ["-p", ",".join(str(pid) for pid in sorted(wanted))]
     try:
-        cp = subprocess.run(["lsof", "-a", "-d", "cwd", "-Fn"], text=True,
+        cp = subprocess.run(command, text=True,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             timeout=8)
     except Exception:
@@ -1444,7 +1474,7 @@ def fmt_size(n: int) -> str:
     return f"{n}B"
 
 
-def directory_has_open_files(path_s: str) -> bool:
+def directory_has_open_files(path_s: str, pids=None) -> bool:
     """Conservative open-file check for a DerivedData tree.
 
     Linux exposes fds cheaply through /proc. macOS has no equivalent stable
@@ -1455,13 +1485,18 @@ def directory_has_open_files(path_s: str) -> bool:
     """
     if not path_s or not Path(path_s).exists():
         return False
+    wanted = scan_pid_set(pids)
     proc = Path("/proc")
     if proc.is_dir():
+        if wanted is not None and not wanted:
+            return False
         root = os.path.realpath(path_s)
-        for pid_dir in proc.iterdir():
-            if not pid_dir.name.isdigit():
-                continue
-            fd_dir = pid_dir / "fd"
+        if wanted is None:
+            fd_dirs = [pid_dir / "fd" for pid_dir in proc.iterdir()
+                       if pid_dir.name.isdigit()]
+        else:
+            fd_dirs = [proc / str(pid) / "fd" for pid in sorted(wanted)]
+        for fd_dir in fd_dirs:
             try:
                 fds = list(fd_dir.iterdir())
             except Exception:
@@ -1502,13 +1537,14 @@ def gc_collect(home: Path, root: Path):
     with GlobalLock(home):
         active = refresh_active_locked(home)
     records = load_derived_records(home)
-    cwds, cwd_scan_failed = process_cwds()
     try:
         procs = process_table()
         process_scan_failed = False
     except ProcessScanError:
         procs = []
         process_scan_failed = True
+    scan_pids = [proc.get("pid") for proc in procs]
+    cwds, cwd_scan_failed = process_cwds(scan_pids)
     now = time.time()
     stale_after = stale_days() * 86400
     active_paths, active_worktrees = active_lease_sets(active)
@@ -1556,7 +1592,7 @@ def gc_collect(home: Path, root: Path):
                 if dd in cmd or any(path in cmd for path in wts):
                     in_use = True
                     break
-        if reasons and not in_use and directory_has_open_files(dd):
+        if reasons and not in_use and directory_has_open_files(dd, scan_pids):
             in_use = True
         if reasons and (process_scan_failed or cwd_scan_failed):
             # Without argv/cwd visibility GC cannot prove that the output is

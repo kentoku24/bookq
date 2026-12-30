@@ -732,10 +732,13 @@ def test_the_real_process_list_finds_xcodebuild(lease_env):
         f"platform=iOS Simulator,id={D1}",
     ])
     try:
+        # The xdist CI shard can be heavily oversubscribed while Rust test
+        # servers start on other workers. Keep this state-based, but give the
+        # tiny native process enough time to reach exec and appear in ps.
         assert wait_until(lambda: foreign.poll() is None and any(
             str(fake) in line for line in subprocess.run(
-                ["/bin/ps", "-axo", "pid=,ppid=,command="],
-                text=True, stdout=subprocess.PIPE).stdout.splitlines()))
+                ["/bin/ps", "-ww", "-axo", "pid=,ppid=,command="],
+                text=True, stdout=subprocess.PIPE).stdout.splitlines()), timeout=15)
         cp = run_lease(le, run_args(
             D1, [sys.executable, "-c", "print('must-not-run')"],
             extra=["--no-wait"]))
@@ -1876,12 +1879,17 @@ def test_gc_keeps_what_is_in_use(lease_env):
     try:
         assert sleeper.stdout is not None
         assert sleeper.stdout.readline().strip() == b"ready"
+        # GC follows the process-table snapshot when inspecting kernel cwd/fd
+        # state. Include the real holder in that fake table without putting
+        # the secret-ish target path in argv: the fd scan must find it.
+        le.ps_out.write_text(f"{sleeper.pid} 1 python holder.py\n")
         cp = run_lease(le, ["gc", "--apply"])
         assert cp.returncode == 0, cp.stderr + cp.stdout
         assert dd.exists()
     finally:
         sleeper.kill()
         sleeper.wait(timeout=3)
+        le.ps_out.write_text("")
     cp = run_lease(le, ["gc", "--apply"])
     assert cp.returncode == 0
     assert not dd.exists()
