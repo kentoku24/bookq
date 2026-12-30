@@ -27,6 +27,7 @@ final class ShadeWindow: UIWindow {
         isMultipleTouchEnabled = true
         set(vigil.darkness, over: 0)
         vigil.darken = { [weak self] in self?.set($0, over: $1) }
+        followSlider()
         isHidden = false
         followStatusBar()
     }
@@ -43,6 +44,22 @@ final class ShadeWindow: UIWindow {
         settleTouches()
         UIView.animate(withDuration: seconds, delay: 0, options: .beginFromCurrentState) {
             self.root.view.alpha = darkness
+        }
+    }
+
+    /// 「さらに暗く」 is moved in this window or in another. The shade watches
+    /// the setting itself: SwiftUI, moments after a full screen of UIKit's
+    /// took the shelf out of the window, stops updating the shelf and with it
+    /// any `onChange` there.
+    private func followSlider() {
+        withObservationTracking {
+            _ = vigil.shade
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                self.set(self.vigil.darkness, over: Vigil.adjusting)
+                self.followSlider()
+            }
         }
     }
 

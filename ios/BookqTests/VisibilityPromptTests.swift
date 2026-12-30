@@ -45,7 +45,7 @@ final class VisibilityPromptTests: XCTestCase {
             let sent = Self.puts.count
             if req.httpMethod == "PUT" {
                 if sent == 1 { await answers?.wait() }
-                return sent <= puts.count ? puts[sent - 1] : .init(status: 500, body: Data())
+                return puts.indices.contains(sent - 1) ? puts[sent - 1] : .init(status: 500, body: Data())
             }
             return puts.prefix(sent).last { $0.status == 200 } ?? Self.snapshot(rev: 1, hidden)
         }

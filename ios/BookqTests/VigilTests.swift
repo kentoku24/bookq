@@ -51,6 +51,10 @@ final class VigilTests: XCTestCase {
             window.rootViewController = nil
         }
         windows = []
+        // A shade goes with its window, and the next test counts them.
+        let scene = try appScene()
+        let gone = await eventually { self.shades(in: scene).count == 1 }
+        XCTAssertTrue(gone, "a shade is still over the app")
         defaults.removePersistentDomain(forName: suiteName)
         UserDefaults.standard.removeObject(forKey: ReadingProgressStore.storageKey(scope: Self.scope))
         try? FileManager.default.removeItem(at: root)
@@ -680,8 +684,8 @@ final class VigilTests: XCTestCase {
 
         _ = await openBook(vigil)
         prefs.shade = 1
-        vigil.shadeChanged()
-        XCTAssertEqual(try XCTUnwrap(shade.rootViewController?.view.alpha), 0.7, accuracy: 0.001)
+        let dark = await eventually { abs((shade.rootViewController?.view.alpha ?? 0) - 0.7) < 0.001 }
+        XCTAssertTrue(dark, "the shade does not follow the slider")
         XCTAssertEqual(shade.rootViewController?.view.backgroundColor, .black)
         XCTAssertFalse(shade.isUserInteractionEnabled)
         XCTAssertNil(shade.hitTest(middle, with: nil))
@@ -962,6 +966,8 @@ final class VigilTests: XCTestCase {
         shelf.present(reader, animated: false)
         let taken = await eventually { shelf.view.window == nil }
         XCTAssertTrue(taken, "the shelf is still in the window")
+        // SwiftUI goes on updating the shelf for a moment, and then no more.
+        await settle(0.5)
         try await check("the shelf is out of the window")
         shelf.dismiss(animated: false)
         let back = await eventually { shelf.view.window === window }
