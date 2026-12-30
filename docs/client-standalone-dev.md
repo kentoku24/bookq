@@ -56,7 +56,7 @@ install_spec_routes(page, scenario={"getTree": [(202, "index_building"), (200, "
 `-serverURL` は既存の仕組み (docs/ios-app.md) をそのまま使う:
 
 ```bash
-xcrun simctl launch <udid> dev.bookq.reader -serverURL http://localhost:4010
+python3 scripts/mac_lease.py run --device <udid> -- xcrun simctl launch <udid> dev.bookq.reader -serverURL http://localhost:4010
 ```
 
 単体テストは `ios/BookqTests/SpecExamples.swift` 経由で bundle を読む:

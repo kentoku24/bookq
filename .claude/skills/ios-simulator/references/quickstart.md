@@ -1,12 +1,12 @@
 # Quickstart — 4-Step
 
 ```bash
-# 1. シミュレータを起動
-xcrun simctl boot "iPhone 13" 2>/dev/null; open -a Simulator
+# 1. Simulator.app を開く（端末の boot は step 3 の helper が lease 経由で行う）
+open -a Simulator
 # 2. dev 環境を立てる（fixture 推奨：実データを汚さない）
 ./dev.sh up demo --fixture
 # 3. Simulator の Safari で開く
-xcrun simctl openurl booted "https://dev-demo.<your-tailnet>.ts.net"
+./scripts/open-simulator.sh "https://dev-demo.<your-tailnet>.ts.net"
 # 4. スクショを取る
 xcrun simctl io booted screenshot /tmp/sim.png
 ```
@@ -34,7 +34,7 @@ helper は `https://…` と loopback の `http://127.0.0.1|localhost` だけ受
 720x1080 のページに 40px グリッド、巨大な `EP<n>` / `P<i>/<n>`、初頁 `START` / 末頁 `END` バッジ、`L`/`R` ラベル、拡大時のみ読める細字が入っている。
 
 ```bash
-xcrun simctl openurl booted "http://127.0.0.1:8080/#/view/zoom_episodes/series/ep-1?p=4"   # ep-1 の最終頁
+./scripts/open-simulator.sh "http://127.0.0.1:8080/#/view/zoom_episodes/series/ep-1?p=4"   # ep-1 の最終頁
 # 左 45% をタップ → EP2 START に切り替われば境界 OK。ピンチ後は細字 "EP1-P5/5 ..." が読めれば OK。
 ```
 
@@ -42,7 +42,7 @@ xcrun simctl openurl booted "http://127.0.0.1:8080/#/view/zoom_episodes/series/e
 
 ヘルパーは内部で `xcrun simctl bootstatus "$DEVICE" -b` ポーリング（最大30秒）で起動を待つため、初回 boot でも `sleep 2` 失敗を避けられる。
 
-`simslim` (`brew install mobai-app/tap/simslim`) が入っていれば open 時に不要デーモン ~160個を自動停止する（実測 6.6GB→2.7GB、`web` カテゴリは Safari 検証のため残す。永続 override なので以後の boot も slim）。`SIMSLIM=0` で無効化。直接 `simctl boot` した場合は自動適用されないので、helper 経由で開くか `simslim on <udid>` を実行すること。
+`simslim` (`brew install mobai-app/tap/simslim`) が入っていれば open 時に不要デーモン ~160個を自動停止する（実測 6.6GB→2.7GB、`web` カテゴリは Safari 検証のため残す。永続 override なので以後の boot も slim）。`SIMSLIM=0` で無効化。helper を経由しない boot では自動適用されないので、helper 経由で開くか `simslim on <udid>` を実行すること。
 
 動画が必要な場合（Chromium の `video-verification` ではなく Simulator ネイティブ）:
 
@@ -64,5 +64,5 @@ Simulator GUI 無しで `simctl` + `idb` が完結する (Simulator.app が見�
 
 - 開く URL には `?perf=1` を付ける (**`#` の前**, 例 `.../?perf=1#/view/...`) — ビューア内蔵 HUD (`app.js`) がタップ→ターン間の計測を表示する
 - 座標は**ポイント** (iPhone 13 は 390×844)、Retina ピクスポではない
-- コード変更後の再確認は **`xcrun simctl shutdown` → `boot`** で fresh セッションにする (Safari が古い `static/app.js` をキャッシュするため)
+- コード変更後の再確認は **`./scripts/open-simulator.sh shutdown --udid <UDID>` のあと URL を開き直す**ことで fresh セッションにする (Safari が古い `static/app.js` をキャッシュするため)
 - 詳細 (`references/tap-driving.md`): ジェスチャ分類・HUD 判読・idb 罠・dev env の local モード再 up 事故

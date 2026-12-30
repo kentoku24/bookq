@@ -14,7 +14,8 @@ Real Safari via `xcrun simctl` (Tier2). `BROWSER=webkit` is Tier1 emulation on C
 Simulator state changes and Xcode build/test work are machine-wide scarce
 resources. Do **not** invoke mutating `simctl` subcommands or
 `xcodebuild build/test` directly: use `./scripts/open-simulator.sh`,
-`.github/scripts/ios-ui-test.sh`, `scripts/ios-perf-turns.sh`, or an explicit
+`./scripts/sim-gesture-battery.sh`, `.github/scripts/ios-ui-test.sh`,
+`scripts/ios-perf-turns.sh`, or an explicit
 `python3 scripts/mac_lease.py run --device <UDID-or-name> -- <command>`.
 Those entry points serialize same-device work across worktrees; read-only
 `simctl list`/screenshot commands remain direct. `sim-teardown.sh` is the
@@ -39,7 +40,7 @@ Not for: pure API/logic (`pytest`), Chromium motion (`video-verification`), 7-da
 | Next device (Android) | Android 15 1920x1200 Unisoc T620 2.2GHz / Mali-G57 — real hardware |
 | Preflight | `./scripts/open-simulator.sh check` |
 | List devices | `./scripts/open-simulator.sh list` |
-| **Drive taps (agent)** | `idb ui tap x y --udid <udid>` / **`./scripts/sim-gesture-battery.sh <url>`** — details `references/tap-driving.md` |
+| **Drive taps (agent)** | **`./scripts/sim-gesture-battery.sh <url>`** (holds one lease for open→gestures→evidence) / single `idb ui tap x y --udid <udid>` — details `references/tap-driving.md` |
 | Screenshot | `./scripts/open-simulator.sh screenshot /tmp/sim.png` |
 | Video (Simulator) | `xcrun simctl io booted recordVideo /tmp/sim.mp4` |
 | Full verify | `./scripts/open-simulator.sh verify` |
@@ -57,7 +58,7 @@ Details: `references/quickstart.md`, `references/devices.md`.
    First paint may show **「0 folders」** — the first `/api/v1/tree` scan is slow. Reload (`open_url` again) before suspecting the mount; confirm with `docker inspect <viewer> --format '{{json .Mounts}}'` only if it persists.
 4. **Drive feature**: Test offline / storage bar / spread / PWA in real Safari. Do not rely on `curl`.
    タップ・ゆるドリフト・スワイプまでエージェントが叩くなら `./scripts/sim-gesture-battery.sh <url>`
-   (idb 必須, 方法論と罠は `references/tap-driving.md` — 座標はポイント, `?perf=1` は `#` の前, キャッシュ退避に shutdown→boot)。
+   (idb 必須。スクリプト全体が 1 つの mac lease を保持し、URL open から証跡取得まで同一 UDID に固定する。方法論と罠は `references/tap-driving.md` — 座標はポイント, `?perf=1` は `#` の前, キャッシュ退避に shutdown→boot)。
 5. **Capture**: `./scripts/open-simulator.sh screenshot .omo/evidence/sim.png` (or `recordVideo`).
 6. **Teardown (mandatory)**: `./scripts/sim-teardown.sh` — sim 検証の終了 = このスクリプトの実行 + CPU 監査合格。shutdown・Clone 削除・idb/diagnose 残留 kill をまとめて行い、sim 系プロセスが CPU を消費し続けていれば非0終了する。`--dev-env <name>` で検証用 dev 環境の down まで一括。詳細: `references/teardown.md`.
    - `xcodebuild test` を検証に使った場合は**終了まで poll してから**片付けること — 完了後の `simctl diagnose` 収集段階で放置すると孤児 simruntime プロセスが CPU を空転させる (実害あり)。
