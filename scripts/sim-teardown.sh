@@ -77,8 +77,9 @@ rest = sys.argv[4:]
 def mac_lease_owns(target: str) -> bool:
     """True when the calling command tree already holds mac_lease (#797).
 
-    The mac_lease flock is deliberately not inherited by children (a child
-    must not keep the device locked after the lease process dies). Cleanup
+    The real command does not inherit the lease flock fd. mac_lease keeps
+    the device tokens in its trusted supervisor until the command tree exits,
+    so a killed wrapper cannot release them underneath orphaned work. Cleanup
     running inside that lease is nevertheless the owner's own controlled
     operation, so it may proceed; the outer flock still excludes every other
     worktree for the operation's lifetime.
