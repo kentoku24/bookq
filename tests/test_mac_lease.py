@@ -280,6 +280,20 @@ def test_xcodebuild_outside_the_lease_counts_as_in_use(lease_env):
         cleanup_processes([p])
 
 
+def test_xcodebuild_on_another_device_does_not_block(lease_env):
+    le = lease_env
+    log = le.tmp / "events.log"
+    le.ps_out.write_text(
+        f"988 1 xcodebuild test-without-building -destination platform=iOS Simulator,id={D1}\n"
+    )
+    p = spawn_lease(le, run_args(D2, worker_cmd(le, log, "other-device", 0.1)))
+    try:
+        assert wait_until(lambda: "other-device" in events(log), timeout=1.5)
+        assert wait_process(p) == 0
+    finally:
+        cleanup_processes([p])
+
+
 def test_a_measurement_disturbed_from_outside_is_not_a_pass(lease_env):
     le = lease_env
     log = le.tmp / "events.log"
@@ -296,6 +310,50 @@ def test_a_measurement_disturbed_from_outside_is_not_a_pass(lease_env):
         assert "測り直し" in err or "remeasure" in err.lower() or "disturbed" in err.lower()
     finally:
         cleanup_processes([p])
+
+
+def test_managed_xcodebuild_does_not_disturb_measurement(lease_env):
+    le = lease_env
+    log = le.tmp / "events.log"
+    p = spawn_lease(le, run_args(
+        D1, worker_cmd(le, log, "measure", 0.7), measure=True))
+    try:
+        assert wait_for_status(le, lambda s: len(s["active"]) == 1)
+        # A build/test inside the lease is expected during ios-perf-turns.sh.
+        # It is a descendant of the lease process, not foreign interference.
+        le.ps_out.write_text(
+            f"976 {p.pid} xcodebuild test-without-building -destination platform=iOS Simulator,id={D1}\n"
+        )
+        assert wait_process(p) == 0
+    finally:
+        cleanup_processes([p])
+
+
+def test_verify_style_sim_owner_lock_is_respected(lease_env):
+    le = lease_env
+    log = le.tmp / "events.log"
+    ready = le.tmp / "owner-ready"
+    holder = le.tmp / "owner-holder.py"
+    lock_path = le.owners / f"{D1}.lock"
+    holder.write_text(
+        "import fcntl, os, sys, time\n"
+        f"fd = os.open({str(lock_path)!r}, os.O_RDWR | os.O_CREAT, 0o644)\n"
+        "fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        f"open({str(ready)!r}, 'w').write('ready')\n"
+        "time.sleep(20)\n"
+    )
+    owner = subprocess.Popen([sys.executable, str(holder)])
+    try:
+        assert wait_until(lambda: ready.exists(), timeout=2)
+        cp = run_lease(le, run_args(
+            D1, worker_cmd(le, log, "nowait", 0.1), extra=["--no-wait"]))
+        assert cp.returncode == 75
+    finally:
+        owner.kill()
+        owner.wait(timeout=3)
+    cp = run_lease(le, run_args(D1, worker_cmd(le, log, "after-owner", 0.05)))
+    assert cp.returncode == 0
+    assert "after-owner" in events(log)
 
 
 def test_status_names_the_owner_and_the_queue(lease_env):
@@ -467,8 +525,25 @@ def test_gc_keeps_what_is_in_use(lease_env):
     dd = le.derived / "Bookq-ci-busy"
     lease_once_with_derived(le, wt, dd)
     age_record_for(le, dd)
-    sleeper = subprocess.Popen(["sleep", "20"], cwd=wt)
+    open_me = dd / "open-file"
+    open_me.write_text("x")
+    holder = le.tmp / "holder.py"
+    holder.write_text(
+        "import os, time\n"
+        "f = open(os.environ['OPEN_TARGET'], 'rb')\n"
+        "print('ready', flush=True)\n"
+        "time.sleep(20)\n"
+    )
+    env = os.environ.copy()
+    env["OPEN_TARGET"] = str(open_me)
+    # The path appears neither in argv nor in cwd: GC has to inspect the
+    # process's open files, not just guess from its command line.
+    sleeper = subprocess.Popen(
+        [sys.executable, str(holder)], cwd=le.tmp, env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
+        assert sleeper.stdout is not None
+        assert sleeper.stdout.readline().strip() == b"ready"
         cp = run_lease(le, ["gc", "--apply"])
         assert cp.returncode == 0, cp.stderr + cp.stdout
         assert dd.exists()

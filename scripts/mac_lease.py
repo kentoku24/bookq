@@ -399,7 +399,14 @@ def eligibility_locked(home: Path, entry: dict):
     blockers = []
 
     for proc in foreign:
-        blockers.append({"kind": "foreign-xcodebuild", "process": proc})
+        foreign_keys = proc.get("devices") or []
+        # C5 is device-scoped for ordinary runs: an explicit destination on
+        # another simulator must not erase C2 parallelism. Measurements are
+        # CPU-sensitive and always wait. An xcodebuild whose device cannot be
+        # determined (for example one hidden in an .xctestrun) is treated
+        # conservatively as touching every device.
+        if measure or not foreign_keys or overlapping(keys, foreign_keys):
+            blockers.append({"kind": "foreign-xcodebuild", "process": proc})
 
     for other in entries:
         if other.get("lease_id") == entry.get("lease_id"):
@@ -413,8 +420,10 @@ def eligibility_locked(home: Path, entry: dict):
         other_keys = other.get("device_keys") or []
         if other.get("measure"):
             blockers.append({"kind": "queued-measurement", "entry": other})
-        elif not measure and overlapping(keys, other_keys):
-            # FIFO is exact for executions touching the same device.
+        elif measure or overlapping(keys, other_keys):
+            # One ordering rule covers C1-C3: an execution starts only when
+            # it conflicts with no earlier queue entry. Measurements conflict
+            # with everything; ordinary runs conflict on shared devices.
             blockers.append({"kind": "queued-device", "entry": other})
 
     for current in active:
@@ -540,26 +549,31 @@ def acquire_lease(home: Path, entry: dict, no_wait=False) -> Lease | None:
             if eligible:
                 device_fds: dict[str, int] = {}
                 failed = False
+                failed_info = None
                 for key in keys:
-                    lock, _info = device_lock_paths(key)
+                    lock, info = device_lock_paths(key)
                     try:
                         fd = os.open(str(lock), os.O_RDWR | os.O_CREAT, 0o644)
                     except OSError:
                         failed = True
+                        failed_info = info
                         break
                     try:
                         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except OSError:
                         os.close(fd)
                         failed = True
+                        failed_info = info
                         break
                     device_fds[key] = fd
                 if failed:
                     for fd in device_fds.values():
                         os.close(fd)
+                    owner = read_json(failed_info) if failed_info else None
                     blockers = [{"kind": "active", "entry": {
-                        "worktree": "another worktree", "command": "device flock",
-                        "started_at": "unknown"}}]
+                        "worktree": (owner or {}).get("worktree") or "outside mac_lease",
+                        "command": (owner or {}).get("label") or "device flock",
+                        "started_at": (owner or {}).get("acquired_at") or "unknown"}}]
                 else:
                     lease_id = entry["lease_id"]
                     active_lock = active_lock_path(home, lease_id)
@@ -780,7 +794,14 @@ def worktree_is_merged(worktree: str) -> bool:
     if not worktree or not Path(worktree).exists():
         return False
     rc, branch = git_output(worktree, "symbolic-ref", "--quiet", "--short", "HEAD")
-    if rc != 0 or not branch or branch in ("main", "master"):
+    if rc != 0 or not branch:
+        # Review/scratch worktrees are often detached. A detached HEAD whose
+        # commit is already on origin/main is just as merged as a feature
+        # branch tip that is an ancestor of it.
+        rc, branch = git_output(worktree, "rev-parse", "HEAD")
+        if rc != 0 or not branch:
+            return False
+    elif branch in ("main", "master"):
         return False
     for base in ("origin/main", "origin/master"):
         rc, _ = git_output(worktree, "rev-parse", "--verify", base)
@@ -854,6 +875,47 @@ def fmt_size(n: int) -> str:
     return f"{n}B"
 
 
+def directory_has_open_files(path_s: str) -> bool:
+    """Conservative open-file check for a DerivedData tree.
+
+    Linux exposes fds cheaply through /proc. macOS has no equivalent stable
+    API from Python, so use a targeted recursive lsof query rather than a
+    machine-wide lsof scan (which can take minutes on a busy desktop).
+    Timeout/error is treated as in-use: C11 prioritises never deleting an
+    active artifact over reclaiming it quickly.
+    """
+    if not path_s or not Path(path_s).exists():
+        return False
+    proc = Path("/proc")
+    if proc.is_dir():
+        root = os.path.realpath(path_s)
+        for pid_dir in proc.iterdir():
+            if not pid_dir.name.isdigit():
+                continue
+            fd_dir = pid_dir / "fd"
+            try:
+                fds = list(fd_dir.iterdir())
+            except Exception:
+                continue
+            for fd in fds:
+                try:
+                    target = os.path.realpath(fd)
+                except Exception:
+                    continue
+                if path_is_within(target, root):
+                    return True
+        return False
+    try:
+        cp = subprocess.run(["lsof", "+D", path_s, "-Fn"], text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            timeout=15)
+    except subprocess.TimeoutExpired:
+        return True
+    except Exception:
+        return True
+    return any(line.startswith("n/") for line in cp.stdout.splitlines())
+
+
 def load_derived_records(home: Path):
     records = []
     for path in sorted((home / "derived").glob("*.json")):
@@ -911,6 +973,8 @@ def gc_collect(home: Path, root: Path):
                 if dd in cmd or (wt and wt in cmd):
                     in_use = True
                     break
+        if reasons and not in_use and directory_has_open_files(dd):
+            in_use = True
 
         item = {
             "path": dd,
@@ -1082,6 +1146,8 @@ def run_command(args) -> int:
             return 126
         update_child_pid(home, lease, proc.pid)
         rc, disturbed = wait_for_child(home, lease, proc, bool(args.measure))
+        if derived:
+            register_derived(home, derived, worktree, lease.meta["lease_id"])
         if disturbed:
             print("mac_lease: lease 管理外の xcodebuild を検知したため、この性能測定は"
                   "有効な結果として扱いません。混雑が収まった後に測り直してください "

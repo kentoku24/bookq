@@ -18,7 +18,7 @@ XCODEBUILD_RE = re.compile(r"(?:^|[/\s])xcodebuild(?:\s|$)")
 XCODEBUILD_ACTION_RE = re.compile(
     r"(?:^|\s)(?:build|build-for-testing|test|test-without-building|archive)(?:\s|$)")
 SIMCTL_MUTATION_RE = re.compile(
-    r"(?:^|[\s;&|])(?:xcrun\s+)?simctl\s+"
+    r"(?:^|[\s;&|])(?:(?:\S*/)?xcrun\s+)?(?:\S*/)?simctl\s+"
     r"(?:boot|shutdown|erase|install|uninstall|create|delete|clone|openurl|launch|terminate)\b")
 
 
