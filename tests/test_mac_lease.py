@@ -401,6 +401,30 @@ def test_no_wait_exits_75(lease_env):
         cleanup_processes([owner])
 
 
+def test_ci_passes_through_without_queuing_or_simctl(lease_env):
+    le = lease_env
+    xcrun_log = le.tmp / "xcrun.log"
+    _write_exe(
+        le.bindir / "xcrun",
+        "#!/bin/sh\n"
+        f"echo xcrun \"$@\" >> {xcrun_log}\n"
+        "exit 0\n",
+    )
+    env = dict(le.env)
+    env["CI"] = "true"
+    log = le.tmp / "events.log"
+    cp = subprocess.run(
+        [sys.executable, str(MAC_LEASE), *run_args(
+            "not-a-simulator", worker_cmd(le, log, "ci", 0.02))],
+        cwd=le.tmp, env=env, text=True, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, timeout=8)
+    assert cp.returncode == 0, cp.stderr + cp.stdout
+    assert "ci" in events(log)
+    assert not xcrun_log.exists()
+    assert list((le.home / "queue").glob("*.json")) == []
+    assert list((le.home / "active").glob("*.json")) == []
+
+
 def test_a_nested_run_does_not_wait_for_itself(lease_env):
     le = lease_env
     log = le.tmp / "events.log"
@@ -411,6 +435,17 @@ def test_a_nested_run_does_not_wait_for_itself(lease_env):
     cp = run_lease(le, run_args(D1, nested), timeout=8)
     assert cp.returncode == 0, cp.stderr + cp.stdout
     assert "nested" in events(log)
+
+
+def test_the_four_entry_scripts_and_agent_rules_use_the_lease():
+    for rel in (
+        ".github/scripts/ios-ui-test.sh",
+        "scripts/ios-perf-turns.sh",
+        "scripts/open-simulator.sh",
+        "scripts/reader-sync/verify_drivers.py",
+        "AGENTS.md",
+    ):
+        assert "mac_lease" in (REPO_ROOT / rel).read_text(), rel
 
 
 def hook_run(command: str):
@@ -633,7 +668,7 @@ def test_no_device_is_created_or_cloned(lease_env):
     shell_command = (
         "xcrun simctl create bookq-ci-tests com.apple.CoreSimulator.SimType.iPhone-17 runtime; "
         "xcrun simctl clone " + D1 + " clone1; "
-        "xcodebuild test -project ios/Bookq.xcodeproj"
+        "xcodebuild test -parallel-testing-enabled YES -project ios/Bookq.xcodeproj"
     )
     cp = run_lease(le, run_args(D1, ["/bin/sh", "-c", shell_command]))
     assert cp.returncode == 0, cp.stderr + cp.stdout
@@ -642,3 +677,4 @@ def test_no_device_is_created_or_cloned(lease_env):
     assert "simctl clone" not in xcrun
     xcodebuild = xcodebuild_log.read_text()
     assert "-parallel-testing-enabled NO" in xcodebuild
+    assert "-parallel-testing-enabled YES" not in xcodebuild

@@ -668,9 +668,24 @@ import sys
 
 real = os.environ.get("BOOKQ_MAC_LEASE_REAL_XCODEBUILD") or "/usr/bin/xcodebuild"
 args = sys.argv[1:]
-if any(a in ("test", "test-without-building") for a in args) \
-        and "-parallel-testing-enabled" not in args:
-    args += ["-parallel-testing-enabled", "NO"]
+if any(a in ("test", "test-without-building") for a in args):
+    # Parallel test clones are never left behind by a leased local run.
+    # Normalize even an explicit YES: the lease entry point, not whichever
+    # nested script happens to invoke xcodebuild, owns this invariant.
+    normalized = []
+    have_flag = False
+    i = 0
+    while i < len(args):
+        if args[i] == "-parallel-testing-enabled":
+            normalized += [args[i], "NO"]
+            have_flag = True
+            i += 2  # replace any existing value
+        else:
+            normalized.append(args[i])
+            i += 1
+    if not have_flag:
+        normalized += ["-parallel-testing-enabled", "NO"]
+    args = normalized
 os.execv(real, [real] + args)
 '''
 
@@ -695,8 +710,17 @@ def write_if_changed(path: Path, content: str) -> None:
             return
     except Exception:
         pass
-    path.write_text(content)
-    path.chmod(0o755)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(content)
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
 
 
 def prepare_tool_shims(home: Path) -> Path:
@@ -1098,9 +1122,6 @@ def run_command(args) -> int:
 
     cwd = Path.cwd()
     devices = [str(x) for x in args.device]
-    canonical = [canonical_device(d) for d in devices]
-    device_keys = sorted({key for key, _udid in canonical})
-    udids = sorted({udid for _key, udid in canonical if udid})
     derived = normalize_derived(args.derived_data or [], cwd)
 
     # xcodebuild sometimes receives -derivedDataPath directly when users wrap
@@ -1113,9 +1134,21 @@ def run_command(args) -> int:
     ci = bool(os.environ.get("CI")) and not os.environ.get("BOOKQ_MAC_LEASE_FORCE")
     home = state_home()
     if ci:
+        # Actions runners are already job-isolated: pass the command through
+        # without even a read-only simctl probe, queue file, disk check, or
+        # tool shim. UDID-shaped inputs still populate the nested-lease env
+        # so scripts do not try to re-enter themselves.
+        device_keys = sorted(
+            "udid:" + d.upper() if is_udid(d) else "name:" + d
+            for d in devices)
+        udids = sorted(d.upper() for d in devices if is_udid(d))
         env = lease_child_env(device_keys, devices, udids, args.measure,
                               home, ci=True)
         return execute_child(command, env)
+
+    canonical = [canonical_device(d) for d in devices]
+    device_keys = sorted({key for key, _udid in canonical})
+    udids = sorted({udid for _key, udid in canonical if udid})
 
     if nested_lease_matches(device_keys, devices):
         env = lease_child_env(device_keys, devices, udids, args.measure,
