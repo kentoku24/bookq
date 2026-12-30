@@ -2210,9 +2210,18 @@ def test_sigint_cleanup_finishes_before_a_waiting_run_starts(lease_env):
         cleanup_processes([p for p in (owner, waiter) if p is not None])
 
 
-def test_gc_revalidates_a_candidate_that_becomes_active_after_collection(lease_env):
+def test_gc_revalidates_a_candidate_that_becomes_active_after_collection(
+        lease_env, monkeypatch):
     le = lease_env
     module = load_mac_lease_module()
+    # This case exercises gc_apply_candidates's lease-lock revalidation, not
+    # host process discovery. gc_collect runs in this pytest process, so
+    # without a controlled snapshot a busy Linux xdist worker can look like
+    # scan failure and make the candidate vanish before the race is tested.
+    monkeypatch.setattr(module, "process_table", lambda: [])
+    monkeypatch.setattr(module, "process_cwds", lambda pids=None: (set(), False))
+    monkeypatch.setattr(
+        module, "directory_has_open_files", lambda path, pids=None: False)
     wt = le.tmp / "race-wt"
     dd = le.derived / "Bookq-ci-race"
     lease_once_with_derived(le, wt, dd)
