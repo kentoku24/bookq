@@ -2078,6 +2078,7 @@ final class ReaderSession {
         // The book is on its way back to its place there, or the app is
         // leaving and what is still to be fetched goes by it.
         deps.progress.tellShelf()
+        deps.progress.settle()
         deps.progress.sync?.flush()
     }
 

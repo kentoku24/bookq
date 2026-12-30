@@ -1303,6 +1303,10 @@ ai/ios-reading-ux-rewrite 9e322b88 の `PerfMonitor` / `PerfHUD`（実行時に�
     2 秒止まったとき（`ReaderSession.shelfDelay`）と、アプリを離れるとき・閉じるとき
     （`flush`）にまとめて伝える（`tellShelf`）。`entries` そのものはすぐ変わる。自動保存の
     計画（`AutoKeeper`）も同じ合図で立て直す。`ShelfWhileReadingTests`。
+  - 読書位置の書き込み。同じ保存で全件を JSON にして UserDefaults へ書くと、1 回目は
+    最大 14ms かかり、2 回目のめくりの出だしに重なった。リーダーが棚を覆っている間は、直列の
+    キュー（`ReadingProgressStore.aside`）で書く。閉じるとき・アプリを離れるとき・
+    読み直すときは、書き終わるのを待つ（`settle`）。`ShelfWhileReadingTests`。
   - ページの部品作り。同時に要る 6 面分を、本を開くときと向きを変えたときに作っておく
     （`ReaderPagerController.fillPool`）。見開きでは、1 ページだけの面にも 2 ページ分持たせる。「再読み込み」などの失敗の表示は、失敗したページに
     だけ付ける（`PageImageView.showOrHideFailure`）。
