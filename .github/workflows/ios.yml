@@ -46,6 +46,7 @@ jobs:
               - ".github/scripts/ios-ui-test.sh"
               - ".github/scripts/ios-test-library.py"
               - "scripts/ios-release-hooks-check.sh"
+              - "scripts/mac_lease.py"
               - "rust/viewer-rs/**"
 
   # Job id doubles as the required-check context; it must be unique across
