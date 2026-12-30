@@ -33,17 +33,6 @@ WT_TAG=$(printf '%s' "$(git rev-parse --show-toplevel 2>/dev/null || pwd)" | sha
 DD="${DERIVED_DATA_PATH:-$HOME/Library/Developer/Xcode/DerivedData/Bookq-ci-$WT_TAG}"
 DEVICE_NAME="${IOS_DEVICE_NAME:-bookq-ci-tests}"
 
-# #797: local runs enter the user-wide mac lease before touching the
-# simulator or xcodebuild. In GitHub Actions mac_lease.py is a pass-through;
-# locally it also prevents simulator creation/parallel clones via its shims.
-if [ -z "${BOOKQ_MAC_LEASE_ID:-}" ]; then
-  exec python3 scripts/mac_lease.py run \
-    --device "$DEVICE_NAME" \
-    --derived-data "$DD" \
-    --label ios-ui-test \
-    -- "$SCRIPT_PATH" "$@"
-fi
-
 # 内蔵ディスクの事前チェック (CI には helper が無いので no-op)。
 if [[ -x "$HOME/.local/bin/disk-guard" ]]; then
   "$HOME/.local/bin/disk-guard" --check || {
@@ -103,9 +92,8 @@ DEVICE_NAME="${IOS_DEVICE_NAME:-bookq-ci-tests}"
 echo "== prepare simulator '$DEVICE_NAME' (app containers cleaned each run)"
 
 # Locate our device by name across all runtimes.
-UDID=""
-DEVNAME="$DEVICE_NAME"
-UDID="$(xcrun simctl list devices -j | python3 - "$DEVICE_NAME" <<'PY'
+find_device_udid() {
+  xcrun simctl list devices -j | python3 - "$DEVICE_NAME" <<'PY'
 import json, subprocess, sys
 name = sys.argv[1]
 devs = json.loads(subprocess.check_output(
@@ -116,7 +104,39 @@ for ds in devs.values():
             print(d["udid"])
             sys.exit(0)
 PY
-)"
+}
+UDID=""
+DEVNAME="$DEVICE_NAME"
+UDID="$(find_device_udid)"
+
+if [ -z "$UDID" ]; then
+  # First-time provisioning is the one simulator mutation performed before
+  # entering the lease: creation does not use the device yet, while the lease
+  # itself forbids create/clone. Serialize same-name creation locally so two
+  # worktrees cannot create duplicates while racing here.
+  PROVISION_DIR="$HOME/Library/Caches/bookq-ios-ui-test"
+  PROVISION_KEY="$(printf '%s' "$DEVICE_NAME" | shasum -a 256 | cut -c1-16)"
+  PROVISION_LOCK="$PROVISION_DIR/provision-$PROVISION_KEY.lock"
+  mkdir -p "$PROVISION_DIR" || {
+    echo "ERROR: cannot create simulator provisioning state dir: $PROVISION_DIR"
+    exit 1
+  }
+  if ! command -v shlock >/dev/null 2>&1; then
+    echo "ERROR: shlock is required to coordinate simulator provisioning"
+    exit 1
+  fi
+  provision_attempts=0
+  while ! shlock -f "$PROVISION_LOCK" -p $$ 2>/dev/null; do
+    provision_attempts=$((provision_attempts + 1))
+    if [ "$provision_attempts" -ge 120 ]; then
+      echo "ERROR: timed out acquiring simulator provisioning lock: $PROVISION_LOCK"
+      exit 1
+    fi
+    sleep 1
+  done
+  # Another worktree may have created it while we waited for the lock.
+  UDID="$(find_device_udid)"
+fi
 
 if [ -z "$UDID" ]; then
   # Create on the newest iOS runtime with the first available modern
@@ -159,9 +179,29 @@ udid = subprocess.check_output(
     text=True).strip()
 print(udid, pick["name"])
 PY
-)" || { echo "ERROR: could not create simulator"; exit 1; }
+)" || {
+    rm -f "$PROVISION_LOCK"
+    echo "ERROR: could not create simulator"
+    exit 1
+  }
   read -r UDID DEVNAME <<<"$SIMINFO"
   DEVNAME="$DEVICE_NAME ($DEVNAME)"
+  rm -f "$PROVISION_LOCK"
+fi
+if [ -n "${PROVISION_LOCK:-}" ]; then
+  rm -f "$PROVISION_LOCK"
+fi
+
+# #797: enter the user-wide lease after the one-time provisioning decision,
+# but before boot/erase/build/test. In GitHub Actions mac_lease.py is a
+# pass-through; locally it prevents simulator creation/parallel clones via
+# its shims for everything inside the leased execution.
+if [ -z "${BOOKQ_MAC_LEASE_ID:-}" ]; then
+  exec python3 scripts/mac_lease.py run \
+    --device "$UDID" \
+    --derived-data "$DD" \
+    --label ios-ui-test \
+    -- "$SCRIPT_PATH" "$@"
 fi
 
 # XCUITest `typeText` can only target a field whose keyboard focus is
