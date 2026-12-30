@@ -72,12 +72,10 @@ final class Vigil {
         self.darken = darken
     }
 
-    var darkness: Double { Shade.darkness(prefs.shade, isAsleep: isAsleep) }
+    /// 「さらに暗く」, one setting for all windows of the app.
+    var shade: Double { prefs.shade }
 
-    /// 「さらに暗く」 was moved, in this window or in another.
-    func shadeChanged() {
-        darken(darkness, Self.adjusting)
-    }
+    var darkness: Double { Shade.darkness(shade, isAsleep: isAsleep) }
 
     // MARK: - Reading
 

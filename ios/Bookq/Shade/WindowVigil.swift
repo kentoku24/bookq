@@ -6,15 +6,12 @@ import UIKit
 struct WindowVigil: ViewModifier {
     @State private var vigil = Vigil()
     @Environment(\.scenePhase) private var scenePhase
-    private let prefs = ReaderPreferences.shared
 
     func body(content: Content) -> some View {
         content
             .background { ShadeInstaller(vigil: vigil).accessibilityHidden(true) }
             .environment(vigil)
             .onChange(of: scenePhase, initial: true) { _, phase in vigil.sceneChanged(to: phase) }
-            // One setting for the app: the other windows follow the slider.
-            .onChange(of: prefs.shade) { vigil.shadeChanged() }
     }
 }
 
