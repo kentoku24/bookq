@@ -1029,6 +1029,17 @@ def gc_collect(home: Path, root: Path):
 
 def remove_tree(path_s: str) -> bool:
     path = Path(path_s)
+    resolved = path.resolve(strict=False)
+    # The record format is user-local, but a corrupted record must never be
+    # able to turn GC into a bulk delete of the home directory, a volume
+    # root, or the DerivedData root itself. Custom DerivedData paths are
+    # still allowed when they name a real child directory.
+    forbidden = {Path.home().resolve(strict=False), Path("/"),
+                 derived_root().resolve(strict=False)}
+    if resolved in forbidden or len(resolved.parts) < 3:
+        print(f"mac_lease gc: refusing unsafe delete target {path_s}",
+              file=sys.stderr)
+        return False
     try:
         if path.is_dir() and not path.is_symlink():
             shutil.rmtree(path)
