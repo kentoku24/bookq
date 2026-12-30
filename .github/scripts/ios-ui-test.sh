@@ -136,6 +136,9 @@ if [ -z "$UDID" ]; then
   done
   # Another worktree may have created it while we waited for the lock.
   UDID="$(find_device_udid)"
+  if [ -n "$UDID" ]; then
+    rm -f "$PROVISION_LOCK"
+  fi
 fi
 
 if [ -z "$UDID" ]; then
