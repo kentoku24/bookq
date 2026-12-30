@@ -75,11 +75,55 @@ is_stale() {
   [ -z "$(find "$1" -type f -mtime -"$STALE_DAYS" -print -quit 2>/dev/null)" ]
 }
 
+# mac_lease の active/waiting 記録にある worktree も使用中とみなす。
+# 待っている計測は build/test プロセスをまだ持たないため、cwd 走査だけでは
+# 「未使用」と誤判定されて target や worktree を回収されることがある (#797)。
+mac_lease_uses_worktree() {
+  local wt="$1" script="$2"
+  [ -f "$script" ] || return 1
+  command -v python3 >/dev/null 2>&1 || return 0
+  python3 - "$script" "$wt" <<'PY'
+import json, os, subprocess, sys
+
+script, wanted = sys.argv[1], os.path.realpath(sys.argv[2])
+try:
+    cp = subprocess.run([sys.executable, script, "status", "--json"],
+                        text=True, stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL, timeout=5)
+    data = json.loads(cp.stdout) if cp.returncode == 0 else None
+except Exception:
+    data = None
+if data is None:
+    # A cleanup path must fail safe: an unreadable lease registry is not proof
+    # that the worktree is unused.
+    sys.exit(0)
+
+def inside(path):
+    if not path:
+        return False
+    try:
+        real = os.path.realpath(path)
+    except OSError:
+        return False
+    return real == wanted or real.startswith(wanted + os.sep)
+
+entries = []
+for key in ("active", "waiting", "queue"):
+    entries.extend(data.get(key) or [])
+used = any(inside(entry.get("worktree")) or inside(entry.get("cwd"))
+           for entry in entries if isinstance(entry, dict))
+sys.exit(0 if used else 1)
+PY
+}
+
 # ビルド/テスト系プロセスの cwd が worktree 配下なら「使用中」— その worktree には触らない。
 # reader-sync の verify.py / simctl recordVideo 等も対象 — sim 検証だけを
 # 走らせている worktree が「プロセスなし」と誤判定されて target を消されるのを防ぐ (#596)。
 worktree_in_use() {
   local wt="$1" pid cwd
+  if mac_lease_uses_worktree "$wt" "$REPO_ROOT/scripts/mac_lease.py"; then
+    return 0
+  fi
   # 判定ツールが無い環境では「使用中扱い」に倒す — 保護が無言で外れて
   # 稼働中 worktree の target を消す方が掃除漏れより悪い
   command -v lsof >/dev/null 2>&1 || return 0
@@ -103,7 +147,7 @@ worktree_in_use() {
         esac
         ;;
     esac
-  done < <(pgrep -f 'cargo (build|test|run)|rustc|viewer-rs|pytest|xcodebuild|gradlew|ios-ui-test|verify\.py|reader-sync|seq_probe|ws_probe|simctl' 2>/dev/null)
+  done < <(pgrep -f 'cargo (build|test|run)|rustc|viewer-rs|pytest|xcodebuild|mac_lease\.py|gradlew|ios-ui-test|verify\.py|reader-sync|seq_probe|ws_probe|simctl' 2>/dev/null)
   return 1
 }
 
