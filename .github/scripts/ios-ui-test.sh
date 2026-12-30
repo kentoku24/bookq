@@ -93,7 +93,7 @@ echo "== prepare simulator '$DEVICE_NAME' (app containers cleaned each run)"
 
 # Locate our device by name across all runtimes.
 find_device_udid() {
-  xcrun simctl list devices -j | python3 - "$DEVICE_NAME" <<'PY'
+  python3 - "$DEVICE_NAME" <<'PY'
 import json, subprocess, sys
 name = sys.argv[1]
 devs = json.loads(subprocess.check_output(
@@ -109,11 +109,32 @@ UDID=""
 DEVNAME="$DEVICE_NAME"
 UDID="$(find_device_udid)"
 
+if [ -z "$UDID" ] && [ "${GITHUB_ACTIONS:-}" != "true" ]; then
+  # #797 C13: local leased runs never create a simulator, not even the
+  # script-owned default. Creation remains below exclusively for GitHub
+  # Actions runners, which are job-isolated and start from a clean image.
+  python3 - "$DEVICE_NAME" <<'PY' >&2
+import json, subprocess, sys
+name = sys.argv[1]
+try:
+    devs = json.loads(subprocess.check_output(
+        ["xcrun", "simctl", "list", "devices", "-j"]))["devices"]
+    names = sorted({d.get("name", "") for ds in devs.values() for d in ds
+                    if d.get("name")})
+except Exception:
+    names = []
+print(f"ERROR: simulator {name!r} does not exist; not creating it")
+print("available simulators: " + (", ".join(names) if names else "(none)"))
+print("prepare one outside the lease with xcrun simctl create <name> "
+      "<device-type> <runtime>, then pass the name or UDID explicitly")
+PY
+  exit 1
+fi
+
 if [ -z "$UDID" ]; then
-  # First-time provisioning is the one simulator mutation performed before
-  # entering the lease: creation does not use the device yet, while the lease
-  # itself forbids create/clone. Serialize same-name creation locally so two
-  # worktrees cannot create duplicates while racing here.
+  # GitHub Actions runners are job-isolated and disposable: first-time
+  # provisioning is allowed there even though local leased runs never create
+  # devices. Serialize same-name creation so two jobs/steps cannot race here.
   PROVISION_DIR="$HOME/Library/Caches/bookq-ios-ui-test"
   PROVISION_KEY="$(printf '%s' "$DEVICE_NAME" | shasum -a 256 | cut -c1-16)"
   PROVISION_LOCK="$PROVISION_DIR/provision-$PROVISION_KEY.lock"
@@ -198,8 +219,12 @@ fi
 # #797: enter the user-wide lease after the one-time provisioning decision,
 # but before boot/erase/build/test. In GitHub Actions mac_lease.py is a
 # pass-through; locally it prevents simulator creation/parallel clones via
-# its shims for everything inside the leased execution.
-if [ -z "${BOOKQ_MAC_LEASE_ID:-}" ]; then
+# its shims for everything inside the leased execution. The pid token is
+# matched against PPID so a merely inherited lease env cannot bypass nested
+# device/measurement validation: only the immediate child mac_lease just
+# validated may continue without re-entering.
+if [ -z "${BOOKQ_MAC_LEASE_ID:-}" ] || \
+   [ "${BOOKQ_MAC_LEASE_CHILD_PID:-}" != "$PPID" ]; then
   exec python3 scripts/mac_lease.py run \
     --device "$UDID" \
     --derived-data "$DD" \
@@ -332,6 +357,22 @@ BSPID=$!
 echo "simulator: $DEVNAME ($UDID)"
 DEST="platform=iOS Simulator,id=$UDID"
 
+# Another leased run can be alive without an xcodebuild process at this exact
+# instant (for example a turn measurement). Treat an unreadable registry as
+# contention too: cleanup must never interrupt a run it failed to see.
+mac_lease_has_other_active() {
+  python3 scripts/mac_lease.py status --json 2>/dev/null | python3 -c '
+import json, os, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+own = os.environ.get("BOOKQ_MAC_LEASE_ID", "")
+active = data.get("active") or []
+sys.exit(0 if any(entry.get("lease_id") != own for entry in active) else 1)
+'
+}
+
 # Leave no running simulator behind (AGENTS.md iOS Simulator rule).
 # Scoped part always runs: shutdown our device + clones (delete fails
 # on a Booted clone), prune our XCTestDevices data — never another
@@ -368,7 +409,12 @@ for devs in json.load(sys.stdin).get("devices", {}).values():
     rc=1
   fi
   if [ -z "${CI:-}" ] && [ -x scripts/sim-teardown.sh ]; then
-    if pgrep -f "xcodebuild|idb_companion|simctl diagnose" >/dev/null 2>&1; then
+    lease_contention=0
+    if mac_lease_has_other_active; then
+      lease_contention=1
+    fi
+    if [ "$lease_contention" -eq 1 ] || \
+       pgrep -f "xcodebuild|idb_companion|simctl diagnose" >/dev/null 2>&1; then
       scripts/sim-teardown.sh --udid "$UDID" --audit-only \
         || echo "WARN: sim teardown audit flagged leftovers (並走検証の所有の可能性あり)"
     else

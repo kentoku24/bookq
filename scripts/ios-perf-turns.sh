@@ -56,7 +56,8 @@ cd "$(dirname "$0")/.."
 # Actions mac_lease.py is a pass-through.
 TAG="$(pwd | shasum -a 256 | cut -c1-8)"
 DD="${DERIVED_DATA_PATH:-$HOME/Library/Developer/Xcode/DerivedData/Bookq-perf-$TAG}"
-if [ -z "${BOOKQ_MAC_LEASE_ID:-}" ]; then
+if [ -z "${BOOKQ_MAC_LEASE_ID:-}" ] || \
+   [ "${BOOKQ_MAC_LEASE_CHILD_PID:-}" != "$PPID" ]; then
   exec python3 scripts/mac_lease.py run --measure \
     --device "$UDID" \
     --derived-data "$DD" \

@@ -25,6 +25,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 OPEN_SIM="$REPO_ROOT/scripts/open-simulator.sh"
+SELF="$REPO_ROOT/scripts/sim-gesture-battery.sh"
 
 usage() {
     echo "Usage: $0 <viewer-url> [--screenshot PATH] [--udid UDID]" >&2
@@ -50,6 +51,27 @@ while [ $# -gt 0 ]; do
         *) usage ;;
     esac
 done
+
+# #797: the whole open → gesture → screenshot sequence must be one machine-wide
+# lease. Otherwise another session can open a different URL between two leased
+# tap helper invocations and the evidence no longer belongs to this URL.
+# Resolve `booted` before waiting and pass the concrete UDID back into the
+# script, so the target cannot drift while this invocation is queued.
+if [ -z "${BOOKQ_MAC_LEASE_ID:-}" ] || \
+   [ "${BOOKQ_MAC_LEASE_CHILD_PID:-}" != "$PPID" ]; then
+    LEASE_TARGET="$TARGET_UDID"
+    if [ "$LEASE_TARGET" = "booted" ]; then
+        LEASE_TARGET=$(xcrun simctl list devices booted -j 2>/dev/null | python3 -c "import sys,json; d=json.load(sys.stdin); print(next((dev['udid'] for runtimes in d.get('devices',{}).values() for dev in runtimes if dev.get('state')=='Booted'), ''))" 2>/dev/null || true)
+    fi
+    if [ -z "$LEASE_TARGET" ]; then
+        echo "Error: no booted Simulator found; pass --udid or boot one first" >&2
+        exit 1
+    fi
+    exec python3 "$REPO_ROOT/scripts/mac_lease.py" run \
+        --device "$LEASE_TARGET" \
+        --label sim-gesture-battery \
+        -- "$SELF" "$URL" --screenshot "$SHOT" --udid "$LEASE_TARGET"
+fi
 
 # open-simulator.sh の tap/swipe に渡す UDID 指定。省略時 (booted) は付けず
 # helper 側の自動検出に任せ、明示時のみ --udid を末尾に付与する (両 helper とも
@@ -93,9 +115,8 @@ add_cache_buster() {
 BODY_URL="$(add_cache_buster "$URL")"
 
 # --- open (失敗は握りつぶさない: この後に続ければ全部ズレる) ---
-# open-simulator.sh の open 経由にしない理由: helper の open は --udid を取らず
-# 常に booted を開くため、--udid 指定時と挙動が割れる。起動待ち・URL 検証が
-# 欲しければ事前に ./scripts/open-simulator.sh <url> で開いておくこと。
+# ここでは外側の lease が固定した UDIDへ直接 openurl する。boot 待ちや
+# slim 化が必要なら、事前に ./scripts/open-simulator.sh <url> で開いておくこと。
 echo "→ 開く: $BODY_URL"
 if [ "$TARGET_UDID" = "booted" ]; then
     xcrun simctl openurl booted "$BODY_URL"

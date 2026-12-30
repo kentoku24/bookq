@@ -60,7 +60,7 @@ live_xcodebuild=$(pgrep -f "xcodebuild.*test" | head -1 || true)
 # ノンブロッキングで取得する — 取得できなければ生存 run が所有している
 # のでスキップ、取得できれば操作完了まで保持するため、チェックと操作の
 # 間に新しい run が claim する TOCTOU が起きない。--force で全て無視。
-SIM_OWNER_DIR="/tmp/bookq-sim-owners/u$(id -u)"
+SIM_OWNER_DIR="${BOOKQ_MAC_LEASE_OWNER_DIR:-/tmp/bookq-sim-owners/u$(id -u)}"
 
 # flock 取得 → 成功なら op を実行 (flock は open file description に
 # 紐付くので exec/子プロセスへ継承され、操作中ずっと保持される)。
@@ -74,21 +74,65 @@ owner_dir, udid, mode = sys.argv[1], sys.argv[2], sys.argv[3]
 rest = sys.argv[4:]
 
 
-def mac_lease_owns(target: str) -> bool:
-    """True when the calling command tree already holds mac_lease (#797).
+def ppid_of(pid: int) -> int:
+    try:
+        cp = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)],
+                            text=True, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, timeout=2)
+        return int(cp.stdout.strip()) if cp.returncode == 0 else 0
+    except Exception:
+        return 0
 
-    The real command does not inherit the lease flock fd. mac_lease keeps
-    the device tokens in its trusted supervisor until the command tree exits,
-    so a killed wrapper cannot release them underneath orphaned work. Cleanup
-    running inside that lease is nevertheless the owner's own controlled
-    operation, so it may proceed; the outer flock still excludes every other
-    worktree for the operation's lifetime.
+
+def process_is_descendant_of(pid: int, ancestor: int) -> bool:
+    seen = set()
+    current = pid
+    for _ in range(32):
+        if current == ancestor:
+            return True
+        if current <= 1 or current in seen:
+            return False
+        seen.add(current)
+        current = ppid_of(current)
+    return False
+
+
+def mac_lease_owns(target: str) -> bool:
+    """True only for a validated live mac_lease command tree (#797 C16).
+
+    The trusted supervisor publishes the command's process-group id. Requiring
+    that pgid plus a matching live active record prevents a foreign process
+    with copied BOOKQ_MAC_LEASE_* variables from bypassing the device lock.
     """
-    leased = {x.upper() for x in os.environ.get(
-        "BOOKQ_MAC_LEASE_DEVICE_UDIDS", "").split(",") if x}
-    for key in os.environ.get("BOOKQ_MAC_LEASE_DEVICE_KEYS", "").split(","):
-        if key.startswith("udid:"):
-            leased.add(key.split(":", 1)[1].upper())
+    lease_id = os.environ.get("BOOKQ_MAC_LEASE_ID", "")
+    home = os.environ.get("BOOKQ_MAC_LEASE_HOME", "")
+    if not lease_id or not home:
+        return False
+    try:
+        with open(os.path.join(home, "active", lease_id + ".json")) as f:
+            meta = json.load(f)
+    except Exception:
+        return False
+    if meta.get("lease_id") != lease_id:
+        return False
+    # Nested entries re-stamp BOOKQ_MAC_LEASE_CHILD_PID for their immediate
+    # child. Validate against the stable fd-guard pid in the active record.
+    try:
+        root_pid = int(meta.get("child_pid") or 0)
+    except (TypeError, ValueError):
+        root_pid = 0
+    if root_pid <= 0:
+        return False
+    try:
+        same_group = os.getpgid(0) == int(meta.get("command_pgid", -1))
+    except Exception:
+        same_group = False
+    if not same_group and not process_is_descendant_of(os.getpid(), root_pid):
+        return False
+    leased = {str(x).upper() for x in meta.get("device_udids", [])}
+    for key in meta.get("device_keys", []):
+        if str(key).startswith("udid:"):
+            leased.add(str(key).split(":", 1)[1].upper())
     return target.upper() in leased
 
 
