@@ -743,6 +743,20 @@ def test_a_managed_xcodebuild_does_not_enumerate_simulators(monkeypatch):
     assert module.foreign_xcodebuild([{"pid": 10, "child_pid": 11}]) == []
 
 
+def test_an_empty_kernel_process_list_is_a_scan_error(monkeypatch):
+    module = load_mac_lease_module()
+
+    class EmptyProcList:
+        @staticmethod
+        def proc_listallpids(_pids, _size):
+            return 0
+
+    monkeypatch.setattr(module.ctypes, "CDLL",
+                        lambda *args, **kwargs: EmptyProcList)
+    with pytest.raises(module.ProcessScanError, match="kernel process scan failed"):
+        module.darwin_kernel_process_entries()
+
+
 def test_the_fast_scan_does_not_read_commands_for_managed_xcodebuild(monkeypatch):
     module = load_mac_lease_module()
     entries = {

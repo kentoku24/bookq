@@ -412,7 +412,7 @@ def darwin_kernel_process_entries():
         while True:
             pids = (ctypes.c_int * capacity)()
             count = lib.proc_listallpids(pids, ctypes.sizeof(pids))
-            if count < 0:
+            if count <= 0:
                 raise ProcessScanError(
                     f"kernel process scan failed: errno {ctypes.get_errno()}")
             if count < capacity:
