@@ -306,20 +306,26 @@ def device_lock_paths(key: str) -> tuple[Path, Path]:
     return owner / f"{base}.lock", owner / f"{base}.json"
 
 
+class ProcessScanError(RuntimeError):
+    pass
+
+
 def process_table():
     """Return [{pid,ppid,command}] using the machine's ps(1).
 
     Tests put a fake ps first in PATH; the parser intentionally accepts the
-    portable ``pid=,ppid=,command=`` format only.
+    portable ``pid=,ppid=,command=`` format only. Scan failure is never the
+    same as an empty process table: callers that judge foreign xcodebuild or
+    deletion safety must fail closed instead.
     """
     try:
         cp = subprocess.run(
             ["ps", "-axo", "pid=,ppid=,command="], text=True,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3)
-    except Exception:
-        return []
+    except Exception as e:
+        raise ProcessScanError(f"process scan failed: {e}") from e
     if cp.returncode != 0:
-        return []
+        raise ProcessScanError(f"process scan exited {cp.returncode}")
     out = []
     for line in cp.stdout.splitlines():
         m = re.match(r"^\s*(\d+)\s+(\d+)\s+(.*)$", line)
@@ -393,10 +399,17 @@ def queue_position(entries, lease_id: str) -> int:
 def eligibility_locked(home: Path, entry: dict):
     entries = queue_entries_locked(home)
     active = refresh_active_locked(home)
-    foreign = foreign_xcodebuild(active)
+    scan_error = None
+    try:
+        foreign = foreign_xcodebuild(active)
+    except ProcessScanError as e:
+        foreign = []
+        scan_error = e
     keys = entry.get("device_keys") or []
     measure = bool(entry.get("measure"))
     blockers = []
+    if scan_error is not None:
+        blockers.append({"kind": "process-scan", "error": scan_error})
 
     for proc in foreign:
         foreign_keys = proc.get("devices") or []
@@ -447,6 +460,8 @@ def describe_blockers(blockers, entries, own_id) -> str:
             proc = blocker["process"]
             parts.append(
                 f"foreign xcodebuild pid={proc['pid']} ({short(proc['command'], 70)})")
+        elif kind == "process-scan":
+            parts.append(str(blocker["error"]))
         elif kind == "active":
             e = blocker["entry"]
             parts.append(
@@ -787,7 +802,12 @@ def wait_for_child(home: Path, lease: Lease, proc: subprocess.Popen,
             return rc, disturbed
         with GlobalLock(home):
             active = refresh_active_locked(home)
-        if foreign_xcodebuild(active):
+        try:
+            if foreign_xcodebuild(active):
+                disturbed = True
+        except ProcessScanError:
+            # If the measurement could not even be audited for interference,
+            # it is not a clean measurement.
             disturbed = True
         time.sleep(poll_interval())
 
@@ -975,7 +995,12 @@ def gc_collect(home: Path, root: Path):
         active = refresh_active_locked(home)
     records = load_derived_records(home)
     cwds = process_cwds()
-    procs = process_table()
+    try:
+        procs = process_table()
+        process_scan_failed = False
+    except ProcessScanError:
+        procs = []
+        process_scan_failed = True
     now = time.time()
     stale_after = stale_days() * 86400
     active_paths = set()
@@ -1017,6 +1042,10 @@ def gc_collect(home: Path, root: Path):
                     in_use = True
                     break
         if reasons and not in_use and directory_has_open_files(dd):
+            in_use = True
+        if reasons and process_scan_failed:
+            # Without argv visibility GC cannot prove that the output is not
+            # in use, so retain it rather than deleting possibly live data.
             in_use = True
 
         item = {
@@ -1175,6 +1204,36 @@ def nested_lease_matches(device_keys, devices) -> bool:
         set(devices).issubset(leased_inputs)
 
 
+FD_GUARD_ARG = "--mac-lease-fd-guard"
+
+
+def lease_fd_guard_main(argv) -> int:
+    """Run the leased command while holding the lease's inherited flock fds.
+
+    This trusted wrapper is the only child that receives the fds. It starts
+    the real command with the normal close-on-exec behaviour, so long-lived
+    xcodebuild/simulator daemons do not inherit the lease merely because they
+    were spawned while it was held. If the lease owner is SIGKILLed, this
+    orphan wrapper keeps the flock owned until the real command exits.
+    """
+    if not argv:
+        return 2
+    try:
+        proc = subprocess.Popen(list(argv))
+    except FileNotFoundError:
+        print(f"mac_lease: command not found: {argv[0]}", file=sys.stderr)
+        return 127
+    except OSError as e:
+        print(f"mac_lease: could not execute {argv[0]}: {e}", file=sys.stderr)
+        return 126
+    return shell_returncode(proc.wait())
+
+
+def supervised_command(command) -> list[str]:
+    return [sys.executable, str(Path(__file__).resolve()),
+            FD_GUARD_ARG, *map(str, command)]
+
+
 def execute_child(command, env) -> int:
     try:
         proc = subprocess.Popen(command, env=env)
@@ -1225,7 +1284,15 @@ def run_command(args) -> int:
     device_keys = sorted({key for key, _udid in canonical})
     udids = sorted({udid for _key, udid in canonical if udid})
 
-    if nested_lease_matches(device_keys, devices):
+    if os.environ.get(ENV_ID):
+        if not nested_lease_matches(device_keys, devices):
+            print("mac_lease: nested lease would add devices outside the parent lease; "
+                  "refusing a deadlock-prone re-entry", file=sys.stderr)
+            return 2
+        if args.measure and os.environ.get(ENV_MEASURE) != "1":
+            print("mac_lease: cannot start a measurement inside a non-measurement lease",
+                  file=sys.stderr)
+            return 2
         env = lease_child_env(device_keys, devices, udids, args.measure,
                               home, nested=True)
         return execute_child(command, env)
@@ -1244,14 +1311,14 @@ def run_command(args) -> int:
         if derived:
             register_derived(home, derived, worktree, lease.meta["lease_id"])
         env = lease_child_env(device_keys, devices, udids, args.measure, home)
+        lease_fds = [lease.active_fd, *lease.device_fds.values()]
         try:
-            proc = subprocess.Popen(command, env=env)
-        except FileNotFoundError:
-            print(f"mac_lease: command not found: {command[0]}", file=sys.stderr)
-            return 127
+            proc = subprocess.Popen(supervised_command(command), env=env,
+                                  pass_fds=lease_fds)
         except OSError as e:
-            print(f"mac_lease: could not execute {command[0]}: {e}", file=sys.stderr)
-            return 126
+            print(f"mac_lease: could not start the lease supervisor: {e}",
+                  file=sys.stderr)
+            return 1
         update_child_pid(home, lease, proc.pid)
         rc, disturbed = wait_for_child(home, lease, proc, bool(args.measure))
         if derived:
@@ -1273,7 +1340,12 @@ def status_command(args) -> int:
     with GlobalLock(home):
         active = refresh_active_locked(home)
         entries = queue_entries_locked(home)
-    foreign = foreign_xcodebuild(active)
+    scan_error = None
+    try:
+        foreign = foreign_xcodebuild(active)
+    except ProcessScanError as e:
+        foreign = []
+        scan_error = str(e)
 
     def public(entry, active_kind):
         data = {
@@ -1297,6 +1369,8 @@ def status_command(args) -> int:
         "queue": [],
         "foreign_xcodebuild": foreign,
     }
+    if scan_error:
+        payload["process_scan_error"] = scan_error
     for i, entry in enumerate(entries, 1):
         item = public(entry, False)
         item["position"] = i
@@ -1318,6 +1392,8 @@ def status_command(args) -> int:
               f"created {e['created_at']} devices={','.join(e['devices'])}")
     for p in foreign:
         print(f"foreign xcodebuild pid={p['pid']}: {p['command']}")
+    if scan_error:
+        print(f"mac_lease: {scan_error}", file=sys.stderr)
     return 0
 
 
@@ -1349,6 +1425,9 @@ def build_parser():
 
 
 def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == FD_GUARD_ARG:
+        return lease_fd_guard_main(argv[1:])
     args = build_parser().parse_args(argv)
     home = state_home()
     if args.subcommand == "run":

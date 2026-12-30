@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -259,8 +260,79 @@ def test_a_killed_owner_frees_the_device(lease_env):
         assert wait_process(waiter, timeout=10) == 0
         ev = events(log)
         assert ev["waiter"]["start"] - killed_at < 10.0
+        assert "end" in ev["owner"]
+        assert ev["waiter"]["start"] >= ev["owner"]["end"]
     finally:
         cleanup_processes(procs)
+
+
+def nested_measure_cmd(le, log: Path, device=D1):
+    inner = [sys.executable, str(MAC_LEASE), "run", "--measure", "--device", device,
+             "--", *worker_cmd(le, log, "nested", 0.05)]
+    return ["/bin/sh", "-c", shlex.join(inner)]
+
+
+def test_a_nested_measurement_inside_an_ordinary_run_is_rejected(lease_env):
+    le = lease_env
+    log = le.tmp / "events.log"
+    cp = run_lease(le, run_args(D1, nested_measure_cmd(le, log)))
+    assert cp.returncode == 2
+    assert "non-measurement lease" in cp.stderr
+    assert "nested" not in events(log)
+
+
+def test_a_nested_run_cannot_expand_devices(lease_env):
+    le = lease_env
+    log = le.tmp / "events.log"
+    inner = [sys.executable, str(MAC_LEASE), "run", "--device", D2,
+             "--", *worker_cmd(le, log, "nested", 0.05)]
+    outer = ["/bin/sh", "-c", shlex.join(inner)]
+    cp = run_lease(le, run_args(D1, outer))
+    assert cp.returncode == 2
+    assert "deadlock-prone" in cp.stderr
+    assert "nested" not in events(log)
+
+
+def make_ps_toggle(le):
+    fail_flag = le.tmp / "ps-fail"
+    _write_exe(
+        le.bindir / "ps",
+        "#!/bin/sh\n"
+        f"if [ -e {fail_flag} ]; then exit 1; fi\n"
+        f"cat {le.ps_out}\n",
+    )
+    return fail_flag
+
+
+def test_a_process_scan_failure_blocks_a_new_run(lease_env):
+    le = lease_env
+    fail_flag = make_ps_toggle(le)
+    fail_flag.write_text("1")
+    log = le.tmp / "events.log"
+    p = spawn_lease(le, run_args(D1, worker_cmd(le, log, "scan-wait", 0.05)))
+    try:
+        time.sleep(0.35)
+        assert "scan-wait" not in events(log)
+        fail_flag.unlink()
+        assert wait_process(p) == 0
+        assert "scan-wait" in events(log)
+    finally:
+        cleanup_processes([p])
+
+
+def test_a_process_scan_failure_invalidates_a_measurement(lease_env):
+    le = lease_env
+    fail_flag = make_ps_toggle(le)
+    log = le.tmp / "events.log"
+    p = spawn_lease(le, run_args(D1, worker_cmd(le, log, "measure-scan", 0.45),
+                                 measure=True))
+    try:
+        assert wait_for_status(le, lambda s: len(s["active"]) == 1)
+        fail_flag.write_text("1")
+        assert wait_process(p) == 3
+        assert "measure-scan" in events(log)
+    finally:
+        cleanup_processes([p])
 
 
 def test_xcodebuild_outside_the_lease_counts_as_in_use(lease_env):
