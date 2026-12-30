@@ -13,7 +13,9 @@ shell scripts can invoke it before uv/dependency setup.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import datetime as _datetime
+import errno
 import fcntl
 import hashlib
 import json
@@ -379,12 +381,132 @@ def process_table():
     return out
 
 
+def system_ps_is_default() -> bool:
+    """Whether PATH's ps is the platform ps rather than a test replacement."""
+    path = shutil.which("ps")
+    if not path:
+        return False
+    try:
+        return os.path.realpath(path) in {"/bin/ps", "/usr/bin/ps"}
+    except OSError:
+        return False
+
+
+class ProcBsdShortInfo(ctypes.Structure):
+    _fields_ = [
+        ("pid", ctypes.c_uint32), ("ppid", ctypes.c_uint32),
+        ("pgid", ctypes.c_uint32), ("status", ctypes.c_uint32),
+        ("comm", ctypes.c_char * 16), ("flags", ctypes.c_uint32),
+        ("uid", ctypes.c_uint32), ("gid", ctypes.c_uint32),
+        ("ruid", ctypes.c_uint32), ("rgid", ctypes.c_uint32),
+        ("svuid", ctypes.c_uint32), ("svgid", ctypes.c_uint32),
+        ("rfu", ctypes.c_uint32),
+    ]
+
+
+def darwin_kernel_process_entries():
+    """Return {pid: {pid,ppid,comm}} through libproc, without spawning ps."""
+    try:
+        lib = ctypes.CDLL(None, use_errno=True)
+        capacity = 1024
+        while True:
+            pids = (ctypes.c_int * capacity)()
+            count = lib.proc_listallpids(pids, ctypes.sizeof(pids))
+            if count < 0:
+                raise ProcessScanError(
+                    f"kernel process scan failed: errno {ctypes.get_errno()}")
+            if count < capacity:
+                break
+            capacity = count + 128
+        out = {}
+        info = ProcBsdShortInfo()
+        pathbuf = ctypes.create_string_buffer(4096)
+        for pid in pids[:count]:
+            if pid <= 0:
+                continue
+            ctypes.set_errno(0)
+            size = lib.proc_pidinfo(pid, 13, 0, ctypes.byref(info),
+                                    ctypes.sizeof(info))
+            if size == ctypes.sizeof(info):
+                comm = info.comm.split(b"\0", 1)[0].decode("utf-8", "replace")
+                ctypes.memset(pathbuf, 0, len(pathbuf))
+                path = ""
+                if lib.proc_pidpath(pid, pathbuf, len(pathbuf)) > 0:
+                    path = pathbuf.value.decode("utf-8", "replace")
+                out[int(info.pid)] = {
+                    "pid": int(info.pid), "ppid": int(info.ppid), "comm": comm,
+                    "exe": path,
+                }
+                continue
+            err = ctypes.get_errno()
+            if size == 0 and err in (0, errno.ESRCH):
+                continue
+            raise ProcessScanError(
+                f"kernel process scan failed for pid {pid}: errno {err}")
+        return out
+    except ProcessScanError:
+        raise
+    except Exception as e:
+        raise ProcessScanError(f"kernel process scan failed: {e}") from e
+
+
+def linux_kernel_process_entries():
+    """Return {pid: {pid,ppid,comm}} from procfs, without spawning ps."""
+    out = {}
+    try:
+        children = list(Path("/proc").iterdir())
+    except Exception as e:
+        raise ProcessScanError(f"kernel process scan failed: {e}") from e
+    for child in children:
+        if not child.name.isdigit():
+            continue
+        try:
+            text = (child / "stat").read_text()
+        except FileNotFoundError:
+            continue
+        except Exception as e:
+            raise ProcessScanError(
+                f"kernel process scan failed for pid {child.name}: {e}") from e
+        try:
+            left = text.index("(")
+            right = text.rindex(")")
+            comm = text[left + 1:right]
+            rest = text[right + 2:].split()
+            pid = int(child.name)
+            try:
+                exe = os.readlink(child / "exe")
+            except (FileNotFoundError, PermissionError, OSError):
+                exe = ""
+            out[pid] = {"pid": pid, "ppid": int(rest[1]), "comm": comm,
+                        "exe": exe}
+        except (ValueError, IndexError) as e:
+            raise ProcessScanError(
+                f"kernel process scan could not parse pid {child.name}") from e
+    return out
+
+
+def kernel_process_entries():
+    """Fast kernel process identity scan, or None when unsupported.
+
+    A replacement ps first in PATH is part of the test contract. In that
+    shape the legacy ps parser must remain the observation surface; the fast
+    kernel scan is only for real machines using the platform ps.
+    """
+    if not system_ps_is_default():
+        return None
+    if sys.platform == "darwin":
+        return darwin_kernel_process_entries()
+    if Path("/proc").is_dir():
+        return linux_kernel_process_entries()
+    return None
+
+
 class ProcessScanner:
     """Per-lease xcodebuild scan cache honoring C17's one-second spacing.
 
-    The timestamp is taken when ps finishes, not when it starts. Queue polling
-    itself may be faster for responsiveness without turning each waiter into
-    a continuous process-table scanner.
+    The timestamp is taken when a scan finishes, not when it starts. Queue
+    polling itself may be faster for responsiveness without turning each
+    waiter into a continuous process-table scanner.
     """
 
     def __init__(self, interval=1.0):
@@ -538,7 +660,63 @@ def xcodebuild_destination_scope(command: str, inventory):
     return "all", []
 
 
+def foreign_scope_details(candidates):
+    if not candidates:
+        return []
+    inventory = simulator_inventory()
+    foreign = []
+    for proc in candidates:
+        scope, keys = xcodebuild_destination_scope(proc["command"], inventory)
+        foreign.append({**proc, "devices": keys, "scope": scope})
+    return foreign
+
+
+def foreign_xcodebuild_kernel(active_entries, entries):
+    ppid = {pid: row["ppid"] for pid, row in entries.items()}
+    active_roots = set()
+    for entry in active_entries:
+        for key in ("pid", "child_pid"):
+            try:
+                active_roots.add(int(entry.get(key)))
+            except (TypeError, ValueError):
+                pass
+
+    def managed(pid: int) -> bool:
+        seen = set()
+        cur = pid
+        while cur and cur not in seen:
+            if cur in active_roots:
+                return True
+            seen.add(cur)
+            cur = ppid.get(cur, 0)
+        return False
+
+    candidate_pids = [
+        pid for pid, row in entries.items()
+        if os.path.basename(row.get("exe") or row.get("comm", "")) == "xcodebuild"
+        and not managed(pid)
+    ]
+    if not candidate_pids:
+        return []
+
+    # Command lines are needed only to classify a foreign xcodebuild (read-
+    # only versus work, and which destination). In the common measurement
+    # case every xcodebuild is lease-managed, so no ps child is spawned here.
+    procs = process_table()
+    by_pid = {proc["pid"]: proc for proc in procs}
+    candidates = []
+    for pid in candidate_pids:
+        proc = by_pid.get(pid)
+        if proc is not None and xcodebuild_is_work(proc):
+            candidates.append(proc)
+    return foreign_scope_details(candidates)
+
+
 def foreign_xcodebuild(active_entries):
+    entries = kernel_process_entries()
+    if entries is not None:
+        return foreign_xcodebuild_kernel(active_entries, entries)
+
     procs = process_table()
     ppid = {p["pid"]: p["ppid"] for p in procs}
     active_roots = set()
@@ -559,14 +737,11 @@ def foreign_xcodebuild(active_entries):
             cur = ppid.get(cur, 0)
         return False
 
-    inventory = simulator_inventory()
-    foreign = []
-    for proc in procs:
-        if not xcodebuild_is_work(proc) or managed(proc["pid"]):
-            continue
-        scope, keys = xcodebuild_destination_scope(proc["command"], inventory)
-        foreign.append({**proc, "devices": keys, "scope": scope})
-    return foreign
+    candidates = [
+        proc for proc in procs
+        if xcodebuild_is_work(proc) and not managed(proc["pid"])
+    ]
+    return foreign_scope_details(candidates)
 
 
 def overlapping(a, b) -> bool:
@@ -793,9 +968,9 @@ def acquire_lease(home: Path, entry: dict, no_wait=False) -> Lease | None:
     while True:
         with GlobalLock(home):
             active_snapshot = refresh_active_locked(home)
-        # ps is deliberately outside the state lock. ProcessScanner also
-        # spaces completed scans by at least one second even though queue
-        # polling below is faster for responsiveness.
+        # Process scanning is deliberately outside the state lock.
+        # ProcessScanner also spaces completed scans by at least one second
+        # even though queue polling below is faster for responsiveness.
         foreign, scan_error = scanner.scan(active_snapshot)
         if scan_error is not None:
             safe_unlink(home / "queue" / f"{entry['lease_id']}.json")
@@ -1282,12 +1457,15 @@ def wait_for_child(home: Path, lease: Lease, proc: subprocess.Popen,
         return rc, False
     disturbed = False
     scanner = getattr(lease, "scanner", None) or ProcessScanner()
+    # Measurement is exclusive, so this lease is the only active entry whose
+    # descendants may be treated as managed work. Re-reading and probing the
+    # lease files twice a second is avoidable interference in the measured
+    # process; use the already-published child/root pids for the watch.
+    active = [lease.meta]
     while True:
         rc = proc.poll()
         if rc is not None:
             break
-        with GlobalLock(home):
-            active = refresh_active_locked(home)
         foreign, scan_error = scanner.scan(active)
         if scan_error is not None or foreign:
             # If the measurement could not even be audited for interference,
@@ -1301,8 +1479,6 @@ def wait_for_child(home: Path, lease: Lease, proc: subprocess.Popen,
     # one-second scan cache says another read would be premature. Short-lived
     # xcodebuild work that both starts and ends in a scan gap is explicitly
     # out of scope; work still running at command end is not.
-    with GlobalLock(home):
-        active = refresh_active_locked(home)
     foreign, scan_error = scanner.scan(active, force=True)
     if scan_error is not None or foreign:
         disturbed = True

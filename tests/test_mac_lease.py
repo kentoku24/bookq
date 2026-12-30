@@ -660,7 +660,11 @@ def test_an_unidentified_xcodebuild_blocks_every_device(lease_env):
 
 def use_real_ps(le):
     real = "/bin/ps" if Path("/bin/ps").exists() else shutil.which("ps")
-    _write_exe(le.bindir / "ps", f"#!/bin/sh\nexec {real} \"$@\"\n")
+    link = le.bindir / "ps"
+    link.unlink()
+    # A symlink keeps the real executable visible as the platform ps after
+    # realpath resolution, so production's kernel fast path is exercised too.
+    link.symlink_to(real)
 
 
 def compiled_xcodebuild(le, directory: Path) -> Path:
@@ -720,6 +724,44 @@ def test_only_a_working_xcodebuild_counts(lease_env):
                f"xcodebuild --sleep 0.25 test -destination platform=iOS\\ Simulator,id={D1}"]
     cp = run_lease(le, run_args(D1, command, measure=True))
     assert cp.returncode == 0, cp.stderr + cp.stdout
+
+
+def test_a_managed_xcodebuild_does_not_enumerate_simulators(monkeypatch):
+    module = load_mac_lease_module()
+    monkeypatch.setattr(module, "kernel_process_entries", lambda: None)
+    monkeypatch.setattr(module, "process_table", lambda: [
+        {"pid": 10, "ppid": 1, "command": "python mac_lease.py run"},
+        {"pid": 11, "ppid": 10, "command": "bash measure.sh"},
+        {"pid": 12, "ppid": 11,
+         "command": "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild test"},
+    ])
+
+    def forbidden_inventory():
+        raise AssertionError("simulator inventory must not be refreshed")
+
+    monkeypatch.setattr(module, "simulator_inventory", forbidden_inventory)
+    assert module.foreign_xcodebuild([{"pid": 10, "child_pid": 11}]) == []
+
+
+def test_the_fast_scan_does_not_read_commands_for_managed_xcodebuild(monkeypatch):
+    module = load_mac_lease_module()
+    entries = {
+        10: {"pid": 10, "ppid": 1, "comm": "Python", "exe": "/usr/bin/python3"},
+        11: {"pid": 11, "ppid": 10, "comm": "bash", "exe": "/bin/bash"},
+        12: {"pid": 12, "ppid": 11, "comm": "xcodebuild",
+             "exe": "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild"},
+    }
+
+    def forbidden_process_table():
+        raise AssertionError("managed xcodebuild must not spawn ps")
+
+    def forbidden_inventory():
+        raise AssertionError("managed xcodebuild must not enumerate simulators")
+
+    monkeypatch.setattr(module, "process_table", forbidden_process_table)
+    monkeypatch.setattr(module, "simulator_inventory", forbidden_inventory)
+    assert module.foreign_xcodebuild_kernel(
+        [{"pid": 10, "child_pid": 11}], entries) == []
 
 
 def test_the_real_process_list_finds_xcodebuild(lease_env):
