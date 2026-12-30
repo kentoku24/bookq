@@ -704,6 +704,24 @@ os.execv(real, [real] + args)
 '''
 
 
+SIMCTL_SHIM = r'''#!/usr/bin/env python3
+import os
+import sys
+
+# Most scripts invoke simctl through xcrun, but a direct simctl spelling must
+# not become a way to create/clone inside a lease simply because PATH was
+# arranged differently. Forward ordinary direct calls through the real xcrun.
+real = os.environ.get("BOOKQ_MAC_LEASE_REAL_XCRUN") or "/usr/bin/xcrun"
+args = sys.argv[1:]
+if args and args[0] in ("create", "clone"):
+    sys.stderr.write(
+        "mac_lease: simctl %s is blocked inside a lease; prepare the device "
+        "outside the measurement/test path or use CI provisioning\n" % args[0])
+    sys.exit(1)
+os.execv(real, [real, "simctl"] + args)
+'''
+
+
 def write_if_changed(path: Path, content: str) -> None:
     try:
         if path.read_text() == content:
@@ -728,6 +746,7 @@ def prepare_tool_shims(home: Path) -> Path:
     shimdir.mkdir(parents=True, exist_ok=True)
     write_if_changed(shimdir / "xcodebuild", XCODEBUILD_SHIM)
     write_if_changed(shimdir / "xcrun", XCRUN_SHIM)
+    write_if_changed(shimdir / "simctl", SIMCTL_SHIM)
     return shimdir
 
 
@@ -1077,25 +1096,69 @@ def gc_run(home: Path, root: Path, apply: bool, *, quiet=False):
     return candidates, kept, unrecorded
 
 
-def ensure_disk_or_report(home: Path) -> bool:
+def df_probe_path(path: Path) -> Path:
+    """Nearest existing parent, because DerivedData may not exist yet."""
+    probe = path.expanduser()
+    try:
+        probe = probe.resolve(strict=False)
+    except OSError:
+        pass
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    return probe
+
+
+def disk_probe_paths(derived) -> list[Path]:
+    # The lease can reclaim only DerivedData, so its backpressure belongs to
+    # the volume(s) receiving DerivedData — not to the tiny lease-state dir.
+    # This distinction matters on Macs where Xcode data is deliberately
+    # relocated to an external SSD while the internal disk is nearly full.
+    raw = [derived_root(), *(Path(x) for x in (derived or []))]
+    out = []
+    seen = set()
+    for path in raw:
+        probe = df_probe_path(path)
+        key = str(probe)
+        if key not in seen:
+            seen.add(key)
+            out.append(probe)
+    return out
+
+
+def free_bytes_map(paths) -> dict[str, int | None]:
+    return {str(path): free_bytes_for(path) for path in paths}
+
+
+def low_disk_paths(paths, threshold: int) -> dict[str, int]:
+    free_map = free_bytes_map(paths)
+    low = {}
+    for path, free in free_map.items():
+        if free is None:
+            print(f"mac_lease: warning: could not determine free disk space for {path}",
+                  file=sys.stderr)
+        elif free < threshold:
+            low[path] = free
+    return low
+
+
+def ensure_disk_or_report(home: Path, derived=()) -> bool:
     ensure_state_dirs(home)
     threshold = min_free_bytes()
-    free = free_bytes_for(home)
-    if free is None:
-        print("mac_lease: warning: could not determine free disk space",
-              file=sys.stderr)
+    paths = disk_probe_paths(derived)
+    low = low_disk_paths(paths, threshold)
+    if not low:
         return True
-    if free >= threshold:
-        return True
-    print(f"mac_lease: free disk {fmt_size(free)} < {fmt_size(threshold)}; "
+    detail = ", ".join(f"{path}={fmt_size(free)}" for path, free in low.items())
+    print(f"mac_lease: free disk {detail} < {fmt_size(threshold)}; "
           "collecting recorded DerivedData first", file=sys.stderr)
     gc_run(home, derived_root(), apply=True, quiet=True)
-    free = free_bytes_for(home)
-    if free is not None and free >= threshold:
+    low = low_disk_paths(paths, threshold)
+    if not low:
         return True
     _candidates, _kept, unrecorded = gc_collect(home, derived_root())
-    print(f"mac_lease: free disk is still below {fmt_size(threshold)}; "
-          "not starting. Largest unrecorded DerivedData entries:",
+    detail = ", ".join(f"{path}={fmt_size(free)}" for path, free in low.items())
+    print(f"mac_lease: free disk is still below {fmt_size(threshold)} "
+          f"({detail}); not starting. Largest unrecorded DerivedData entries:",
           file=sys.stderr)
     for item in unrecorded[:20]:
         print(f"  {fmt_size(item['size'])} {item['path']}", file=sys.stderr)
@@ -1166,7 +1229,7 @@ def run_command(args) -> int:
                               home, nested=True)
         return execute_child(command, env)
 
-    if not ensure_disk_or_report(home):
+    if not ensure_disk_or_report(home, derived):
         return 1
 
     entry = allocate_entry(home, devices, device_keys, udids, command,

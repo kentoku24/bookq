@@ -648,6 +648,30 @@ def test_low_disk_after_cleaning_does_not_start(lease_env):
     assert out.index(str(large)) < out.index(str(small))
 
 
+def test_low_disk_uses_the_derived_data_output_volume(lease_env):
+    le = lease_env
+    custom_root = le.tmp / "custom-dd-root"
+    custom_root.mkdir()
+    custom_dd = custom_root / "Bookq-perf-custom"
+    df_py = le.bindir / "df"
+    df_py.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        f"avail = 20 if sys.argv[-1].startswith({str(custom_root)!r}) else 100\n"
+        "print('Filesystem 1024-blocks Used Available Capacity Mounted on')\n"
+        "print(f'/dev/disk1 104857600 1000 {avail * 1024 * 1024} 1% /')\n"
+    )
+    df_py.chmod(0o755)
+
+    log = le.tmp / "events.log"
+    args = run_args(D1, worker_cmd(le, log, "must-not-start", 0.05),
+                    extra=("--derived-data", str(custom_dd)))
+    cp = run_lease(le, args)
+    assert cp.returncode == 1
+    assert "must-not-start" not in events(log)
+    assert str(custom_root) in (cp.stdout + cp.stderr)
+
+
 def test_no_device_is_created_or_cloned(lease_env):
     le = lease_env
     xcrun_log = le.tmp / "xcrun.log"
@@ -668,6 +692,7 @@ def test_no_device_is_created_or_cloned(lease_env):
     shell_command = (
         "xcrun simctl create bookq-ci-tests com.apple.CoreSimulator.SimType.iPhone-17 runtime; "
         "xcrun simctl clone " + D1 + " clone1; "
+        "simctl create direct-create com.apple.CoreSimulator.SimType.iPhone-17 runtime; "
         "xcodebuild test -parallel-testing-enabled YES -project ios/Bookq.xcodeproj"
     )
     cp = run_lease(le, run_args(D1, ["/bin/sh", "-c", shell_command]))
@@ -675,6 +700,7 @@ def test_no_device_is_created_or_cloned(lease_env):
     xcrun = xcrun_log.read_text() if xcrun_log.exists() else ""
     assert "simctl create" not in xcrun
     assert "simctl clone" not in xcrun
+    assert "direct-create" not in xcrun
     xcodebuild = xcodebuild_log.read_text()
     assert "-parallel-testing-enabled NO" in xcodebuild
     assert "-parallel-testing-enabled YES" not in xcodebuild
