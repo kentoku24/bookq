@@ -21,6 +21,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -31,10 +32,16 @@ from pathlib import Path
 EX_TEMPFAIL = 75
 EXIT_MEASURE_DISTURBED = 3
 
+
+def refused_start_exit_code() -> int:
+    try:
+        return int(os.environ.get("BOOKQ_MAC_LEASE_REFUSED_EXIT", "1"))
+    except ValueError:
+        return 1
+
 UDID_RE = re.compile(
     r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-"
     r"[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")
-XCODEBUILD_RE = re.compile(r"(?:^|[/\s])xcodebuild(?:\s|$)")
 XCODEBUILD_ACTION_RE = re.compile(
     r"(?:^|\s)(?:build|build-for-testing|test|test-without-building|archive)(?:\s|$)")
 
@@ -47,6 +54,8 @@ ENV_DEVICE_KEYS = "BOOKQ_MAC_LEASE_DEVICE_KEYS"
 ENV_DEVICE_INPUTS = "BOOKQ_MAC_LEASE_DEVICES"
 ENV_DEVICE_UDIDS = "BOOKQ_MAC_LEASE_DEVICE_UDIDS"
 ENV_MEASURE = "BOOKQ_MAC_LEASE_MEASURE"
+ENV_CHILD_PID = "BOOKQ_MAC_LEASE_CHILD_PID"
+ENV_LEASE_FDS = "BOOKQ_MAC_LEASE_FDS"
 ENV_REAL_XCRUN = "BOOKQ_MAC_LEASE_REAL_XCRUN"
 ENV_REAL_XCODEBUILD = "BOOKQ_MAC_LEASE_REAL_XCODEBUILD"
 
@@ -64,7 +73,9 @@ def owner_dir() -> Path:
 def derived_root() -> Path:
     return Path(os.environ.get(
         ENV_DERIVED_ROOT,
-        str(Path.home() / "Library" / "Developer" / "Xcode" / "DerivedData"))
+        os.environ.get(
+            "DERIVED_DATA_PATH",
+            str(Path.home() / "Library" / "Developer" / "Xcode" / "DerivedData")))
     ).expanduser()
 
 
@@ -247,7 +258,28 @@ def refresh_active_locked(home: Path):
                 except OSError:
                     stale = False
                 os.close(fd)
+                if stale:
+                    # Python grandchildren normally close the inherited flock
+                    # fds even when their shell parents do not. If every fd
+                    # holder (including a SIGKILLed fd guard) is gone, the
+                    # supervised process group is still the authoritative sign
+                    # that command descendants remain and must keep the lease.
+                    try:
+                        pgid = int(data.get("command_pgid") or 0)
+                    except (TypeError, ValueError):
+                        pgid = 0
+                    if pgid > 0 and process_group_exists(pgid):
+                        stale = False
         if stale:
+            # The flock files themselves must stay in place: unlinking a lock
+            # pathname can split future users onto different inodes. The
+            # display json belongs to this dead lease, though, and would
+            # otherwise make stale ownership look current to human readers.
+            for key in data.get("device_keys") or []:
+                _lock_path, info = device_lock_paths(str(key))
+                owner = read_json(info)
+                if owner and owner.get("lease_id") == lease_id:
+                    safe_unlink(info)
             safe_unlink(path)
             safe_unlink(lock)
         else:
@@ -261,10 +293,168 @@ def is_udid(value: str) -> bool:
     return bool(UDID_RE.match(value or ""))
 
 
-def resolve_simulator_udid(device: str) -> str | None:
-    """Resolve a simulator name/UDID with a read-only simctl list."""
+class DeviceResolutionError(RuntimeError):
+    pass
+
+
+def simulator_preparation_help(inventory) -> str:
+    names = sorted(inventory[1]) if inventory else []
+    if names:
+        available = "available simulators: " + ", ".join(names)
+    else:
+        available = "no simulators are currently defined"
+    return (available + ". Prepare the device outside the lease, for example: "
+            "xcrun simctl create <name> <device-type> <runtime> (or #749's "
+            "scripts/ios_sim.py udid iphone when available), then pass "
+            "--device <name-or-UDID>")
+
+
+def canonical_device(device: str) -> tuple[str, str | None]:
+    inventory = simulator_inventory()
+    if inventory is None:
+        raise DeviceResolutionError(
+            f"not starting: could not list simulators for --device {device!r}")
+    by_udid, by_name = inventory
     if is_udid(device):
-        return device.upper()
+        udid = device.upper()
+        if udid in by_udid:
+            return "udid:" + udid, udid
+        raise DeviceResolutionError(
+            f"not starting: simulator UDID {udid} does not exist; "
+            + simulator_preparation_help(inventory))
+    matches = sorted(by_name.get(device, []))
+    if len(matches) == 1:
+        udid = matches[0]
+        return "udid:" + udid, udid
+    if len(matches) > 1:
+        raise DeviceResolutionError(
+            f"not starting: simulator name {device!r} is ambiguous; "
+            f"use one of these UDIDs: {', '.join(matches)}")
+    raise DeviceResolutionError(
+        f"not starting: simulator {device!r} does not exist; "
+        + simulator_preparation_help(inventory))
+
+
+def device_lock_paths(key: str) -> tuple[Path, Path]:
+    owner = owner_dir()
+    if key.startswith("udid:"):
+        base = key.split(":", 1)[1]
+    else:
+        base = "name-" + hashlib.sha256(key.encode()).hexdigest()
+    return owner / f"{base}.lock", owner / f"{base}.json"
+
+
+class ProcessScanError(RuntimeError):
+    pass
+
+
+class LeaseStartError(RuntimeError):
+    pass
+
+
+def process_table():
+    """Return [{pid,ppid,command}] using the machine's ps(1).
+
+    Tests put a fake ps first in PATH; the parser intentionally accepts the
+    portable ``pid=,ppid=,command=`` format only. Scan failure is never the
+    same as an empty process table: callers that judge foreign xcodebuild or
+    deletion safety must fail closed instead.
+    """
+    try:
+        cp = subprocess.run(
+            ["ps", "-ww", "-axo", "pid=,ppid=,command="], text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3)
+    except Exception as e:
+        raise ProcessScanError(f"process scan failed: {e}") from e
+    if cp.returncode != 0:
+        raise ProcessScanError(f"process scan exited {cp.returncode}")
+    out = []
+    for line in cp.stdout.splitlines():
+        m = re.match(r"^\s*(\d+)\s+(\d+)\s+(.*)$", line)
+        if m:
+            out.append({"pid": int(m.group(1)), "ppid": int(m.group(2)),
+                        "command": m.group(3)})
+    return out
+
+
+class ProcessScanner:
+    """Per-lease xcodebuild scan cache honoring C17's one-second spacing.
+
+    The timestamp is taken when ps finishes, not when it starts. Queue polling
+    itself may be faster for responsiveness without turning each waiter into
+    a continuous process-table scanner.
+    """
+
+    def __init__(self, interval=1.0):
+        self.interval = max(1.0, interval)
+        self.finished_at = 0.0
+        self.cached_foreign = []
+        self.cached_error = None
+
+    def scan(self, active_entries, *, force=False):
+        now = time.monotonic()
+        if self.finished_at and now - self.finished_at < self.interval:
+            if not force:
+                return self.cached_foreign, self.cached_error
+            # C6 requires one final read after command exit, but C17 still
+            # applies to that read: wait out the remainder of the one-second
+            # spacing instead of making the final audit a loophole.
+            time.sleep(self.interval - (now - self.finished_at))
+        try:
+            self.cached_foreign = foreign_xcodebuild(active_entries)
+            self.cached_error = None
+        except ProcessScanError as e:
+            self.cached_foreign = []
+            self.cached_error = e
+        self.finished_at = time.monotonic()
+        return self.cached_foreign, self.cached_error
+
+
+def executable_from_command(command: str) -> str:
+    """Best-effort executable path for a ps args line.
+
+    macOS ps prints argv without shell quoting, so a path containing spaces is
+    inherently ambiguous. Prefer the first existing executable prefix (a real
+    `/bin/sh` must win over a later xcodebuild argument). Fall back to the
+    first token for the simple and fake-process cases.
+    """
+    text = command.strip()
+    if not text:
+        return ""
+    parts = text.split()
+    if not parts:
+        return ""
+    if "/" not in parts[0]:
+        return parts[0]
+    for count in range(1, len(parts) + 1):
+        candidate = " ".join(parts[:count])
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return parts[0]
+
+
+def xcodebuild_is_work(proc) -> bool:
+    exe = proc.get("exe") or executable_from_command(proc.get("command", ""))
+    if os.path.basename(exe) != "xcodebuild":
+        return False
+    command = proc.get("command", "")
+    # A waiting lease has the child xcodebuild invocation in its argv; it is
+    # queue metadata, not a running build. The actual xcodebuild child does
+    # not contain mac_lease.py in its own command line.
+    if "mac_lease.py" in command:
+        return False
+    read_only_flags = {"-version", "-list", "-showsdks",
+                       "-showBuildSettings", "-showdestinations", "-help"}
+    if XCODEBUILD_ACTION_RE.search(command):
+        return True
+    if read_only_flags & set(command.split()):
+        return False
+    # No explicit action means xcodebuild performs its default build action.
+    return True
+
+
+def simulator_inventory():
+    """Return (by_udid, by_name), or None when the host cannot enumerate sims."""
     xcrun = shutil.which("xcrun")
     if not xcrun:
         return None
@@ -281,77 +471,69 @@ def resolve_simulator_udid(device: str) -> str | None:
         data = json.loads(cp.stdout)
     except Exception:
         return None
+    by_udid = {}
+    by_name = {}
     for devices in (data.get("devices") or {}).values():
         for dev in devices or []:
-            if device in (dev.get("name"), dev.get("udid")):
-                udid = dev.get("udid")
-                if is_udid(udid or ""):
-                    return str(udid).upper()
-    return None
+            udid = dev.get("udid")
+            name = dev.get("name")
+            if is_udid(udid or ""):
+                by_udid[str(udid).upper()] = name
+            if name and udid:
+                by_name.setdefault(str(name), set()).add(str(udid).upper())
+    return by_udid, by_name
 
 
-def canonical_device(device: str) -> tuple[str, str | None]:
-    udid = resolve_simulator_udid(device)
-    if udid:
-        return "udid:" + udid, udid
-    return "name:" + device, None
+def xcodebuild_destination_scope(command: str, inventory):
+    """Classify a working xcodebuild as device-scoped, measurement-only, or all.
 
-
-def device_lock_paths(key: str) -> tuple[Path, Path]:
-    owner = owner_dir()
-    if key.startswith("udid:"):
-        base = key.split(":", 1)[1]
-    else:
-        base = "name-" + hashlib.sha256(key.encode()).hexdigest()
-    return owner / f"{base}.lock", owner / f"{base}.json"
-
-
-class ProcessScanError(RuntimeError):
-    pass
-
-
-def process_table():
-    """Return [{pid,ppid,command}] using the machine's ps(1).
-
-    Tests put a fake ps first in PATH; the parser intentionally accepts the
-    portable ``pid=,ppid=,command=`` format only. Scan failure is never the
-    same as an empty process table: callers that judge foreign xcodebuild or
-    deletion safety must fail closed instead.
+    Unidentified build/test invocations are the most conservative case. An
+    explicit generic destination or physical device affects only measurements;
+    a resolvable simulator id/name affects that simulator and measurements.
     """
-    try:
-        cp = subprocess.run(
-            ["ps", "-axo", "pid=,ppid=,command="], text=True,
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3)
-    except Exception as e:
-        raise ProcessScanError(f"process scan failed: {e}") from e
-    if cp.returncode != 0:
-        raise ProcessScanError(f"process scan exited {cp.returncode}")
-    out = []
-    for line in cp.stdout.splitlines():
-        m = re.match(r"^\s*(\d+)\s+(\d+)\s+(.*)$", line)
-        if m:
-            out.append({"pid": int(m.group(1)), "ppid": int(m.group(2)),
-                        "command": m.group(3)})
-    return out
+    keys = set()
+    saw_destination_token = False
+    saw_explicit_real = False
 
+    ids = [m.group(1).upper()
+           for m in re.finditer(r"\bid=([0-9A-Fa-f-]{36})\b", command)]
+    if ids:
+        saw_destination_token = True
+    by_udid = by_name = None
+    if inventory:
+        by_udid, by_name = inventory
+    for udid in ids:
+        if by_udid is not None and udid in by_udid:
+            keys.add("udid:" + udid)
+        elif by_udid is not None:
+            saw_explicit_real = True
+        # Without a simulator inventory an id cannot be classified at all;
+        # leave keys empty so the conservative all-device rule below applies.
 
-def xcodebuild_is_work(command: str) -> bool:
-    if not XCODEBUILD_RE.search(command):
-        return False
-    # A waiting lease has the child xcodebuild invocation in its argv; it is
-    # queue metadata, not a running build. The actual xcodebuild child does
-    # not contain mac_lease.py in its own command line.
-    if "mac_lease.py" in command:
-        return False
-    if XCODEBUILD_ACTION_RE.search(command):
-        return True
-    read_only_flags = ("-version", "-list", "-showsdks", "-showSDKs",
-                       "-showBuildSettings", "-showdestinations",
-                       "-showtestplans", "-help")
-    if any(flag in command for flag in read_only_flags):
-        return False
-    # No explicit action means xcodebuild performs its default build action.
-    return True
+    if by_name:
+        for name, udids in by_name.items():
+            pattern = r"(?:^|[,\s])name=" + re.escape(name) + r"(?:\s|,|$)"
+            if re.search(pattern, command):
+                saw_destination_token = True
+                if len(udids) == 1:
+                    keys.add("udid:" + next(iter(udids)))
+    elif re.search(r"\bname=[^,\s]+", command):
+        saw_destination_token = True
+
+    if re.search(r"\bname=", command) or re.search(r"\bid=", command):
+        saw_destination_token = True
+    if keys:
+        # Parallel-testing destinations can mix generic/real destinations with
+        # concrete simulators. The concrete simulator intersection still must
+        # serialize ordinary runs for that device; measurement waits either way.
+        return "devices", sorted(keys)
+    if "generic/" in command:
+        return "measurement", []
+    if saw_explicit_real:
+        return "measurement", []
+    if saw_destination_token or XCODEBUILD_ACTION_RE.search(command):
+        return "all", []
+    return "all", []
 
 
 def foreign_xcodebuild(active_entries):
@@ -375,13 +557,13 @@ def foreign_xcodebuild(active_entries):
             cur = ppid.get(cur, 0)
         return False
 
+    inventory = simulator_inventory()
     foreign = []
     for proc in procs:
-        cmd = proc["command"]
-        if xcodebuild_is_work(cmd) and not managed(proc["pid"]):
-            keys = ["udid:" + m.group(1).upper()
-                    for m in re.finditer(r"\bid=([0-9A-Fa-f-]{36})\b", cmd)]
-            foreign.append({**proc, "devices": keys})
+        if not xcodebuild_is_work(proc) or managed(proc["pid"]):
+            continue
+        scope, keys = xcodebuild_destination_scope(proc["command"], inventory)
+        foreign.append({**proc, "devices": keys, "scope": scope})
     return foreign
 
 
@@ -396,15 +578,9 @@ def queue_position(entries, lease_id: str) -> int:
     return 0
 
 
-def eligibility_locked(home: Path, entry: dict):
+def eligibility_locked(home: Path, entry: dict, foreign, scan_error):
     entries = queue_entries_locked(home)
     active = refresh_active_locked(home)
-    scan_error = None
-    try:
-        foreign = foreign_xcodebuild(active)
-    except ProcessScanError as e:
-        foreign = []
-        scan_error = e
     keys = entry.get("device_keys") or []
     measure = bool(entry.get("measure"))
     blockers = []
@@ -418,7 +594,9 @@ def eligibility_locked(home: Path, entry: dict):
         # CPU-sensitive and always wait. An xcodebuild whose device cannot be
         # determined (for example one hidden in an .xctestrun) is treated
         # conservatively as touching every device.
-        if measure or not foreign_keys or overlapping(keys, foreign_keys):
+        scope = proc.get("scope") or ("devices" if foreign_keys else "all")
+        if (measure or scope == "all"
+                or (scope == "devices" and overlapping(keys, foreign_keys))):
             blockers.append({"kind": "foreign-xcodebuild", "process": proc})
 
     for other in entries:
@@ -473,8 +651,52 @@ def describe_blockers(blockers, entries, own_id) -> str:
             e = blocker["entry"]
             parts.append(
                 f"earlier same-device queue `{short(e.get('command'), 50)}`")
+        elif kind == "device-flock":
+            e = blocker.get("entry") or blocker
+            pid = e.get("pid")
+            parts.append(
+                f"device flock pid={pid if pid is not None else 'unknown'} "
+                f"({short(e.get('command') or 'device flock', 60)})")
     pos = queue_position(entries, own_id)
     return f"position {pos}: " + "; ".join(parts or ["resource busy"])
+
+
+def device_lock_holder(key: str) -> dict | None:
+    """Return the external holder of a device flock, without keeping it.
+
+    flock(2) itself does not expose the owning pid. The bookq owner protocol
+    (#597) therefore publishes a sibling JSON file; mac_lease and verify.py
+    both write it. A raw foreign flock can still be detected as busy, but its
+    pid may be null.
+    """
+    lock, info = device_lock_paths(key)
+    try:
+        fd = os.open(str(lock), os.O_RDWR)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return {"kind": "device-flock", "pid": None,
+                "command": "device flock", "worktree": "unknown"}
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            owner = read_json(info) or {}
+            return {
+                "kind": "device-flock",
+                "pid": owner.get("pid"),
+                "command": owner.get("label") or "device flock",
+                "worktree": owner.get("worktree") or "outside mac_lease",
+                "lease_id": owner.get("lease_id"),
+                "started_at": owner.get("acquired_at"),
+            }
+        # The probe held the flock only for this instant; closing fd releases it.
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def publish_owner_json(path: Path, payload: dict) -> None:
@@ -505,13 +727,19 @@ class Lease:
             return
         self.released = True
         lease_id = self.meta["lease_id"]
+        try:
+            pgid = int(self.meta.get("command_pgid") or 0)
+        except (TypeError, ValueError):
+            pgid = 0
+        orphan_tree = bool(pgid and process_group_exists(pgid))
         with GlobalLock(self.home):
-            safe_unlink(self.home / "active" / f"{lease_id}.json")
-            for key in list(self.device_fds):
-                _lock, info = device_lock_paths(key)
-                owner = read_json(info)
-                if owner and owner.get("pid") == os.getpid():
-                    safe_unlink(info)
+            if not orphan_tree:
+                safe_unlink(self.home / "active" / f"{lease_id}.json")
+                for key in list(self.device_fds):
+                    _lock, info = device_lock_paths(key)
+                    owner = read_json(info)
+                    if owner and owner.get("pid") == os.getpid():
+                        safe_unlink(info)
             for fd in list(self.device_fds.values()):
                 try:
                     os.close(fd)
@@ -522,7 +750,8 @@ class Lease:
                 os.close(self.active_fd)
             except OSError:
                 pass
-            safe_unlink(active_lock_path(self.home, lease_id))
+            if not orphan_tree:
+                safe_unlink(active_lock_path(self.home, lease_id))
 
 
 def allocate_entry(home: Path, devices, device_keys, udids, command,
@@ -558,9 +787,23 @@ def acquire_lease(home: Path, entry: dict, no_wait=False) -> Lease | None:
     last_print = 0.0
     owner_dir().mkdir(parents=True, exist_ok=True)
 
+    scanner = ProcessScanner()
     while True:
         with GlobalLock(home):
-            eligible, blockers, entries, _active = eligibility_locked(home, entry)
+            active_snapshot = refresh_active_locked(home)
+        # ps is deliberately outside the state lock. ProcessScanner also
+        # spaces completed scans by at least one second even though queue
+        # polling below is faster for responsiveness.
+        foreign, scan_error = scanner.scan(active_snapshot)
+        if scan_error is not None:
+            safe_unlink(home / "queue" / f"{entry['lease_id']}.json")
+            raise LeaseStartError(
+                "not starting: could not read the process list "
+                f"({scan_error}); if this is Claude Code's sandbox, run the "
+                "command outside the sandbox")
+        with GlobalLock(home):
+            eligible, blockers, entries, _active = eligibility_locked(
+                home, entry, foreign, scan_error)
             if eligible:
                 device_fds: dict[str, int] = {}
                 failed = False
@@ -585,7 +828,8 @@ def acquire_lease(home: Path, entry: dict, no_wait=False) -> Lease | None:
                     for fd in device_fds.values():
                         os.close(fd)
                     owner = read_json(failed_info) if failed_info else None
-                    blockers = [{"kind": "active", "entry": {
+                    blockers = [{"kind": "device-flock", "entry": {
+                        "pid": (owner or {}).get("pid"),
                         "worktree": (owner or {}).get("worktree") or "outside mac_lease",
                         "command": (owner or {}).get("label") or "device flock",
                         "started_at": (owner or {}).get("acquired_at") or "unknown"}}]
@@ -612,6 +856,7 @@ def acquire_lease(home: Path, entry: dict, no_wait=False) -> Lease | None:
                         })
                     safe_unlink(home / "queue" / f"{lease_id}.json")
                     lease = Lease(home, active_meta, active_fd, device_fds)
+                    lease.scanner = scanner
                     print(f"mac_lease: acquired {entry.get('label')} "
                           f"on {', '.join(entry.get('devices') or [])}",
                           file=sys.stderr, flush=True)
@@ -663,14 +908,24 @@ def derived_record_path(home: Path, dd: str) -> Path:
 
 def register_derived(home: Path, paths, worktree: str, lease_id: str) -> None:
     now = time.time()
-    with GlobalLock(home):
+    lock_path = home / "derived" / "record.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+") as record_lock, GlobalLock(home):
+        fcntl.flock(record_lock.fileno(), fcntl.LOCK_EX)
         for dd in paths:
             rp = derived_record_path(home, dd)
             old = read_json(rp) or {}
+            worktrees = list(old.get("worktrees") or [])
+            for legacy in (old.get("worktree"), old.get("last_worktree")):
+                if legacy and legacy not in worktrees:
+                    worktrees.append(legacy)
+            if worktree and worktree not in worktrees:
+                worktrees.append(worktree)
             atomic_write_json(rp, {
                 "path": dd,
                 "worktree": old.get("worktree") or worktree,
                 "last_worktree": worktree,
+                "worktrees": worktrees,
                 "registered_at": old.get("registered_at") or now,
                 "last_used_at": now,
                 "lease_id": lease_id,
@@ -678,31 +933,107 @@ def register_derived(home: Path, paths, worktree: str, lease_id: str) -> None:
 
 
 XCODEBUILD_SHIM = r'''#!/usr/bin/env python3
+import fcntl
+import hashlib
+import json
 import os
+import re
 import sys
+import tempfile
+import time
 
 real = os.environ.get("BOOKQ_MAC_LEASE_REAL_XCODEBUILD") or "/usr/bin/xcodebuild"
 args = sys.argv[1:]
-if any(a in ("test", "test-without-building") for a in args):
-    # Parallel test clones are never left behind by a leased local run.
-    # Normalize even an explicit YES: the lease entry point, not whichever
-    # nested script happens to invoke xcodebuild, owns this invariant.
-    normalized = []
+
+actions = {"build", "build-for-testing", "test", "test-without-building", "archive"}
+info_flags = {"-version", "-list", "-showsdks",
+              "-showBuildSettings", "-showdestinations", "-help"}
+has_action = any(token in actions for token in args)
+is_work = has_action or not any(token in info_flags for token in args)
+
+if is_work:
+    dd = None
+    for i, token in enumerate(args):
+        if token == "-derivedDataPath" and i + 1 < len(args):
+            dd = args[i + 1]
+            break
+    if not dd:
+        root = (os.environ.get("BOOKQ_MAC_LEASE_DERIVED_ROOT")
+                or os.environ.get("DERIVED_DATA_PATH")
+                or os.path.expanduser("~/Library/Developer/Xcode/DerivedData"))
+        worktree = os.environ.get("BOOKQ_MAC_LEASE_WORKTREE") or os.getcwd()
+        digest = hashlib.sha256(worktree.encode()).hexdigest()[:10]
+        base = re.sub(r"[^A-Za-z0-9_.-]+", "-", os.path.basename(worktree) or "worktree")
+        dd = os.path.join(root, "Bookq-" + base + "-" + digest)
+        args += ["-derivedDataPath", dd]
+    if not os.path.isabs(dd):
+        dd = os.path.abspath(dd)
+
+    home = os.environ.get("BOOKQ_MAC_LEASE_STATE_HOME")
+    worktree = os.environ.get("BOOKQ_MAC_LEASE_WORKTREE") or os.getcwd()
+    if home:
+        derived_dir = os.path.join(home, "derived")
+        os.makedirs(derived_dir, exist_ok=True)
+        record = os.path.join(
+            derived_dir, hashlib.sha256(dd.encode()).hexdigest() + ".json")
+        lock_path = os.path.join(derived_dir, "record.lock")
+        with open(lock_path, "a+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                with open(record) as fh:
+                    old = json.load(fh)
+            except Exception:
+                old = {}
+            worktrees = list(old.get("worktrees") or [])
+            for legacy in (old.get("worktree"), old.get("last_worktree")):
+                if legacy and legacy not in worktrees:
+                    worktrees.append(legacy)
+            if worktree not in worktrees:
+                worktrees.append(worktree)
+            now = time.time()
+            payload = {
+                "path": dd,
+                "worktree": old.get("worktree") or worktree,
+                "last_worktree": worktree,
+                "worktrees": worktrees,
+                "registered_at": old.get("registered_at") or now,
+                "last_used_at": now,
+                "lease_id": os.environ.get("BOOKQ_MAC_LEASE_ID"),
+            }
+            fd, tmp = tempfile.mkstemp(dir=derived_dir,
+                                       prefix=os.path.basename(record) + ".")
+            try:
+                with os.fdopen(fd, "w") as fh:
+                    json.dump(payload, fh, sort_keys=True)
+                    fh.write("\n")
+                os.replace(tmp, record)
+            finally:
+                try:
+                    os.unlink(tmp)
+                except FileNotFoundError:
+                    pass
+
+if any(token in {"test", "test-without-building"} for token in args):
+    normalized = list(args)
     have_flag = False
-    i = 0
-    while i < len(args):
-        if args[i] == "-parallel-testing-enabled":
-            normalized += [args[i], "NO"]
+    for i, arg in enumerate(normalized):
+        if arg == "-parallel-testing-enabled":
+            if i + 1 < len(normalized):
+                normalized[i + 1] = "NO"
+            else:
+                normalized.insert(i + 1, "NO")
             have_flag = True
-            i += 2  # replace any existing value
-        else:
-            normalized.append(args[i])
-            i += 1
+        elif arg.startswith("-parallel-testing-enabled="):
+            normalized[i] = "-parallel-testing-enabled"
+            if i + 1 >= len(normalized) or normalized[i + 1] != "NO":
+                normalized.insert(i + 1, "NO")
+            have_flag = True
     if not have_flag:
         normalized += ["-parallel-testing-enabled", "NO"]
     args = normalized
 os.execv(real, [real] + args)
 '''
+
 
 XCRUN_SHIM = r'''#!/usr/bin/env python3
 import os
@@ -710,11 +1041,37 @@ import sys
 
 real = os.environ.get("BOOKQ_MAC_LEASE_REAL_XCRUN") or "/usr/bin/xcrun"
 args = sys.argv[1:]
-if len(args) >= 2 and args[0] == "simctl" and args[1] in ("create", "clone"):
+
+# xcrun accepts launcher options before the tool name. Parse them so
+# `xcrun --run simctl ...` cannot bypass the no-create/clone or xcodebuild
+# shim rules.
+i = 0
+while i < len(args):
+    token = args[i]
+    if token in ("--sdk", "--toolchain"):
+        i += 2
+    elif token.startswith("-"):
+        i += 1
+    else:
+        break
+tool = args[i] if i < len(args) else ""
+tool_args = args[i + 1:] if i < len(args) else []
+
+j = 0
+while j < len(tool_args) and tool_args[j].startswith("-"):
+    if tool_args[j] == "--set":
+        j += 2
+    else:
+        j += 1
+operation = tool_args[j] if j < len(tool_args) else ""
+if tool == "simctl" and operation in ("create", "clone"):
     sys.stderr.write(
         "mac_lease: simctl %s is blocked inside a lease; prepare the device "
-        "outside the measurement/test path or use CI provisioning\n" % args[1])
+        "outside the measurement/test path or use CI provisioning\n" % operation)
     sys.exit(1)
+if tool == "xcodebuild":
+    sibling = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "xcodebuild")
+    os.execv(sibling, [sibling] + tool_args)
 os.execv(real, [real] + args)
 '''
 
@@ -728,10 +1085,17 @@ import sys
 # arranged differently. Forward ordinary direct calls through the real xcrun.
 real = os.environ.get("BOOKQ_MAC_LEASE_REAL_XCRUN") or "/usr/bin/xcrun"
 args = sys.argv[1:]
-if args and args[0] in ("create", "clone"):
+i = 0
+while i < len(args) and args[i].startswith("-"):
+    if args[i] == "--set":
+        i += 2
+    else:
+        i += 1
+operation = args[i] if i < len(args) else ""
+if operation in ("create", "clone"):
     sys.stderr.write(
         "mac_lease: simctl %s is blocked inside a lease; prepare the device "
-        "outside the measurement/test path or use CI provisioning\n" % args[0])
+        "outside the measurement/test path or use CI provisioning\n" % operation)
     sys.exit(1)
 os.execv(real, [real, "simctl"] + args)
 '''
@@ -766,14 +1130,23 @@ def prepare_tool_shims(home: Path) -> Path:
 
 
 def lease_child_env(device_keys, devices, udids, measure: bool,
-                    home: Path, *, ci=False, nested=False):
+                    home: Path, *, ci=False, nested=False, lease_id=None):
     env = os.environ.copy()
-    env[ENV_ID] = env.get(ENV_ID) or \
+    # Children need the concrete state home even when the parent used the
+    # default rather than an explicit BOOKQ_MAC_LEASE_HOME override.
+    env[ENV_HOME] = str(home)
+    env[ENV_ID] = lease_id or env.get(ENV_ID) or \
         f"{'ci' if ci else 'lease'}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     env[ENV_DEVICE_KEYS] = ",".join(device_keys)
     env[ENV_DEVICE_INPUTS] = ",".join(devices)
     env[ENV_DEVICE_UDIDS] = ",".join(udids)
-    env[ENV_MEASURE] = "1" if measure else "0"
+    effective_measure = bool(measure) or \
+        (nested and os.environ.get(ENV_MEASURE) == "1")
+    env[ENV_MEASURE] = "1" if effective_measure else "0"
+    # Entry scripts compare this token with PPID. The value alone would be
+    # inherited by every descendant; the pid comparison is what distinguishes
+    # the immediate child mac_lease just validated from a later nested call.
+    env[ENV_CHILD_PID] = str(os.getpid())
     if not ci and not nested:
         # Resolution happens BEFORE prepending the shim dir, so these values
         # are the real tools (or test fakes), never the shims themselves.
@@ -786,30 +1159,124 @@ def lease_child_env(device_keys, devices, udids, measure: bool,
 
 def update_child_pid(home: Path, lease: Lease, child_pid: int) -> None:
     lease.meta["child_pid"] = child_pid
+    path = home / "active" / f"{lease.meta['lease_id']}.json"
     with GlobalLock(home):
-        atomic_write_json(home / "active" / f"{lease.meta['lease_id']}.json",
-                          lease.meta)
+        try:
+            current = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError):
+            current = dict(lease.meta)
+        current["child_pid"] = child_pid
+        lease.meta.update(current)
+        atomic_write_json(path, current)
+
+
+def update_command_pgid(home: Path, lease_id: str, pgid: int) -> None:
+    """Publish the supervised command's process-group id for C16 validation."""
+    path = home / "active" / f"{lease_id}.json"
+    with GlobalLock(home):
+        try:
+            current = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError):
+            return
+        current["command_pgid"] = pgid
+        atomic_write_json(path, current)
+
+
+class DeferStopSignals:
+    """Keep a Python wrapper alive while the supervised command cleans up.
+
+    A caught signal is reset to SIG_DFL across exec(2), so installing these
+    handlers in a Python wrapper does not make the leased shell/test command
+    ignore terminal interrupts. When ``forward_pid`` is set, the wrapper asks
+    its supervisor child to terminate the command process group, but stays
+    alive itself until that cleanup has finished.
+    """
+
+    def __init__(self):
+        self.received = []
+        self.forward_pid = None
+        self.old_handlers = {}
+
+    def __enter__(self):
+        def handler(signum, _frame):
+            self.received.append(signum)
+            if self.forward_pid:
+                try:
+                    os.kill(self.forward_pid, signal.SIGTERM)
+                except OSError:
+                    pass
+
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            self.old_handlers[signum] = signal.getsignal(signum)
+            signal.signal(signum, handler)
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb):
+        for signum, old in self.old_handlers.items():
+            signal.signal(signum, old)
+        self.old_handlers = {}
+
+    @property
+    def interrupted(self) -> bool:
+        return bool(self.received)
+
+    def exit_code(self, default: int) -> int:
+        if not self.received:
+            return default
+        return 130 if self.received[0] == signal.SIGINT else 143
+
+
+def reap_supervised_command_group(home: Path, lease: Lease) -> None:
+    """Backstop group reaping if the trusted fd guard dies unexpectedly.
+
+    Normally lease_fd_guard_main performs this wait. If that supervisor is
+    SIGKILLed or crashes, the outer lease still must not release the device
+    while the command's orphaned process group exists.
+    """
+    path = home / "active" / f"{lease.meta['lease_id']}.json"
+    try:
+        meta = json.loads(path.read_text())
+        pgid = int(meta.get("command_pgid") or 0)
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        return
+    if pgid > 0:
+        lease.meta["command_pgid"] = pgid
+        reap_process_group(pgid)
 
 
 def wait_for_child(home: Path, lease: Lease, proc: subprocess.Popen,
                    measure: bool):
     if not measure:
-        return proc.wait(), False
+        rc = proc.wait()
+        reap_supervised_command_group(home, lease)
+        return rc, False
     disturbed = False
+    scanner = getattr(lease, "scanner", None) or ProcessScanner()
     while True:
         rc = proc.poll()
         if rc is not None:
-            return rc, disturbed
+            break
         with GlobalLock(home):
             active = refresh_active_locked(home)
-        try:
-            if foreign_xcodebuild(active):
-                disturbed = True
-        except ProcessScanError:
+        foreign, scan_error = scanner.scan(active)
+        if scan_error is not None or foreign:
             # If the measurement could not even be audited for interference,
             # it is not a clean measurement.
             disturbed = True
         time.sleep(poll_interval())
+
+    reap_supervised_command_group(home, lease)
+
+    # C6's final audit happens after the command has finished, even when the
+    # one-second scan cache says another read would be premature. Short-lived
+    # xcodebuild work that both starts and ends in a scan gap is explicitly
+    # out of scope; work still running at command end is not.
+    with GlobalLock(home):
+        active = refresh_active_locked(home)
+    foreign, scan_error = scanner.scan(active, force=True)
+    if scan_error is not None or foreign:
+        disturbed = True
+    return rc, disturbed
 
 
 def shell_returncode(rc: int) -> int:
@@ -857,14 +1324,10 @@ def worktree_is_merged(worktree: str) -> bool:
     if not worktree or not Path(worktree).exists():
         return False
     rc, branch = git_output(worktree, "symbolic-ref", "--quiet", "--short", "HEAD")
-    if rc != 0 or not branch:
-        # Review/scratch worktrees are often detached. A detached HEAD whose
-        # commit is already on origin/main is just as merged as a feature
-        # branch tip that is an ancestor of it.
-        rc, branch = git_output(worktree, "rev-parse", "HEAD")
-        if rc != 0 or not branch:
-            return False
-    elif branch in ("main", "master"):
+    if rc != 0 or not branch or branch in ("main", "master"):
+        return False
+    rc, dirty = git_output(worktree, "status", "--porcelain")
+    if rc != 0 or dirty.strip():
         return False
     for base in ("origin/main", "origin/master"):
         rc, _ = git_output(worktree, "rev-parse", "--verify", base)
@@ -880,28 +1343,41 @@ def worktree_is_merged(worktree: str) -> bool:
 
 
 def process_cwds():
+    """Return (process cwds, scan_failed); failure is fail-closed for GC."""
     cwds = set()
     proc = Path("/proc")
     if proc.is_dir():
+        failed = False
         for child in proc.iterdir():
             if not child.name.isdigit():
                 continue
             try:
-                cwds.add(os.path.realpath(child / "cwd"))
+                if child.stat().st_uid != os.getuid():
+                    continue
+            except FileNotFoundError:
+                continue
             except Exception:
-                pass
-        return cwds
+                failed = True
+                continue
+            try:
+                cwds.add(os.path.realpath(os.readlink(child / "cwd")))
+            except FileNotFoundError:
+                continue
+            except Exception:
+                failed = True
+        return cwds, failed
     try:
         cp = subprocess.run(["lsof", "-a", "-d", "cwd", "-Fn"], text=True,
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             timeout=8)
-        if cp.returncode in (0, 1):
-            for line in cp.stdout.splitlines():
-                if line.startswith("n/"):
-                    cwds.add(os.path.realpath(line[1:]))
     except Exception:
-        pass
-    return cwds
+        return cwds, True
+    if cp.returncode not in (0, 1) or cp.stderr.strip():
+        return cwds, True
+    for line in cp.stdout.splitlines():
+        if line.startswith("n/"):
+            cwds.add(os.path.realpath(line[1:]))
+    return cwds, False
 
 
 def path_size_bytes(path: Path) -> int:
@@ -970,11 +1446,13 @@ def directory_has_open_files(path_s: str) -> bool:
         return False
     try:
         cp = subprocess.run(["lsof", "+D", path_s, "-Fn"], text=True,
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             timeout=15)
     except subprocess.TimeoutExpired:
         return True
     except Exception:
+        return True
+    if cp.returncode not in (0, 1) or cp.stderr.strip():
         return True
     return any(line.startswith("n/") for line in cp.stdout.splitlines())
 
@@ -994,7 +1472,7 @@ def gc_collect(home: Path, root: Path):
     with GlobalLock(home):
         active = refresh_active_locked(home)
     records = load_derived_records(home)
-    cwds = process_cwds()
+    cwds, cwd_scan_failed = process_cwds()
     try:
         procs = process_table()
         process_scan_failed = False
@@ -1003,12 +1481,7 @@ def gc_collect(home: Path, root: Path):
         process_scan_failed = True
     now = time.time()
     stale_after = stale_days() * 86400
-    active_paths = set()
-    active_worktrees = set()
-    for entry in active:
-        active_paths.update(entry.get("derived_data") or [])
-        if entry.get("worktree"):
-            active_worktrees.add(entry["worktree"])
+    active_paths, active_worktrees = active_lease_sets(active)
 
     candidates = []
     kept = []
@@ -1016,23 +1489,26 @@ def gc_collect(home: Path, root: Path):
     for rec in records:
         dd = str(rec.get("path"))
         wts = []
-        for key in ("worktree", "last_worktree"):
-            value = str(rec.get(key) or "")
+        for value in list(rec.get("worktrees") or []) + [
+                rec.get("worktree"), rec.get("last_worktree")]:
+            value = str(value or "")
             if value and value not in wts:
                 wts.append(value)
         wt = wts[-1] if wts else ""
         recorded_paths.add(dd)
         reasons = []
-        existing_wts = [path for path in wts if Path(path).exists()]
-        if wts and not existing_wts:
-            reasons.append("worktree-gone")
-        elif existing_wts and all(
-                worktree_is_merged(path) for path in existing_wts):
-            reasons.append("worktree-merged")
         try:
             age = now - float(rec.get("last_used_at") or 0)
         except Exception:
             age = stale_after + 1
+        existing_wts = [path for path in wts if Path(path).exists()]
+        if wts and not existing_wts:
+            reasons.append("worktree-gone")
+        elif (existing_wts and age >= 86400
+                and all(worktree_is_merged(path) for path in existing_wts)):
+            # A freshly cut branch is trivially an ancestor of origin/main;
+            # the one-day grace keeps that shape from looking disposable.
+            reasons.append("worktree-merged")
         if age >= stale_after:
             reasons.append("unused")
 
@@ -1052,14 +1528,15 @@ def gc_collect(home: Path, root: Path):
                     break
         if reasons and not in_use and directory_has_open_files(dd):
             in_use = True
-        if reasons and process_scan_failed:
-            # Without argv visibility GC cannot prove that the output is not
-            # in use, so retain it rather than deleting possibly live data.
+        if reasons and (process_scan_failed or cwd_scan_failed):
+            # Without argv/cwd visibility GC cannot prove that the output is
+            # not in use, so retain it rather than deleting possibly live data.
             in_use = True
 
         item = {
             "path": dd,
             "worktree": wt,
+            "worktrees": wts,
             "reasons": reasons,
             "in_use": in_use,
             "size": path_size_bytes(Path(dd)) if Path(dd).exists() else 0,
@@ -1074,7 +1551,9 @@ def gc_collect(home: Path, root: Path):
     if root.exists():
         for child in root.iterdir():
             child_s = str(child.resolve(strict=False))
-            if child_s in recorded_paths:
+            if (child_s in recorded_paths
+                    or any(path_is_within(child_s, recorded)
+                           for recorded in recorded_paths)):
                 continue
             unrecorded.append({
                 "path": child_s,
@@ -1082,6 +1561,48 @@ def gc_collect(home: Path, root: Path):
             })
     unrecorded.sort(key=lambda x: x["size"], reverse=True)
     return candidates, kept, unrecorded
+
+
+def active_lease_sets(active):
+    active_paths = set()
+    active_worktrees = set()
+    for entry in active:
+        active_paths.update(entry.get("derived_data") or [])
+        if entry.get("worktree"):
+            active_worktrees.add(entry["worktree"])
+    return active_paths, active_worktrees
+
+
+def item_used_by_active_lease(item, active) -> bool:
+    active_paths, active_worktrees = active_lease_sets(active)
+    return item["path"] in active_paths or any(
+        path in active_worktrees for path in item.get("worktrees") or [])
+
+
+def gc_apply_candidates(home: Path, candidates, *, quiet=False):
+    """Apply a previously collected GC list without the collect/delete race.
+
+    Expensive enumeration and size measurement happen outside the state lock,
+    but deletion itself is serialized with lease acquisition. A lease cannot
+    become active and hand the same DerivedData path to a child while this
+    lock is held; candidates are revalidated first because one may have become
+    active while the initial scan was still measuring other directories.
+    """
+    removed = []
+    if not candidates:
+        return removed
+    with GlobalLock(home):
+        active = refresh_active_locked(home)
+        for item in candidates:
+            if item_used_by_active_lease(item, active):
+                if not quiet:
+                    print("mac_lease gc: skip-now-in-use "
+                          f"{item['path']}", file=sys.stderr)
+                continue
+            if remove_tree(item["path"]):
+                safe_unlink(item["record_path"])
+                removed.append(item)
+    return removed
 
 
 def remove_tree(path_s: str) -> bool:
@@ -1126,9 +1647,7 @@ def gc_run(home: Path, root: Path, apply: bool, *, quiet=False):
             print("mac_lease gc: unrecorded "
                   f"{fmt_size(item['size'])} {item['path']}")
     if apply:
-        for item in candidates:
-            if remove_tree(item["path"]):
-                safe_unlink(item["record_path"])
+        gc_apply_candidates(home, candidates, quiet=quiet)
     elif not quiet and candidates:
         print("mac_lease gc: dry-run; pass --apply to remove recorded candidates")
     return candidates, kept, unrecorded
@@ -1152,7 +1671,7 @@ def disk_probe_paths(home: Path, derived) -> list[Path]:
     # the volume holding the user's home/worktree. Check both that baseline
     # volume and every explicit DerivedData target. This also handles Macs
     # where Xcode data is deliberately relocated to an external SSD.
-    raw = [home, derived_root(), *(Path(x) for x in (derived or []))]
+    raw = [Path.home(), home, derived_root(), *(Path(x) for x in (derived or []))]
     out = []
     seen = set()
     for path in raw:
@@ -1168,16 +1687,21 @@ def free_bytes_map(paths) -> dict[str, int | None]:
     return {str(path): free_bytes_for(path) for path in paths}
 
 
-def low_disk_paths(paths, threshold: int) -> dict[str, int]:
+def low_disk_paths(paths, threshold: int) -> dict[str, int | None]:
     free_map = free_bytes_map(paths)
     low = {}
     for path, free in free_map.items():
         if free is None:
-            print(f"mac_lease: warning: could not determine free disk space for {path}",
+            print(f"mac_lease: could not determine free disk space for {path}",
                   file=sys.stderr)
+            low[path] = None
         elif free < threshold:
             low[path] = free
     return low
+
+
+def fmt_free(free) -> str:
+    return "unknown" if free is None else fmt_size(free)
 
 
 def ensure_disk_or_report(home: Path, derived=()) -> bool:
@@ -1187,7 +1711,7 @@ def ensure_disk_or_report(home: Path, derived=()) -> bool:
     low = low_disk_paths(paths, threshold)
     if not low:
         return True
-    detail = ", ".join(f"{path}={fmt_size(free)}" for path, free in low.items())
+    detail = ", ".join(f"{path}={fmt_free(free)}" for path, free in low.items())
     print(f"mac_lease: free disk {detail} < {fmt_size(threshold)}; "
           "collecting recorded DerivedData first", file=sys.stderr)
     gc_run(home, derived_root(), apply=True, quiet=True)
@@ -1195,7 +1719,7 @@ def ensure_disk_or_report(home: Path, derived=()) -> bool:
     if not low:
         return True
     _candidates, _kept, unrecorded = gc_collect(home, derived_root())
-    detail = ", ".join(f"{path}={fmt_size(free)}" for path, free in low.items())
+    detail = ", ".join(f"{path}={fmt_free(free)}" for path, free in low.items())
     print(f"mac_lease: free disk is still below {fmt_size(threshold)} "
           f"({detail}); not starting. Largest unrecorded DerivedData entries:",
           file=sys.stderr)
@@ -1204,13 +1728,107 @@ def ensure_disk_or_report(home: Path, derived=()) -> bool:
     return False
 
 
-def nested_lease_matches(device_keys, devices) -> bool:
-    if not os.environ.get(ENV_ID):
+def parent_lease_entry(home: Path) -> dict | None:
+    lease_id = os.environ.get(ENV_ID)
+    if not lease_id:
+        return None
+    with GlobalLock(home):
+        for entry in refresh_active_locked(home):
+            if entry.get("lease_id") == lease_id:
+                return entry
+    return None
+
+
+def ppid_of(pid: int) -> int:
+    try:
+        cp = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)],
+                            text=True, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, timeout=2)
+        return int(cp.stdout.strip()) if cp.returncode == 0 else 0
+    except Exception:
+        return 0
+
+
+def process_is_descendant_of(pid: int, ancestor: int) -> bool:
+    seen = set()
+    current = pid
+    for _ in range(32):
+        if current == ancestor:
+            return True
+        if current <= 1 or current in seen:
+            return False
+        seen.add(current)
+        current = ppid_of(current)
+    return False
+
+
+def nested_lease_is_command_tree(entry: dict) -> bool:
+    """Validate that this process belongs to the parent lease command tree.
+
+    A live active record alone is not enough: BOOKQ_MAC_LEASE_* variables are
+    copyable. Direct ancestry covers the normal case even before the fd guard
+    has published command_pgid; the published pgid then covers descendants
+    reparented after an intermediate shell died.
+    """
+    try:
+        child_pid = int(entry.get("child_pid") or 0)
+    except (TypeError, ValueError):
+        child_pid = 0
+    if child_pid and process_is_descendant_of(os.getpid(), child_pid):
+        return True
+    try:
+        command_pgid = int(entry.get("command_pgid") or 0)
+    except (TypeError, ValueError):
+        command_pgid = 0
+    if not command_pgid:
         return False
-    leased_keys = set(filter(None, os.environ.get(ENV_DEVICE_KEYS, "").split(",")))
-    leased_inputs = set(filter(None, os.environ.get(ENV_DEVICE_INPUTS, "").split(",")))
-    return set(device_keys).issubset(leased_keys) or \
-        set(devices).issubset(leased_inputs)
+    try:
+        return os.getpgid(0) == command_pgid
+    except OSError:
+        return False
+
+
+def nested_lease_matches(parent_entry: dict, device_keys, devices) -> bool:
+    # Match against the locked active record, not inherited environment: a
+    # child can edit its own env and must not be able to widen the lease.
+    leased_keys = set(parent_entry.get("device_keys") or [])
+    leased_inputs = set(parent_entry.get("devices") or [])
+    return (set(device_keys).issubset(leased_keys)
+            or set(devices).issubset(leased_inputs))
+
+
+def process_group_exists(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def reap_process_group(pgid: int, *, terminate_after: float | None = None) -> None:
+    """Wait until every member of a command process group exits.
+
+    Orphaned children are reparented and reaped by init, so a group whose
+    leader has already exited still disappears once its descendants finish.
+    When termination was requested, escalate the whole group to SIGKILL after
+    the grace period required by C15.
+    """
+    deadline = None
+    if terminate_after is not None:
+        deadline = time.monotonic() + terminate_after
+    killed = False
+    while process_group_exists(pgid):
+        if deadline is not None and not killed and time.monotonic() >= deadline:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except OSError:
+                pass
+            killed = True
+        time.sleep(0.05)
 
 
 FD_GUARD_ARG = "--mac-lease-fd-guard"
@@ -1219,23 +1837,93 @@ FD_GUARD_ARG = "--mac-lease-fd-guard"
 def lease_fd_guard_main(argv) -> int:
     """Run the leased command while holding the lease's inherited flock fds.
 
-    This trusted wrapper is the only child that receives the fds. It starts
-    the real command with the normal close-on-exec behaviour, so long-lived
-    xcodebuild/simulator daemons do not inherit the lease merely because they
-    were spawned while it was held. If the lease owner is SIGKILLed, this
-    orphan wrapper keeps the flock owned until the real command exits.
+    This trusted wrapper and the direct command both receive the fds. The
+    command's own children normally do not inherit them (Python subprocesses
+    close fds by default), so the supervisor also tracks the command's process
+    group and keeps its own copies until orphaned grandchildren exit too.
+    Stop signals are forwarded to that group
+    as SIGTERM (background shell jobs often ignore SIGINT), with a 60 second
+    grace period before SIGKILL.
     """
     if not argv:
         return 2
+    # The real command is a child of this supervisor, not of the outer lease
+    # process. Re-stamp the immediate-child token before spawning it; entry
+    # scripts compare the token with PPID and must not mistake their first
+    # supervised invocation for an unvalidated nested one.
+    os.environ[ENV_CHILD_PID] = str(os.getpid())
+
+    received = []
+    first_signal_at = None
+    proc = None
+    pgid = None
+    killed = False
+
+    def terminate_group(signum=signal.SIGTERM):
+        if pgid is None:
+            return
+        try:
+            os.killpg(pgid, signum)
+        except OSError:
+            pass
+
+    def stop_handler(signum, _frame):
+        nonlocal first_signal_at
+        received.append(signum)
+        if first_signal_at is None:
+            first_signal_at = time.monotonic()
+        terminate_group(signal.SIGTERM)
+
+    old_handlers = {}
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        old_handlers[signum] = signal.getsignal(signum)
+        signal.signal(signum, stop_handler)
+    lease_fds = []
+    for token in os.environ.pop(ENV_LEASE_FDS, "").split(","):
+        if token:
+            try:
+                lease_fds.append(int(token))
+            except ValueError:
+                pass
     try:
-        proc = subprocess.Popen(list(argv))
-    except FileNotFoundError:
-        print(f"mac_lease: command not found: {argv[0]}", file=sys.stderr)
-        return 127
-    except OSError as e:
-        print(f"mac_lease: could not execute {argv[0]}: {e}", file=sys.stderr)
-        return 126
-    return shell_returncode(proc.wait())
+        try:
+            proc = subprocess.Popen(list(argv), start_new_session=True,
+                                    pass_fds=tuple(lease_fds))
+        except FileNotFoundError:
+            print(f"mac_lease: command not found: {argv[0]}", file=sys.stderr)
+            return 127
+        except OSError as e:
+            print(f"mac_lease: could not execute {argv[0]}: {e}", file=sys.stderr)
+            return 126
+        pgid = proc.pid
+        lease_id = os.environ.get(ENV_ID, "")
+        home_value = os.environ.get(ENV_HOME, "")
+        if lease_id and home_value:
+            update_command_pgid(Path(home_value), lease_id, pgid)
+        if received:
+            terminate_group(signal.SIGTERM)
+
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                break
+            if (first_signal_at is not None and not killed
+                    and time.monotonic() - first_signal_at >= 60):
+                terminate_group(signal.SIGKILL)
+                killed = True
+            time.sleep(0.05)
+
+        if first_signal_at is not None:
+            remaining = max(0.0, 60 - (time.monotonic() - first_signal_at))
+            reap_process_group(pgid, terminate_after=remaining)
+        else:
+            reap_process_group(pgid)
+        if received:
+            return 130 if received[0] == signal.SIGINT else 143
+        return shell_returncode(rc)
+    finally:
+        for signum, old in old_handlers.items():
+            signal.signal(signum, old)
 
 
 def supervised_command(command) -> list[str]:
@@ -1274,13 +1962,15 @@ def run_command(args) -> int:
             derived.extend(normalize_derived([command[i + 1]], cwd))
     derived = list(dict.fromkeys(derived))
 
-    ci = bool(os.environ.get("CI")) and not os.environ.get("BOOKQ_MAC_LEASE_FORCE")
+    github_actions = (os.environ.get("GITHUB_ACTIONS") == "true"
+                      and not os.environ.get("BOOKQ_MAC_LEASE_FORCE"))
     home = state_home()
-    if ci:
+    if github_actions:
         # Actions runners are already job-isolated: pass the command through
         # without even a read-only simctl probe, queue file, disk check, or
-        # tool shim. UDID-shaped inputs still populate the nested-lease env
-        # so scripts do not try to re-enter themselves.
+        # tool shim. CI=true by itself is not enough: other CI-like local
+        # environments still share this Mac and must queue. UDID-shaped inputs
+        # still populate the nested-lease env so scripts do not re-enter.
         device_keys = sorted(
             "udid:" + d.upper() if is_udid(d) else "name:" + d
             for d in devices)
@@ -1289,49 +1979,80 @@ def run_command(args) -> int:
                               home, ci=True)
         return execute_child(command, env)
 
-    canonical = [canonical_device(d) for d in devices]
+    try:
+        canonical = [canonical_device(d) for d in devices]
+    except DeviceResolutionError as e:
+        print(f"mac_lease: {e}", file=sys.stderr)
+        return refused_start_exit_code()
     device_keys = sorted({key for key, _udid in canonical})
     udids = sorted({udid for _key, udid in canonical if udid})
 
-    if os.environ.get(ENV_ID):
-        if not nested_lease_matches(device_keys, devices):
-            print("mac_lease: nested lease would add devices outside the parent lease; "
-                  "refusing a deadlock-prone re-entry", file=sys.stderr)
-            return 2
-        if args.measure and os.environ.get(ENV_MEASURE) != "1":
-            print("mac_lease: cannot start a measurement inside a non-measurement lease",
+    parent_entry = parent_lease_entry(home) if os.environ.get(ENV_ID) else None
+    if parent_entry and nested_lease_is_command_tree(parent_entry):
+        if not nested_lease_matches(parent_entry, device_keys, devices):
+            print("mac_lease: not starting: nested lease would add devices outside "
+                  "the parent lease; refusing a deadlock-prone re-entry",
                   file=sys.stderr)
-            return 2
-        env = lease_child_env(device_keys, devices, udids, args.measure,
+            return refused_start_exit_code()
+        if args.measure and not parent_entry.get("measure"):
+            print("mac_lease: not starting: cannot start a measurement inside "
+                  "a non-measurement lease", file=sys.stderr)
+            return refused_start_exit_code()
+        effective_measure = bool(args.measure) or bool(parent_entry.get("measure"))
+        env = lease_child_env(device_keys, devices, udids, effective_measure,
                               home, nested=True)
         return execute_child(command, env)
 
     if not ensure_disk_or_report(home, derived):
-        return 1
+        return refused_start_exit_code()
 
     entry = allocate_entry(home, devices, device_keys, udids, command,
                            bool(args.measure), args.label, derived)
-    lease = acquire_lease(home, entry, no_wait=bool(args.no_wait))
+    try:
+        lease = acquire_lease(home, entry, no_wait=bool(args.no_wait))
+    except LeaseStartError as e:
+        print(f"mac_lease: {e}", file=sys.stderr)
+        return refused_start_exit_code()
     if lease is None:
         return EX_TEMPFAIL
 
     try:
+        # The first disk check happens before queueing. A long wait behind
+        # another build can consume several GiB, so re-check after acquiring
+        # the lease and before handing the output paths to a new build.
+        if not ensure_disk_or_report(home, derived):
+            return refused_start_exit_code()
         worktree = lease.meta.get("worktree") or detect_worktree(cwd)
         if derived:
             register_derived(home, derived, worktree, lease.meta["lease_id"])
-        env = lease_child_env(device_keys, devices, udids, args.measure, home)
+        env = lease_child_env(device_keys, devices, udids, args.measure, home,
+                              lease_id=lease.meta["lease_id"])
+        env["BOOKQ_MAC_LEASE_WORKTREE"] = worktree
+        env["BOOKQ_MAC_LEASE_STATE_HOME"] = str(home)
+        env[ENV_DERIVED_ROOT] = str(derived_root())
         lease_fds = [lease.active_fd, *lease.device_fds.values()]
-        try:
-            proc = subprocess.Popen(supervised_command(command), env=env,
-                                  pass_fds=lease_fds)
-        except OSError as e:
-            print(f"mac_lease: could not start the lease supervisor: {e}",
-                  file=sys.stderr)
-            return 1
-        update_child_pid(home, lease, proc.pid)
-        rc, disturbed = wait_for_child(home, lease, proc, bool(args.measure))
+        env[ENV_LEASE_FDS] = ",".join(str(fd) for fd in lease_fds)
+        with DeferStopSignals() as stopped:
+            try:
+                proc = subprocess.Popen(supervised_command(command), env=env,
+                                      pass_fds=lease_fds,
+                                      start_new_session=True)
+            except OSError as e:
+                print(f"mac_lease: could not start the lease supervisor: {e}",
+                      file=sys.stderr)
+                return refused_start_exit_code()
+            stopped.forward_pid = proc.pid
+            if stopped.received:
+                try:
+                    os.kill(proc.pid, signal.SIGTERM)
+                except OSError:
+                    pass
+            update_child_pid(home, lease, proc.pid)
+            rc, disturbed = wait_for_child(home, lease, proc, bool(args.measure))
         if derived:
             register_derived(home, derived, worktree, lease.meta["lease_id"])
+        if stopped.received:
+            return stopped.exit_code(shell_returncode(rc))
         if disturbed:
             print("mac_lease: lease 管理外の xcodebuild を検知したため、この性能測定は"
                   "有効な結果として扱いません。混雑が収まった後に測り直してください "
@@ -1365,17 +2086,52 @@ def status_command(args) -> int:
             "command": entry.get("command"),
             "label": entry.get("label"),
             "devices": entry.get("devices") or [],
+            "device_keys": entry.get("device_keys") or [],
+            "device_udids": entry.get("device_udids") or [],
             "measure": bool(entry.get("measure")),
+            "created_at": entry.get("created_at"),
         }
         if active_kind:
             data["started_at"] = entry.get("started_at")
+            # When the outer wrapper is SIGKILLed these are the live handles a
+            # human can inspect: the trusted fd-holding supervisor and the
+            # supervised command's process group.
+            data["supervisor_pid"] = entry.get("child_pid")
+            data["command_pgid"] = entry.get("command_pgid")
         else:
             data["created_at"] = entry.get("created_at")
+            # In a waiting element started_at is the time it joined the queue.
+            data["started_at"] = entry.get("created_at")
         return data
+
+    def public_blocker(blocker):
+        kind = blocker.get("kind")
+        if kind == "foreign-xcodebuild":
+            proc = blocker.get("process") or {}
+            return {"kind": "foreign-xcodebuild", "pid": proc.get("pid"),
+                    "command": proc.get("command")}
+        if kind == "process-scan":
+            return {"kind": "process-scan", "pid": None,
+                    "error": str(blocker.get("error"))}
+        entry = blocker.get("entry") or {}
+        if kind == "device-flock":
+            source = entry or blocker
+            return {"kind": "device-flock", "pid": source.get("pid"),
+                    "command": source.get("command"),
+                    "worktree": source.get("worktree")}
+        mapped = {
+            "active": "leased-run",
+            "queued-device": "queued-lease",
+            "queued-measurement": "queued-measurement",
+        }.get(kind, kind or "unknown")
+        return {"kind": mapped, "pid": entry.get("pid"),
+                "command": entry.get("command"),
+                "worktree": entry.get("worktree")}
 
     payload = {
         "active": [public(e, True) for e in active],
-        "queue": [],
+        "waiting": [],
+        "queue": [],  # compatibility with the first #797 implementation
         "foreign_xcodebuild": foreign,
     }
     if scan_error:
@@ -1383,7 +2139,19 @@ def status_command(args) -> int:
     for i, entry in enumerate(entries, 1):
         item = public(entry, False)
         item["position"] = i
-        payload["queue"].append(item)
+        scan_obj = ProcessScanError(scan_error) if scan_error else None
+        with GlobalLock(home):
+            _eligible, blockers, _entries, _active = eligibility_locked(
+                home, entry, foreign, scan_obj)
+        if not blockers:
+            active_lease_ids = {a.get("lease_id") for a in active}
+            for key in entry.get("device_keys") or []:
+                holder = device_lock_holder(key)
+                if holder and holder.get("lease_id") not in active_lease_ids:
+                    blockers.append({"kind": "device-flock", **holder})
+        item["waiting_for"] = [public_blocker(b) for b in blockers]
+        payload["waiting"].append(item)
+        payload["queue"].append(dict(item))
 
     if args.json:
         print(json.dumps(payload, indent=2, sort_keys=True))
@@ -1394,11 +2162,16 @@ def status_command(args) -> int:
     for e in payload["active"]:
         kind = "measure" if e["measure"] else "run"
         print(f"active[{kind}] {e['worktree']} `{e['command']}` "
-              f"started {e['started_at']} devices={','.join(e['devices'])}")
-    for e in payload["queue"]:
+              f"started {e['started_at']} devices={','.join(e['devices'])} "
+              f"pid={e.get('pid')} pgid={e.get('command_pgid')}")
+    for e in payload["waiting"]:
         kind = "measure" if e["measure"] else "run"
-        print(f"queue[{e['position']}/{kind}] {e['worktree']} `{e['command']}` "
-              f"created {e['created_at']} devices={','.join(e['devices'])}")
+        blockers = "; ".join(
+            f"{b.get('kind')} pid={b.get('pid')} {short(b.get('command') or '', 60)}"
+            for b in e.get("waiting_for") or []) or "-"
+        print(f"waiting[{e['position']}/{kind}] {e['worktree']} `{e['command']}` "
+              f"created {e['created_at']} devices={','.join(e['devices'])} "
+              f"waiting_for={blockers}")
     for p in foreign:
         print(f"foreign xcodebuild pid={p['pid']}: {p['command']}")
     if scan_error:
