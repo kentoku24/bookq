@@ -139,13 +139,13 @@ struct ReaderSessionView: View {
         .sheet(isPresented: $session.settingsPresented) {
             ReaderSettingsSheet(session: session)
         }
-        .statusBarHidden(!session.chromeVisible)
+        .statusBarHidden(!session.barsVisible)
         // The app is dark-only, so the status bar draws light glyphs —
         // invisible over the white (白) canvas. Follow the canvas instead;
         // the overview always draws its own dark canvas.
         .preferredColorScheme(session.overviewPresented
                               ? .dark : session.chromeColorScheme)
-        .persistentSystemOverlays(session.chromeVisible ? .automatic : .hidden)
+        .persistentSystemOverlays(session.barsVisible ? .automatic : .hidden)
         .onAppear {
             session.setDisplayScale(displayScale)
             session.activate()

@@ -61,10 +61,24 @@ final class ReadingProgressStore: ObservableObject {
     /// after its turn: while the next one slides, when somebody reads on fast.
     /// To draw the shelf again for each, where nobody sees it, took two frames
     /// out of that slide.
+    /// To encode and write them all takes most of a frame, too: that is done
+    /// aside meanwhile (`save`).
     var isShelfCovered = false {
-        didSet { if !isShelfCovered { tellShelf() } }
+        didSet {
+            guard !isShelfCovered else { return }
+            settle()
+            tellShelf()
+        }
     }
     private var isShelfBehind = false
+    /// Writes one after the other what is saved while a reader is up.
+    nonisolated static let aside = DispatchQueue(label: "dev.bookq.reader.positions",
+                                                 qos: .userInitiated)
+
+    /// Returns when everything saved so far is written.
+    func settle() {
+        Self.aside.sync {}
+    }
 
     /// Has the shelf catch up, covered or not.
     func tellShelf() {
@@ -157,6 +171,7 @@ final class ReadingProgressStore: ObservableObject {
     func load() {
         // They may be somebody else's now.
         defer { tellShelf() }
+        settle()
         let defaults = UserDefaults.standard
         if let data = defaults.data(forKey: scopedKey) {
             var loaded: ServerPathMap<Entry> = [:]
@@ -185,10 +200,16 @@ final class ReadingProgressStore: ObservableObject {
     }
 
     func save() {
+        let entries = entries, key = scopedKey
+        guard isShelfCovered else { return Self.write(entries, forKey: key) }
+        Self.aside.async { Self.write(entries, forKey: key) }
+    }
+
+    nonisolated private static func write(_ entries: ServerPathMap<Entry>, forKey key: String) {
         var keyed: [String: Entry] = [:]
         for (path, entry) in entries { keyed[ServerPath.key(path)] = entry }
         if let data = try? JSONEncoder().encode(Persisted(version: 2, entries: keyed)) {
-            UserDefaults.standard.set(data, forKey: scopedKey)
+            UserDefaults.standard.set(data, forKey: key)
         }
     }
 

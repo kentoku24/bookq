@@ -130,6 +130,9 @@ final class ReaderSession {
     /// How long a book has to lie still for the shelf under it to be brought
     /// up to date.
     nonisolated static let shelfDelay: Duration = .seconds(2)
+    /// How long a page has to lie still for the system's bars to go. Longer
+    /// than quick turns rest in between.
+    nonisolated static let barsDelay: Duration = .milliseconds(200)
     /// The chapter banner stays longer when it also says which volumes were
     /// passed over.
     nonisolated static func bannerDuration(skipping volumes: Int) -> Duration {
@@ -198,8 +201,14 @@ final class ReaderSession {
     @ObservationIgnored private(set) var prefetchHeading: PrefetchPlan.Heading = .forward
     /// Shown on open (UI tests rely on it), hidden by the first page turn.
     var chromeVisible = true {
-        didSet { if chromeVisible, !oldValue { openDrawer = nil } }
+        didSet {
+            if chromeVisible, !oldValue { openDrawer = nil }
+            followBars()
+        }
     }
+    /// The status bar and the home indicator: they come with the chrome and
+    /// go with it, or once the page lies still (`followBars`).
+    private(set) var barsVisible = true
     /// What is open inside the panel. A chrome shown again starts closed.
     private(set) var openDrawer: ReaderDrawer?
     var overviewPresented = false
@@ -1091,7 +1100,7 @@ final class ReaderSession {
         // the way back from it.
         deps.vigil?.touched()
         if regroupBeforeTurn(intent) {
-            setChromeVisible(false)
+            hideChromeForMove()
             end.leave()
             return
         }
@@ -1288,7 +1297,7 @@ final class ReaderSession {
         currentIdx = idx
         if isTurn { deps.vigil?.touched() }
         end.leave()
-        if hidesChrome { setChromeVisible(false) }
+        if hidesChrome { hideChromeForMove() }
         if work.isCrossChapter, chapter != previousChapter,
            let from = work.chapters[safe: previousChapter], let to = work.chapters[safe: chapter] {
             // Who picks a page from a list has seen what lies between.
@@ -1395,6 +1404,52 @@ final class ReaderSession {
     private func setChromeVisible(_ visible: Bool) {
         guard chromeVisible != visible else { return }
         withAnimation(.easeInOut(duration: 0.2)) { chromeVisible = visible }
+    }
+
+    @ObservationIgnored private var barsTask: Task<Void, Never>?
+
+    /// On an iPad the status bar takes height from everything in the window.
+    /// As it goes, the shelf under the book is laid out anew, navigation bar
+    /// and all. Done with the chrome, that came in the second frame of the
+    /// first turn and took most of it, now and then too much (#766). So the
+    /// bars outlive the chrome that a turn or a step takes away, until the
+    /// page has lain still for a moment. Otherwise they go with it, and they
+    /// always come with it. `landed`: it lies still from here.
+    func followBars(landed: Bool = false) {
+        guard !closed, barsVisible != chromeVisible || barsTask != nil else { return }
+        barsTask?.cancel()
+        barsTask = nil
+        guard !chromeVisible, landed || isSettingOut else {
+            barsVisible = chromeVisible
+            return
+        }
+        barsTask = Task { [weak self] in
+            while true {
+                try? await Task.sleep(for: Self.barsDelay)
+                guard !Task.isCancelled, let self else { return }
+                if self.engine?.isSliding == true { continue }
+                self.barsTask = nil
+                withAnimation(.easeInOut(duration: 0.2)) { self.barsVisible = false }
+                return
+            }
+        }
+    }
+
+    @ObservationIgnored private var isSettingOut = false
+
+    /// The chrome goes because the page is about to.
+    func hideChromeForMove() {
+        isSettingOut = true
+        defer { isSettingOut = false }
+        setChromeVisible(false)
+    }
+
+    /// A finger can stay on a long page for as long as it is read: nothing
+    /// waits for it to lie still, not even what a turn has left behind.
+    func hideChromeUnderFinger() {
+        guard chromeVisible || barsVisible else { return }
+        setChromeVisible(false)
+        withAnimation(.easeInOut(duration: 0.2)) { followBars() }
     }
 
     private func announceChapter(_ name: String, past skipped: [String]) {
@@ -1567,6 +1622,7 @@ final class ReaderSession {
         guard !closed else { return }
         landings &+= 1
         isInHand = false
+        followBars(landed: true)
         strips.settle()
         trimStripsLeft()
         followChapter()
@@ -2023,6 +2079,7 @@ final class ReaderSession {
         // The book is on its way back to its place there, or the app is
         // leaving and what is still to be fetched goes by it.
         deps.progress.tellShelf()
+        deps.progress.settle()
         deps.progress.sync?.flush()
     }
 
@@ -2040,6 +2097,7 @@ final class ReaderSession {
         loadGeneration += 1
         bannerTask?.cancel()
         shelfTask?.cancel()
+        barsTask?.cancel()
         news = nil
         noteChanges = nil
         display = nil

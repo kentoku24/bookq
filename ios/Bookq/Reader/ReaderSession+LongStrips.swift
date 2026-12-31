@@ -85,7 +85,7 @@ extension ReaderSession {
         guard intent == .next || intent == .previous,
               work?.longStrips.contains(currentIdx) == true,
               let offset = strips.step(forward: intent == .next) else { return false }
-        if chromeVisible { toggleChrome() }
+        hideChromeForMove()
         offers.readOn()
         engine?.scrollStrip(to: offset, animated: prefs.pageTurnAnimation)
         keepStripDepth()
@@ -123,7 +123,7 @@ extension ReaderSession {
             deps.vigil?.touched()
         }
         // Under the end face it is only gliding out.
-        if hidesChrome, chromeVisible, !endReached { toggleChrome() }
+        if hidesChrome, !endReached { hideChromeUnderFinger() }
         if let depth = strips.depthOnPage, let external = deps.external, external.connected {
             external.follow(stripDepth: depth)
         }
@@ -131,6 +131,7 @@ extension ReaderSession {
 
     /// It lies still again.
     func stripRested() {
+        followBars(landed: true)
         keepStripDepth()
         // UIKit tells of the end of a touch after the step it asked for: the
         // other screen already knows that place, and slides there.
