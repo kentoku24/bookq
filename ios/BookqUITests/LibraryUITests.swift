@@ -673,12 +673,16 @@ final class LibraryUITests: XCTestCase {
 
         app.terminate()
         UITestSupport.launch(app, reset: false)
-        // The app may begin with the book that was being read, on top of
-        // the library.
+        // The app may begin with the book that was being read, which closes
+        // into its folder.
         let begun = app.buttons.matching(NSPredicate(
             format: "identifier IN %@", ["readerClose", "tile:Series"])).firstMatch
         app.assertExists(begun, within: 60, "neither the library nor the reader came up")
-        if app.buttons["readerClose"].waitForExistence(timeout: 5) { closeReader() }
+        if app.buttons["readerClose"].waitForExistence(timeout: 5) {
+            closeReader()
+            app.assertExists(tile("Series/vol1"), within: 30)
+            app.tapNavigationBack()
+        }
         expect("Series", before: "Other")
     }
 }
