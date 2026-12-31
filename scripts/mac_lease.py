@@ -1650,38 +1650,48 @@ def fmt_size(n: int) -> str:
     return f"{n}B"
 
 
-def directory_has_open_files(path_s: str, pids=None) -> bool:
+def directory_has_open_files(path_s: str) -> bool:
     """Conservative open-file check for a DerivedData tree.
 
     Linux exposes fds cheaply through /proc. macOS has no equivalent stable
     API from Python, so use a targeted recursive lsof query rather than a
     machine-wide lsof scan (which can take minutes on a busy desktop).
     Timeout/error is treated as in-use: C11 prioritises never deleting an
-    active artifact over reclaiming it quickly.
+    active artifact over reclaiming it quickly. The kernel state is read at
+    each call, never from an earlier process-table snapshot: a process that
+    started after that snapshot may already hold files in the tree.
     """
     if not path_s or not Path(path_s).exists():
         return False
-    wanted = scan_pid_set(pids)
     proc = Path("/proc")
     if proc.is_dir():
-        if wanted is not None and not wanted:
-            return False
         root = os.path.realpath(path_s)
-        if wanted is None:
-            fd_dirs = [pid_dir / "fd" for pid_dir in proc.iterdir()
-                       if pid_dir.name.isdigit()]
-        else:
-            fd_dirs = [proc / str(pid) / "fd" for pid in sorted(wanted)]
-        for fd_dir in fd_dirs:
-            try:
-                fds = list(fd_dir.iterdir())
-            except Exception:
+        try:
+            pid_dirs = list(proc.iterdir())
+        except OSError:
+            return True
+        for pid_dir in pid_dirs:
+            if not pid_dir.name.isdigit():
                 continue
+            try:
+                # Other users' fds are usually unreadable; treat an
+                # unreadable fd table as busy only for a process we could
+                # plausibly own, so one unrelated system daemon does not
+                # preserve every candidate forever.
+                if pid_dir.stat().st_uid != os.getuid():
+                    continue
+                fds = list((pid_dir / "fd").iterdir())
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return True
             for fd in fds:
                 try:
                     target = os.path.realpath(fd)
-                except Exception:
+                except FileNotFoundError:
                     continue
+                except OSError:
+                    return True
                 if path_is_within(target, root):
                     return True
         return False
@@ -1768,7 +1778,7 @@ def gc_collect(home: Path, root: Path):
                 if dd in cmd or any(path in cmd for path in wts):
                     in_use = True
                     break
-        if reasons and not in_use and directory_has_open_files(dd, scan_pids):
+        if reasons and not in_use and directory_has_open_files(dd):
             in_use = True
         if reasons and (process_scan_failed or cwd_scan_failed):
             # Without argv/cwd visibility GC cannot prove that the output is
@@ -1828,7 +1838,9 @@ def gc_apply_candidates(home: Path, candidates, *, quiet=False):
     but deletion itself is serialized with lease acquisition. A lease cannot
     become active and hand the same DerivedData path to a child while this
     lock is held; candidates are revalidated first because one may have become
-    active while the initial scan was still measuring other directories.
+    active while the initial scan was still measuring other directories. Open
+    files are checked again immediately before deletion because lease-external
+    processes are not serialized by that lock.
     """
     removed = []
     if not candidates:
@@ -1839,6 +1851,11 @@ def gc_apply_candidates(home: Path, candidates, *, quiet=False):
             if item_used_by_active_lease(item, active):
                 if not quiet:
                     print("mac_lease gc: skip-now-in-use "
+                          f"{item['path']}", file=sys.stderr)
+                continue
+            if directory_has_open_files(item["path"]):
+                if not quiet:
+                    print("mac_lease gc: skip-open-file "
                           f"{item['path']}", file=sys.stderr)
                 continue
             if remove_tree(item["path"]):

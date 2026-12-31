@@ -1935,10 +1935,11 @@ def test_gc_keeps_what_is_in_use(lease_env):
     try:
         assert sleeper.stdout is not None
         assert sleeper.stdout.readline().strip() == b"ready"
-        # GC follows the process-table snapshot when inspecting kernel cwd/fd
-        # state. Include the real holder in that fake table without putting
-        # the secret-ish target path in argv: the fd scan must find it.
-        le.ps_out.write_text(f"{sleeper.pid} 1 python holder.py\n")
+        # The process-table snapshot intentionally does not include the
+        # holder. Open-file inspection has to read the kernel state at check
+        # time rather than trusting that snapshot; a process can start after
+        # the snapshot and already hold the candidate open.
+        le.ps_out.write_text("")
         cp = run_lease(le, ["gc", "--apply"])
         assert cp.returncode == 0, cp.stderr + cp.stdout
         assert dd.exists()
@@ -2277,7 +2278,7 @@ def test_gc_revalidates_a_candidate_that_becomes_active_after_collection(
     monkeypatch.setattr(module, "process_table", lambda: [])
     monkeypatch.setattr(module, "process_cwds", lambda pids=None: (set(), False))
     monkeypatch.setattr(
-        module, "directory_has_open_files", lambda path, pids=None: False)
+        module, "directory_has_open_files", lambda path: False)
     wt = le.tmp / "race-wt"
     dd = le.derived / "Bookq-ci-race"
     lease_once_with_derived(le, wt, dd)
@@ -2299,6 +2300,30 @@ def test_gc_revalidates_a_candidate_that_becomes_active_after_collection(
         assert wait_process(active) == 0
     finally:
         cleanup_processes([active])
+
+
+def test_gc_rechecks_open_files_before_deleting(lease_env, monkeypatch):
+    le = lease_env
+    module = load_mac_lease_module()
+    monkeypatch.setattr(module, "process_table", lambda: [])
+    monkeypatch.setattr(module, "process_cwds", lambda pids=None: (set(), False))
+    monkeypatch.setattr(
+        module, "directory_has_open_files", lambda path: False)
+    wt = le.tmp / "open-race-wt"
+    dd = le.derived / "Bookq-ci-open-race"
+    lease_once_with_derived(le, wt, dd)
+    age_record_for(le, dd)
+    candidates, _kept, _unrecorded = module.gc_collect(le.home, le.derived)
+    assert any(item["path"] == str(dd) for item in candidates)
+
+    # A lease-external process can open the tree after collection even when
+    # it never becomes a lease owner. Deletion revalidates that state while
+    # holding the lease lock, immediately before removing the candidate.
+    monkeypatch.setattr(
+        module, "directory_has_open_files", lambda path: True)
+    removed = module.gc_apply_candidates(le.home, candidates, quiet=True)
+    assert removed == []
+    assert dd.exists()
 
 
 def test_low_disk_is_checked_again_after_the_queue_wait(lease_env):
