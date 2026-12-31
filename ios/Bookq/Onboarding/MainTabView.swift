@@ -159,7 +159,8 @@ struct MainTabView: View {
 /// registered a source (iOS 18+); the system falls back to the plain
 /// cover when that source has scrolled away, and iOS 17 always uses it. The zoom transition's own swipe/pinch
 /// dismissal is disabled: it would compete with the pager's pinch-in
-/// overview and with panning a zoomed spread — the reader closes via ✕.
+/// overview and with panning a zoomed spread — the reader closes via ✕ and
+/// its own swipe down (`CloseSwipe`).
 private struct ReaderZoomTransition: ViewModifier {
     let sourceID: String?
     let namespace: Namespace.ID?

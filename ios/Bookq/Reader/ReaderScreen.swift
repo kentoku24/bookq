@@ -120,7 +120,7 @@ struct ReaderSessionView: View {
                     session.viewportChanged(size)
                 }
                 .ignoresSafeArea()
-            ReaderEndLayer(session: session)
+            ReaderEndLayer(session: session, onClose: close)
             ReaderChrome(session: session, onClose: close)
                 .onPreferenceChange(ReaderPanelTop.self) { [$panelTop] in $panelTop.wrappedValue = $0 }
             ReaderOfferLayer(session: session)
