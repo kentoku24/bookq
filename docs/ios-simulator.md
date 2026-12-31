@@ -5,19 +5,19 @@
 
 ## 前提
 
-- bookq は PWA。`simctl install` は不要。Safari で `xcrun simctl openurl booted <dev-url>` で開く。
+- bookq は PWA。`simctl install` は不要。Safari で開く操作は `./scripts/open-simulator.sh <dev-url>` が lease 経由で行う。
 - Simulator は host ネットワークを共有。host が Tailnet 参加済みなら `https://dev-*.ts.net` に到達できる。
-- booted Simulator は ~160 の背景デーモンで GB 級メモリを消費する。`brew install mobai-app/tap/simslim` を入れておくと `open-simulator.sh` が open 時に自動 slim 化（実測 ~4x 削減、`web` カテゴリは Safari 検証用に残す。`SIMSLIM=0` で無効化）。使い終わったら `./scripts/sim-teardown.sh` で解放 + CPU 残留監査まで行う（`xcrun simctl shutdown all` だけでは診断プロセスや Clone デバイスが残り得る）。
+- booted Simulator は ~160 の背景デーモンで GB 級メモリを消費する。`brew install mobai-app/tap/simslim` を入れておくと `open-simulator.sh` が open 時に自動 slim 化（実測 ~4x 削減、`web` カテゴリは Safari 検証用に残す。`SIMSLIM=0` で無効化）。使い終わったら `./scripts/sim-teardown.sh` で解放 + CPU 残留監査まで行う（shutdown だけでは診断プロセスや Clone デバイスが残り得る）。
 
 ## 起動から確認まで
 
 ```bash
-# 1. シミュレータを起動
-xcrun simctl boot "iPhone 13" 2>/dev/null; open -a Simulator
+# 1. Simulator.app を開く（端末の boot は step 3 の helper が lease 経由で行う）
+open -a Simulator
 # 2. dev 環境を立てる（fixture 推奨）
 ./dev.sh up demo --fixture
 # 3. Safari で開く
-xcrun simctl openurl booted "https://dev-demo.<your-tailnet>.ts.net"
+./scripts/open-simulator.sh "https://dev-demo.<your-tailnet>.ts.net"
 # 4. スクショ
 xcrun simctl io booted screenshot /tmp/sim.png
 ```
@@ -54,7 +54,7 @@ URL は `?perf=1#` の形 (`#` の前) — ビューア内蔵 HUD がタップ�
 
 GHA の macOS ランナーは tailnet に参加していないため dev-XX に到達できない。手元で次を実行する。
 
-    xcrun simctl boot "iPhone 15"
+    python3 scripts/mac_lease.py run --device "iPhone 15" -- xcrun simctl boot "iPhone 15"
     BOOKQ_TEST_MODE=true BROWSER=webkit uv run --with pytest --with playwright --with-requirements requirements-dev.txt pytest -k "not offline" -q
 
 No TS_AUTHKEY auto — GHA runners not tailnet-authenticated without TS_AUTHKEY, so macos must be manual.

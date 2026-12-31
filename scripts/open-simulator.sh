@@ -12,6 +12,8 @@ set -euo pipefail
 
 DEVICE=${SIMULATOR_DEVICE:-"iPhone 13"}
 [ -z "$DEVICE" ] && DEVICE="iPhone 13"
+SCRIPT_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(dirname "$SCRIPT_PATH")"
 
 usage() {
   echo "Usage: $0 <dev-url> | $0 {check|list|screenshot [path] [--udid <u>]|shutdown [--udid <u>]|verify|open <url> [--udid <u>]|tap <x> <y> [--udid <u>]|swipe <x1> <y1> <x2> <y2> [--duration <s>] [--udid <u>]}" >&2
@@ -123,11 +125,45 @@ cmd_screenshot() {
   echo "Screenshot saved to $dest (device: $udid)"
 }
 
+device_state() {
+  xcrun simctl list devices -j 2>/dev/null | python3 -c '
+import sys, json
+target = sys.argv[1].lower()
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+for devs in data.get("devices", {}).values():
+    for dev in devs:
+        if dev.get("udid", "").lower() == target:
+            print(dev.get("state", ""))
+            break
+' "$1" 2>/dev/null || true
+}
+
+shutdown_one() {
+  local target="$1"
+  if xcrun simctl shutdown "$target"; then
+    echo "Simulator shutdown ($target)"
+    return 0
+  fi
+  # Another lease owner can finish its cleanup while this batch was waiting.
+  # That is the desired end state, not a failure, and it must not prevent the
+  # remaining explicitly leased devices from being shut down.
+  if [ "$(device_state "$target")" = "Shutdown" ]; then
+    echo "Simulator already shutdown ($target)"
+    return 0
+  fi
+  echo "Error: could not shutdown simulator ($target)" >&2
+  return 1
+}
+
 cmd_shutdown() {
   if ! command -v xcrun >/dev/null 2>&1; then
     linux_skip
   fi
   local udid="booted"
+  local udids=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --udid)
@@ -135,14 +171,32 @@ cmd_shutdown() {
           echo "Error: --udid requires a value" >&2; exit 1
         fi
         udid="$2"; shift 2 ;;
+      --udids)
+        if [ $# -lt 2 ] || [[ "$2" == --* ]]; then
+          echo "Error: --udids requires a comma-separated value" >&2; exit 1
+        fi
+        udids="$2"; shift 2 ;;
       --help|-h|help)
         echo "Usage: $0 shutdown [--udid <udid>]" >&2; exit 0 ;;
       *)
         echo "Error: unknown shutdown option: $1" >&2; exit 1 ;;
     esac
   done
-  xcrun simctl shutdown "$udid"
-  echo "Simulator shutdown ($udid)"
+  if [ -n "$udids" ]; then
+    if [ "$udid" != "booted" ]; then
+      echo "Error: --udid and --udids are mutually exclusive" >&2; exit 1
+    fi
+    local -a targets=()
+    local IFS=','
+    read -r -a targets <<< "$udids"
+    local shutdown_failed=0
+    for target in "${targets[@]}"; do
+      [ -n "$target" ] || continue
+      shutdown_one "$target" || shutdown_failed=1
+    done
+    return "$shutdown_failed"
+  fi
+  shutdown_one "$udid"
 }
 
 cmd_tap() {
@@ -385,7 +439,7 @@ cmd_verify() {
   echo "== screenshot ==" >&2
   mkdir -p .omo/evidence 2>/dev/null || true
   local dest=".omo/evidence/sim-verify.png"
-  if xcrun simctl io booted screenshot "$dest" 2>/dev/null; then
+  if xcrun simctl io "$DEVICE" screenshot "$dest" 2>/dev/null; then
     echo "Screenshot saved to $dest" >&2
   else
     echo "Warning: screenshot failed (Simulator may not be fully ready)" >&2
@@ -393,11 +447,118 @@ cmd_verify() {
   echo "✅ Simulator ready"
 }
 
+# ---- mac lease entry (#797) ---------------------------------------------
+# Device-opening/input/shutdown paths share one simulator pool with the UI
+# tests and reader-sync verification. Re-enter this script through the
+# user-wide lease before any mutation. Read-only check/list/screenshot are
+# deliberately not leased.
+extract_udid_arg() {
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "--udid" ] && [ $# -ge 2 ]; then
+      printf '%s\n' "$2"
+      return 0
+    fi
+    shift
+  done
+  return 1
+}
+
+booted_udids() {
+  command -v xcrun >/dev/null 2>&1 || return 0
+  xcrun simctl list devices booted -j 2>/dev/null | python3 -c '
+import sys, json
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+for runtimes in d.get("devices", {}).values():
+    for dev in runtimes:
+        if dev.get("state") == "Booted":
+            print(dev.get("udid", ""))
+' 2>/dev/null || true
+}
+
+first_booted_udid() {
+  booted_udids | sed -n '1p'
+}
+
+mac_lease_reexec() {
+  # Only the immediate child that mac_lease just validated may continue. An
+  # inherited BOOKQ_MAC_LEASE_ID by itself is not sufficient: a nested tap or
+  # measurement must still prove that its target belongs to the outer lease.
+  if [ -n "${BOOKQ_MAC_LEASE_ID:-}" ] && \
+     [ "${BOOKQ_MAC_LEASE_CHILD_PID:-}" = "$PPID" ]; then
+    return 0
+  fi
+  command -v python3 >/dev/null 2>&1 || return 0
+  command -v xcrun >/dev/null 2>&1 || return 0
+  local -a pinned=("$@")
+  local -a lease_args=()
+  local target=""
+  local booted_list=""
+
+  case "${1:-}" in
+    verify|http://*|https://*)
+      lease_args+=(--device "$DEVICE")
+      ;;
+    open)
+      shift
+      target="$(extract_udid_arg "$@" || true)"
+      if [ -z "$target" ]; then
+        target="$(first_booted_udid)"
+        [ -n "$target" ] && pinned+=(--udid "$target")
+      fi
+      [ -n "$target" ] && lease_args+=(--device "$target")
+      ;;
+    tap|swipe)
+      target="$(extract_udid_arg "$@" || true)"
+      if [ -z "$target" ]; then
+        target="$(first_booted_udid)"
+        [ -n "$target" ] && pinned+=(--udid "$target")
+      fi
+      [ -n "$target" ] && lease_args+=(--device "$target")
+      ;;
+    shutdown)
+      shift
+      target="$(extract_udid_arg "$@" || true)"
+      if [ -n "$target" ]; then
+        lease_args+=(--device "$target")
+      else
+        # `shutdown booted` means a set, not whichever devices happen to be
+        # booted after the lease wait. Snapshot the set, hold every member,
+        # and pass it back as explicit UDIDs so a newly booted device is not
+        # shut down without being leased.
+        booted_list="$(booted_udids | paste -sd, -)"
+        if [ -n "$booted_list" ]; then
+          while IFS= read -r udid; do
+            [ -n "$udid" ] && lease_args+=(--device "$udid")
+          done < <(booted_udids)
+          pinned+=(--udids "$booted_list")
+        else
+          # Do not fall through to `shutdown booted`: a device that boots after
+          # this empty snapshot would otherwise be shut down without a lease.
+          echo "No booted simulators to shut down"
+          exit 0
+        fi
+      fi
+      ;;
+  esac
+
+  if [ "${#lease_args[@]}" -gt 0 ]; then
+    exec python3 "$SCRIPT_DIR/mac_lease.py" run \
+      "${lease_args[@]}" \
+      --label open-simulator \
+      -- "$SCRIPT_PATH" "${pinned[@]}"
+  fi
+}
+
 # ---- dispatch ----
 if [ $# -eq 0 ]; then
   usage
   exit 1
 fi
+
+mac_lease_reexec "$@"
 
 case "$1" in
   check)

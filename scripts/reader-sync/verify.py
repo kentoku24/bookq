@@ -229,6 +229,69 @@ def main(argv=None) -> int:
               file=sys.stderr)
         return EXIT_UNSUPPORTED
 
+    # #797: the two simulator UDIDs are machine-wide scarce resources.
+    # Enter the user-wide lease before any URL/device preparation. Invalid
+    # UDIDs are deliberately left unleashed: they can never name a simulator,
+    # and SimulatorDriver's existing validation remains responsible for the
+    # env-unavailable error (this also keeps unit tests with synthetic UDIDs
+    # out of the machine-wide queue).
+    if args.driver == "simulator":
+        def valid_udid(udid: str) -> bool:
+            return bool(udid) and len(udid) == 36 and all(
+                c in "0123456789abcdefABCDEF-" for c in udid)
+
+        def lease_covers(udid: str) -> bool:
+            # Environment lists are copyable/editable by the command tree.
+            # Once the pid token proves this is the immediate validated child,
+            # use the active lease record as the authoritative coverage set.
+            lease_id = os.environ.get("BOOKQ_MAC_LEASE_ID")
+            home = os.environ.get("BOOKQ_MAC_LEASE_HOME")
+            if not lease_id or not home:
+                return False
+            try:
+                meta = json.loads(
+                    (Path(home) / "active" / (lease_id + ".json")).read_text())
+            except (OSError, json.JSONDecodeError):
+                return False
+            leased = {str(x).upper() for x in meta.get("device_udids", [])}
+            for key in meta.get("device_keys", []):
+                key = str(key)
+                if key.startswith("udid:"):
+                    leased.add(key.split(":", 1)[1].upper())
+            return udid.upper() in leased
+
+        def immediate_lease_child() -> bool:
+            return os.environ.get("BOOKQ_MAC_LEASE_CHILD_PID") == str(os.getppid())
+
+        # Reexec only for the real CLI process (argv is None). Tests and
+        # embedding code call main(argv) in-process; replacing that process
+        # image would make the runner itself vanish. An inherited lease id is
+        # not enough: the pid token must name this process's parent, proving
+        # that mac_lease has just validated this exact nested invocation.
+        if (argv is None
+                and valid_udid(args.leader_udid) and valid_udid(args.follower_udid)
+                and not (immediate_lease_child()
+                         and lease_covers(args.leader_udid)
+                         and lease_covers(args.follower_udid))):
+            repo = Path(__file__).resolve().parents[2]
+            original = list(sys.argv[1:] if argv is None else argv)
+            cmd = [
+                sys.executable, str(repo / "scripts" / "mac_lease.py"), "run",
+                "--device", args.leader_udid,
+                "--device", args.follower_udid,
+                "--label", "reader-sync-verify",
+                "--", sys.executable, str(Path(__file__).resolve()),
+                *original,
+            ]
+            print("[verify] entering mac_lease for "
+                  f"{args.leader_udid},{args.follower_udid}", file=sys.stderr)
+            # verify.py's 1 means verification failure. A lease refusal is
+            # environment/unusable, so ask mac_lease to use verify's 2 instead.
+            os.environ["BOOKQ_MAC_LEASE_REFUSED_EXIT"] = "2"
+            # exec before any evidence/driver state exists: the pre-lease
+            # process must not write a second partial evidence bundle.
+            os.execv(sys.executable, cmd)
+
     base_url = args.url
     if args.dev_env:
         try:

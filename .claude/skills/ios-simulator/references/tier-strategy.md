@@ -5,7 +5,7 @@
 | Tier | 対象 | 実行環境 | コマンド | 用途 |
 |---|---|---|---|---|
 | Tier1 | Playwright WebKit エミュレーション | ubuntu CI 自動 | `BROWSER=webkit uv run --with pytest --with playwright --with-requirements requirements-dev.txt pytest tests/ -q -k ios`（`tests/test_ios.py` は companion branch `ai/ios-browse-swipe-flicker` で提供、未配置時は `-k ios` で代替） | **一般的なブラウザ互換** は CI で自動（PR毎） |
-| Tier2 | Simulator 本物 Safari (`simctl openurl`) | macOS ローカル手動 | `bash scripts/open-simulator.sh https://dev-demo.<your-tailnet>.ts.net` + `xcrun simctl io booted screenshot` | **Safari/iOS 固有** はローカル mac で解消 — SW / 容量バー 0/0 / 回転・spread / PWA offline（7日 touch は存在確認のみ） |
+| Tier2 | Simulator 本物 Safari | macOS ローカル手動 | `bash scripts/open-simulator.sh https://dev-demo.<your-tailnet>.ts.net` + `xcrun simctl io booted screenshot` | **Safari/iOS 固有** はローカル mac で解消 — SW / 容量バー 0/0 / 回転・spread / PWA offline（7日 touch は存在確認のみ） |
 | Tier3 | Appium+WebDriverAgent | 将来 | `appium` + `xcuitest` driver + 署名 | 完全自動化が必要な時のみ（手順のみ） |
 
 GHA では `ubuntu-latest` は従来どおり `pytest tests/ -q` のみ自動実行。Simulator を使う `xcrun simctl` は将来 `macos-14` の `workflow_dispatch` 手動予定（現状未配線 — ローカル mac で `scripts/open-simulator.sh verify` を実行）。

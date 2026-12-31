@@ -21,6 +21,7 @@
 #        IOS_SIM_ERASE=1 (force `simctl erase` instead of app uninstall)
 set -u
 set -o pipefail
+SCRIPT_PATH="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 cd "$(dirname "$0")/../.."
 
 SERVER_URL="${1:-http://127.0.0.1:8080}"
@@ -30,6 +31,7 @@ SCHEME="Bookq"
 # CI は DERIVED_DATA_PATH を明示するので従来どおり。
 WT_TAG=$(printf '%s' "$(git rev-parse --show-toplevel 2>/dev/null || pwd)" | shasum -a 256 | cut -c1-8)
 DD="${DERIVED_DATA_PATH:-$HOME/Library/Developer/Xcode/DerivedData/Bookq-ci-$WT_TAG}"
+DEVICE_NAME="${IOS_DEVICE_NAME:-bookq-ci-tests}"
 
 # 内蔵ディスクの事前チェック (CI には helper が無いので no-op)。
 if [[ -x "$HOME/.local/bin/disk-guard" ]]; then
@@ -89,21 +91,86 @@ done
 DEVICE_NAME="${IOS_DEVICE_NAME:-bookq-ci-tests}"
 echo "== prepare simulator '$DEVICE_NAME' (app containers cleaned each run)"
 
-# Locate our device by name across all runtimes.
-UDID=""
-DEVNAME="$DEVICE_NAME"
-UDID="$(xcrun simctl list devices -j | python3 - "$DEVICE_NAME" <<'PY'
+# Locate our device by name or UDID across all runtimes. The error path
+# below tells the caller either spelling is accepted, so both must work;
+# keep the resolved display name separate from the input variable.
+find_device_info() {
+  python3 - "$DEVICE_NAME" <<'PY'
 import json, subprocess, sys
-name = sys.argv[1]
+query = sys.argv[1]
 devs = json.loads(subprocess.check_output(
     ["xcrun", "simctl", "list", "devices", "-j"]))["devices"]
 for ds in devs.values():
     for d in ds:
-        if d["name"] == name:
-            print(d["udid"])
+        if d["name"] == query or d.get("udid", "").lower() == query.lower():
+            print(d["udid"] + "\t" + d["name"])
             sys.exit(0)
 PY
-)"
+}
+use_device_info() {
+  local info="$1"
+  UDID=""
+  if [ -n "$info" ]; then
+    UDID="${info%%$'\t'*}"
+    DEVNAME="${info#*$'\t'}"
+  fi
+}
+UDID=""
+DEVNAME="$DEVICE_NAME"
+use_device_info "$(find_device_info)"
+
+if [ -z "$UDID" ] && [ "${GITHUB_ACTIONS:-}" != "true" ]; then
+  # #797 C13: local leased runs never create a simulator, not even the
+  # script-owned default. Creation remains below exclusively for GitHub
+  # Actions runners, which are job-isolated and start from a clean image.
+  python3 - "$DEVICE_NAME" <<'PY' >&2
+import json, subprocess, sys
+name = sys.argv[1]
+try:
+    devs = json.loads(subprocess.check_output(
+        ["xcrun", "simctl", "list", "devices", "-j"]))["devices"]
+    names = sorted({d.get("name", "") for ds in devs.values() for d in ds
+                    if d.get("name")})
+except Exception:
+    names = []
+print(f"ERROR: simulator {name!r} does not exist; not creating it")
+print("available simulators: " + (", ".join(names) if names else "(none)"))
+print("prepare one outside the lease with xcrun simctl create <name> "
+      "<device-type> <runtime>, then pass the name or UDID explicitly")
+PY
+  exit 1
+fi
+
+if [ -z "$UDID" ]; then
+  # GitHub Actions runners are job-isolated and disposable: first-time
+  # provisioning is allowed there even though local leased runs never create
+  # devices. Serialize same-name creation so two jobs/steps cannot race here.
+  PROVISION_DIR="$HOME/Library/Caches/bookq-ios-ui-test"
+  PROVISION_KEY="$(printf '%s' "$DEVICE_NAME" | shasum -a 256 | cut -c1-16)"
+  PROVISION_LOCK="$PROVISION_DIR/provision-$PROVISION_KEY.lock"
+  mkdir -p "$PROVISION_DIR" || {
+    echo "ERROR: cannot create simulator provisioning state dir: $PROVISION_DIR"
+    exit 1
+  }
+  if ! command -v shlock >/dev/null 2>&1; then
+    echo "ERROR: shlock is required to coordinate simulator provisioning"
+    exit 1
+  fi
+  provision_attempts=0
+  while ! shlock -f "$PROVISION_LOCK" -p $$ 2>/dev/null; do
+    provision_attempts=$((provision_attempts + 1))
+    if [ "$provision_attempts" -ge 120 ]; then
+      echo "ERROR: timed out acquiring simulator provisioning lock: $PROVISION_LOCK"
+      exit 1
+    fi
+    sleep 1
+  done
+  # Another worktree may have created it while we waited for the lock.
+  use_device_info "$(find_device_info)"
+  if [ -n "$UDID" ]; then
+    rm -f "$PROVISION_LOCK"
+  fi
+fi
 
 if [ -z "$UDID" ]; then
   # Create on the newest iOS runtime with the first available modern
@@ -146,9 +213,33 @@ udid = subprocess.check_output(
     text=True).strip()
 print(udid, pick["name"])
 PY
-)" || { echo "ERROR: could not create simulator"; exit 1; }
+)" || {
+    rm -f "$PROVISION_LOCK"
+    echo "ERROR: could not create simulator"
+    exit 1
+  }
   read -r UDID DEVNAME <<<"$SIMINFO"
   DEVNAME="$DEVICE_NAME ($DEVNAME)"
+  rm -f "$PROVISION_LOCK"
+fi
+if [ -n "${PROVISION_LOCK:-}" ]; then
+  rm -f "$PROVISION_LOCK"
+fi
+
+# #797: enter the user-wide lease after the one-time provisioning decision,
+# but before boot/erase/build/test. In GitHub Actions mac_lease.py is a
+# pass-through; locally it prevents simulator creation/parallel clones via
+# its shims for everything inside the leased execution. The pid token is
+# matched against PPID so a merely inherited lease env cannot bypass nested
+# device/measurement validation: only the immediate child mac_lease just
+# validated may continue without re-entering.
+if [ -z "${BOOKQ_MAC_LEASE_ID:-}" ] || \
+   [ "${BOOKQ_MAC_LEASE_CHILD_PID:-}" != "$PPID" ]; then
+  exec python3 scripts/mac_lease.py run \
+    --device "$UDID" \
+    --derived-data "$DD" \
+    --label ios-ui-test \
+    -- "$SCRIPT_PATH" "$@"
 fi
 
 # XCUITest `typeText` can only target a field whose keyboard focus is
@@ -276,6 +367,22 @@ BSPID=$!
 echo "simulator: $DEVNAME ($UDID)"
 DEST="platform=iOS Simulator,id=$UDID"
 
+# Another leased run can be alive without an xcodebuild process at this exact
+# instant (for example a turn measurement). Treat an unreadable registry as
+# contention too: cleanup must never interrupt a run it failed to see.
+mac_lease_has_other_active() {
+  python3 scripts/mac_lease.py status --json 2>/dev/null | python3 -c '
+import json, os, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+own = os.environ.get("BOOKQ_MAC_LEASE_ID", "")
+active = data.get("active") or []
+sys.exit(0 if any(entry.get("lease_id") != own for entry in active) else 1)
+'
+}
+
 # Leave no running simulator behind (AGENTS.md iOS Simulator rule).
 # Scoped part always runs: shutdown our device + clones (delete fails
 # on a Booted clone), prune our XCTestDevices data — never another
@@ -312,7 +419,12 @@ for devs in json.load(sys.stdin).get("devices", {}).values():
     rc=1
   fi
   if [ -z "${CI:-}" ] && [ -x scripts/sim-teardown.sh ]; then
-    if pgrep -f "xcodebuild|idb_companion|simctl diagnose" >/dev/null 2>&1; then
+    lease_contention=0
+    if mac_lease_has_other_active; then
+      lease_contention=1
+    fi
+    if [ "$lease_contention" -eq 1 ] || \
+       pgrep -f "xcodebuild|idb_companion|simctl diagnose" >/dev/null 2>&1; then
       scripts/sim-teardown.sh --udid "$UDID" --audit-only \
         || echo "WARN: sim teardown audit flagged leftovers (並走検証の所有の可能性あり)"
     else

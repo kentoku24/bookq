@@ -29,9 +29,9 @@ Discussion #736 では複数のエージェントがこのクライアントを�
 
 ```
 open ios/Bookq.xcodeproj        # Xcode 27+
-xcodebuild -project ios/Bookq.xcodeproj -scheme Bookq \
+python3 scripts/mac_lease.py run --device "iPhone 13" -- xcodebuild -project ios/Bookq.xcodeproj -scheme Bookq \
   -destination 'platform=iOS Simulator,name=iPhone 13' build
-xcodebuild -project ios/Bookq.xcodeproj -scheme Bookq \
+python3 scripts/mac_lease.py run --device "iPhone 13" -- xcodebuild -project ios/Bookq.xcodeproj -scheme Bookq \
   -destination 'platform=iOS Simulator,name=iPhone 13' test
 ```
 
@@ -127,7 +127,7 @@ BOOKQ_TEST_MODE=true LIBRARY_DIR=/path/to/images BOOKQ_BIND=127.0.0.1:8080 \
 （NSArgumentDomain → @AppStorage）:
 
 ```bash
-xcrun simctl launch <udid> dev.bookq.reader -serverURL http://127.0.0.1:8080
+python3 scripts/mac_lease.py run --device <udid> -- xcrun simctl launch <udid> dev.bookq.reader -serverURL http://127.0.0.1:8080
 ```
 
 実機からの接続には Tailscale アプリが必要（サーバーは tailnet 限定）。
@@ -1182,7 +1182,7 @@ ai/ios-reading-ux-rewrite 9e322b88 の `PerfMonitor` / `PerfHUD`（実行時に�
 - 起動引数 `-perfMonitor`（`-perfMonitor NO` なら無効）か、環境変数
   `BOOKQ_PERF_MONITOR=1`。プロセスにつき 1 回だけ読む（`PerfSwitch`）。
   ```bash
-  xcrun simctl launch <udid> dev.bookq.reader -serverURL http://127.0.0.1:8080 -perfMonitor
+  python3 scripts/mac_lease.py run --device <udid> -- xcrun simctl launch <udid> dev.bookq.reader -serverURL http://127.0.0.1:8080 -perfMonitor
   ```
   実機は Xcode のスキームの Arguments に `-perfMonitor` を足す。
 - 付けない通常の起動では `PerfMonitor.shared` が nil で、各フックは
@@ -1282,7 +1282,7 @@ ai/ios-reading-ux-rewrite 9e322b88 の `PerfMonitor` / `PerfHUD`（実行時に�
   TEST_RUNNER_BOOKQ_UI_TEST_SERVER_URL=http://127.0.0.1:8112 \
   TEST_RUNNER_BOOKQ_PERF_DRILL='長編' TEST_RUNNER_BOOKQ_PERF_WORK='長編/第1巻' \
   TEST_RUNNER_BOOKQ_PERF_TURNS=20 TEST_RUNNER_BOOKQ_PERF_SWIPES=10 \
-    xcodebuild test -project ios/Bookq.xcodeproj -scheme Bookq \
+    python3 scripts/mac_lease.py run --device "iPhone 17" -- xcodebuild test -project ios/Bookq.xcodeproj -scheme Bookq \
       -destination 'platform=iOS Simulator,name=iPhone 17' \
       -only-testing:BookqUITests/PerfUITests
   ```
@@ -1882,8 +1882,7 @@ cold のめくりを測るには先読みより速くめくる必要があり、
   テストのあと、同じ DerivedData に Release のシミュレータ向けビルドを作り、
   `scripts/ios-release-hooks-check.sh` でテスト用の入口（`-testToken`・
   `-uitestReset`・`testSeed`）が Release に無く、Debug に有ることを確かめる
-  （「認証」の節）。ローカルでも同じ `xcodebuild build -configuration Release
-  -sdk iphonesimulator … CODE_SIGNING_ALLOWED=NO` とスクリプトで再現できる。
+  （「認証」の節）。ローカルでも同じ Release ビルドを lease 経由の `xcodebuild` とスクリプトで再現できる。
   **SDK ゲート**: アプリは iOS 27 SDK のシンボル
   （`ExternalNonInteractiveAccessory` / `sceneAccessory`、
   `ios/Bookq/External/`）を使うため、runner の iPhoneOS SDK が 27 未満

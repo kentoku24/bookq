@@ -20,6 +20,7 @@ dev_fixture/
 .pytest_cache/
 .ruff_cache/
 .codegraph/
+/docs/local/
 .env.local
 .env.backup
 *.pem

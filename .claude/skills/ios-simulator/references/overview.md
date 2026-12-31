@@ -1,6 +1,6 @@
 # iOS Simulator — Overview
 
-bookq は PWA。`simctl install` は不要。Safari で dev URL を `xcrun simctl openurl booted <dev-url>` で開く。
+bookq は PWA。`simctl install` は不要。Safari で dev URL を開く操作は `./scripts/open-simulator.sh <dev-url>` が lease 経由で行う。
 
 Simulator は host network share。host が Tailnet に参加していれば `https://dev-*.ts.net` にそのまま到達できる。ホストポートは公開しない。唯一の到達経路は `tailscale serve` (HTTPS :443 → viewer:8080)。
 
