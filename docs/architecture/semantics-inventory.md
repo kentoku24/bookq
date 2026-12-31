@@ -84,7 +84,7 @@ ADR 0002（サーバ解決）の進捗と、ADR 0003（クロスランタイム�
 | 差異 | 記録場所 | 扱い |
 |---|---|---|
 | iOS は章跨ぎ操作を許可、web/Android は章内 clamp | `docs/ios-app.md` + 実装コメント | 入力（`ChapterPolicy.crossChapterTurns` 相当）として表現。章構成自体は 0002 でサーバ解決 |
-| sibling autoload の深さゲート | web `SIBLING_AUTOLOAD_MIN_DEPTH = 2`、iOS は #274 で一致済み | 差異は解消済み。`core/reader/ReaderWork.kt` 冒頭の「iOS drops that gate」は古い記述 |
+| sibling autoload の深さゲート | web `SIBLING_AUTOLOAD_MIN_DEPTH = 2`。iOS の単独読書は `BookqCore/ReadingOrder`（`docs/ios-app.md`「つなげて読む巻」） | iOS の単独読書だけ、深さを問わず同じ階層の巻をつなぐ（最上位の作品どうしは除く）。ペア読書の manifest（`catalog.rs::sibling_leaf_folders`）と、iOS が起動時に開く本の判定（`BookqCore/ResumeOpenTarget`）は深さ 2 以上のまま |
 | Android の `beyondViewportPageCount` | `docs/android-app.md` | platform-local（UI） |
 
 ## 6. 進捗
