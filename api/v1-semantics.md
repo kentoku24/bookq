@@ -34,6 +34,10 @@
   両方を指定するのが安全である。report されなかった変更は起動時検証または
   explicit refresh まで残る。初回 index 構築中に scoped refresh を受けた場合は
   **409** を返す。caller は構築完了後に再試行する (server は待機しない)。
+- **途中で切れた refresh**: `POST /api/v1/index/refresh` は、応答を待つ caller が切れても
+  (アプリやプロキシの時間切れ) 最後まで行い、変化があれば generation を進める。結果は
+  `since=` で分かる。まだ始まっていない全体再構築があれば、後から頼んだ caller も
+  それに相乗りして同じ応答を受け取る。始まった後に頼んだ分は、別にもう 1 回行う。
 - **`since=<gen>`**: `since == 現在の generation` → **304**。古い世代 →
   **200 + 現在のフルツリー** (`{kind:"tree", nodes, generation}` — 差分ではない)。
   この応答には ETag を付けない。

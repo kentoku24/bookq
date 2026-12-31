@@ -21,7 +21,7 @@ use serde::Serialize;
 #[cfg(test)]
 use serde_json::Value;
 use sha1::{Digest, Sha1};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{watch, Mutex, Notify};
 
 use crate::tree;
 use bookq_core::{ComicRec, FsDir};
@@ -49,7 +49,13 @@ pub struct IndexState {
     /// A schedule request that arrived mid-refresh — the running task
     /// re-scans once more instead of dropping the mutation for a TTL.
     refresh_pending: AtomicBool,
+    /// The full rebuild that was asked for and has not begun: who asks
+    /// meanwhile gets its answer too.
+    next_rebuild: Mutex<Option<watch::Receiver<RebuildAnswer>>>,
 }
+
+/// `None` until the rebuild is over, then what came of it.
+type RebuildAnswer = Option<Option<RebuildResult>>;
 
 pub struct CacheData {
     /// Physical classified directory skeleton behind `tree`. Kept so a
@@ -131,6 +137,7 @@ impl IndexState {
             updating: Mutex::new(()),
             refreshing: Mutex::new(false),
             refresh_pending: AtomicBool::new(false),
+            next_rebuild: Mutex::new(None),
         }
     }
 
@@ -398,6 +405,7 @@ fn snapshot_parse(bytes: &[u8]) -> Option<CacheData> {
 /// same rule as the background path — verified signature change bumps
 /// `prev+1`, otherwise `prev` — so `since=` tokens stay honest about a
 /// tree that actually changed.
+#[derive(Clone)]
 pub struct RebuildResult {
     pub folders: usize,
     pub generation: i64,
@@ -433,9 +441,31 @@ async fn force_rebuild_inner(st: &Arc<IndexState>, library: &Path) -> Option<Reb
     Some(result)
 }
 
+/// The rebuild goes on when the caller hangs up: a big library takes longer
+/// than the app or a proxy waits, and what was read would be thrown away, each
+/// time anew. As nobody takes a rebuild back then, those that wait for their
+/// turn are one. A rebuild that has begun may have passed by what the caller
+/// changed just now, so it is not joined.
 pub async fn force_rebuild_detailed(st: &Arc<IndexState>, library: &Path) -> Option<RebuildResult> {
-    let _write = st.updating.lock().await;
-    force_rebuild_inner(st, library).await
+    let mut answer = {
+        let mut next = st.next_rebuild.lock().await;
+        match &*next {
+            Some(waiting) => waiting.clone(),
+            None => {
+                let (tell, answer) = watch::channel(None);
+                *next = Some(answer.clone());
+                let (st, library) = (st.clone(), library.to_path_buf());
+                tokio::spawn(async move {
+                    let _write = st.updating.lock().await;
+                    *st.next_rebuild.lock().await = None;
+                    let _ = tell.send(Some(force_rebuild_inner(&st, &library).await));
+                });
+                answer
+            }
+        }
+    };
+    let result = answer.wait_for(Option::is_some).await.ok()?;
+    result.clone().flatten()
 }
 
 pub struct ScopedRefresh {
@@ -450,7 +480,20 @@ pub struct ScopedRefresh {
 /// memoized archive listings/metadata parses absorb unchanged works. If the
 /// path cannot be patched consistently (or no cache exists yet), fall back
 /// to the existing full rebuild so correctness never depends on path hints.
+/// Like that one, it is finished when the caller hangs up.
 pub async fn refresh_path(
+    st: &Arc<IndexState>,
+    library: &Path,
+    rel: &str,
+) -> Option<ScopedRefresh> {
+    let (st, library, rel) = (st.clone(), library.to_path_buf(), rel.to_string());
+    tokio::spawn(async move { refresh_path_inner(&st, &library, &rel).await })
+        .await
+        .ok()
+        .flatten()
+}
+
+async fn refresh_path_inner(
     st: &Arc<IndexState>,
     library: &Path,
     rel: &str,
@@ -1414,6 +1457,98 @@ mod tests {
         assert!(!noop.changed);
         assert_eq!(noop.generation, full.generation);
 
+        let _ = std::fs::remove_dir_all(&library);
+    }
+
+    /// A library of one work, its index, and a second work the index lacks.
+    async fn library_with_news(tag: &str) -> (PathBuf, Arc<IndexState>) {
+        let library = tmp_library(tag);
+        std::fs::create_dir(library.join("old")).unwrap();
+        std::fs::write(library.join("old/p1.png"), b"x").unwrap();
+        let st = Arc::new(IndexState::new());
+        *st.cache.lock().await = Some(Arc::new(build_cache(&library, None).unwrap()));
+        std::fs::create_dir(library.join("new")).unwrap();
+        std::fs::write(library.join("new/p1.png"), b"x").unwrap();
+        (library, st)
+    }
+
+    async fn ask_and_hang_up(asked: impl std::future::Future) {
+        let mut asked = std::pin::pin!(asked);
+        std::future::poll_fn(|cx| {
+            assert!(asked.as_mut().poll(cx).is_pending(), "answered at once");
+            std::task::Poll::Ready(())
+        })
+        .await;
+    }
+
+    /// Whether the index comes to hold both works within a few seconds.
+    async fn news_arrives(st: &IndexState) -> bool {
+        for _ in 0..500 {
+            if st.current().await.unwrap().tree.len() == 2 {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    /// The app gives up after a minute, and a big library takes longer: the
+    /// handler is dropped, and what was read until then must not be lost.
+    #[tokio::test]
+    async fn a_full_rebuild_is_finished_after_the_caller_hung_up() {
+        let (library, st) = library_with_news("hung-up-full").await;
+        ask_and_hang_up(force_rebuild_detailed(&st, &library)).await;
+        assert!(news_arrives(&st).await);
+        let _ = std::fs::remove_dir_all(&library);
+    }
+
+    #[tokio::test]
+    async fn a_scoped_refresh_is_finished_after_the_caller_hung_up() {
+        let (library, st) = library_with_news("hung-up-scoped").await;
+        ask_and_hang_up(refresh_path(&st, &library, "new")).await;
+        assert!(news_arrives(&st).await);
+        let _ = std::fs::remove_dir_all(&library);
+    }
+
+    /// Those who ask while a rebuild is still to begin share it: nobody who
+    /// hangs up takes theirs back any more, and each reads every archive.
+    #[tokio::test]
+    async fn those_who_ask_before_a_full_rebuild_begins_share_it() {
+        let (library, st) = library_with_news("shared").await;
+        let busy = st.updating.lock().await;
+        let ask = || {
+            let (st, library) = (st.clone(), library.clone());
+            tokio::spawn(async move { force_rebuild_detailed(&st, &library).await.unwrap() })
+        };
+        let asked = [ask(), ask(), ask()];
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        drop(busy);
+        for answer in asked {
+            // A rebuild of its own would find nothing new after the first.
+            assert!(answer.await.unwrap().changed);
+        }
+        let _ = std::fs::remove_dir_all(&library);
+    }
+
+    /// One that has begun may have passed by what was added since.
+    #[tokio::test]
+    async fn a_full_rebuild_that_has_begun_is_not_joined() {
+        let (library, st) = library_with_news("begun").await;
+        let ask = || {
+            let (st, library) = (st.clone(), library.clone());
+            tokio::spawn(async move { force_rebuild_detailed(&st, &library).await.unwrap() })
+        };
+        // It begins, and cannot go on without the cache.
+        let cache = st.cache.lock().await;
+        let begun = ask();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(st.updating.try_lock().is_err(), "it has not begun");
+        let late = ask();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        drop(cache);
+        assert!(begun.await.unwrap().changed);
+        // Its own: after the first there is nothing new to find.
+        assert!(!late.await.unwrap().changed);
         let _ = std::fs::remove_dir_all(&library);
     }
 }
