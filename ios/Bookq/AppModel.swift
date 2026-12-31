@@ -15,6 +15,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var phase: Phase = .onboarding
     @Published var bootError: String?
     @Published var navPath: [BrowseRoute] = []
+    @Published var tab: MainTab = .library
     /// The solo reader request — only `.solo` is ever stored here; the
     /// paired reader derives from PairStore in the presentation host.
     /// Kept across session expiry: the same account's re-login returns to
@@ -56,6 +57,24 @@ final class AppModel: ObservableObject {
     /// `path` — a search hit deep in the tree keeps a real Back path.
     func showLevel(_ path: String, chain: [String]) {
         navPath = (chain + [path]).map(BrowseRoute.level)
+    }
+
+    /// The level with the tile of `book`, whatever it was opened from: a card
+    /// of 続きを読む, a search result, a download, the last launch. Nothing
+    /// moves for a hidden book, which would tell where it is.
+    private func showShelf(holding book: String) {
+        guard let library, visibility.guardPath(book) != .hidden else { return }
+        let levels = library.levels(holding: book).map(BrowseRoute.level)
+        if navPath != levels {
+            // At once: pushed with its slide, the level moves sideways under
+            // the closing book.
+            var still = Transaction()
+            still.disablesAnimations = true
+            withTransaction(still) { navPath = levels }
+        }
+        // The results stand where the top of the library is.
+        if levels.isEmpty, search.active { search.clear() }
+        if tab != .library { tab = .library }
     }
 
     /// Browse scroll positions that outlive their grid — the root's, which
@@ -732,6 +751,7 @@ final class AppModel: ObservableObject {
 
     /// The solo cover was dismissed (close button or system gesture).
     func closeSoloReader() {
+        if case .solo(let path, _) = openReader { showShelf(holding: readerVolume ?? path) }
         openReader = nil
     }
 
@@ -739,6 +759,10 @@ final class AppModel: ObservableObject {
     /// when the line is back or the pair is over.
     func suppressPairedReader() {
         guard pair.readerIsOpen, !pair.isBlackedOut else { return }
+        // Closing leaves no page to go by.
+        if pairWork == .shown, let page = pair.projection {
+            showShelf(holding: page.ref?.folder ?? page.chapterFolder)
+        }
         pair.closeReader()
     }
 

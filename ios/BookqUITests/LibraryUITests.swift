@@ -486,8 +486,32 @@ final class LibraryUITests: XCTestCase {
         expectCounter("2 / 3")
     }
 
+    /// A book opened from its card at the top of the library closes into the
+    /// folder it is in, with the way back up.
+    func testABookFromTheContinueShelfClosesIntoItsFolder() throws {
+        try fromServer("forget the positions") { try await Server.forget() }
+        openVol1()
+        turnForward(1, to: "2 / 3")
+        closeReader()
+        app.assertExists(tile("Series/vol1"), within: 30)
+        app.tapNavigationBack()
+
+        let card = app.buttons["resume:Series/vol1"]
+        app.assertExists(card, within: 30, "resume card for Series/vol1 missing")
+        card.tap()
+        expectCounter("2 / 3")
+        closeReader()
+        app.assertExists(tile("Series/vol2"), within: 10, "closing did not lead to the folder")
+        app.assertExists(tile("Series/vol1"), within: 5)
+        XCTAssertFalse(card.exists, "the top of the library is still there")
+
+        app.tapNavigationBack()
+        app.assertExists(card, within: 10, "no way back to the top")
+        app.assertExists(tile("Other"), within: 10)
+    }
+
     /// The app comes back to the page being read without a tap, and to the
-    /// shelf once that book is closed.
+    /// folder of that book once it is closed.
     func testRelaunchOpensTheBookBeingRead() throws {
         try fromServer("forget the positions") { try await Server.forget() }
         openVol1()
@@ -499,7 +523,7 @@ final class LibraryUITests: XCTestCase {
         UITestSupport.launch(app, reset: false)
         expectCounter("2 / 3")
         closeReader()
-        app.assertExists(tile("Series"), within: 30, "closing did not lead to the shelf")
+        app.assertExists(tile("Series/vol1"), within: 30, "closing did not lead to the folder")
     }
 
     /// A book read to its last page is not opened again.

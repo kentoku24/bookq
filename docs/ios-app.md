@@ -910,6 +910,14 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   非表示ルートの判定）。「最初から読む」（`fromStart`）はペアの OPEN_WORK にも渡り、
   共有の作品を最初のページで開く（`PairStore.pickWork(folder:fromStart:)`）。タイル・棚・シリーズカバーからは `.navigationTransition(.zoom)`
   で拡大遷移する（iOS 18 以降。Reduce Motion と iOS 17 では通常の遷移）。
+- 本を閉じると、どこから開いた本でも、その本のタイルがある階層に戻る（`AppModel.showShelf(holding:)`。
+  Web は `returnToBrowse`）。「続きを読む」・検索結果・ダウンロード・起動時の再開から開いたときは
+  棚の階層を入れ替え、「戻る」で 1 段ずつ上がれるようにする。
+  - 基準は開いた巻ではなく、閉じたときに読んでいた巻。階層は `LibraryStore.levels(holding:)` が木から
+    求める（名前に `/` を含む節があるので、パスの文字列を切って求めない）。自分のページも持つフォルダは、
+    「このフォルダを読む」のタイルがあるそのフォルダ自身。木から消えたフォルダは、残っている一番近い上の階層。
+  - ペア読書は、ページが出ているときに閉じた場合だけ同じように動く。隠した作品、ログインや
+    サーバーの切り替えで閉じたときは棚を動かさない。
 - 起動すると、読みかけの本の前回のページを、棚を経由せずに開く。
   - 選ぶ規則は `BookqCore.ResumeOpenTarget.resolve`: 端末の記録のうち未読了で `ts` が最大の本。
     非表示の本、控えた木に無い本、画像の無い章が混じる本は飛ばして次を見る。同じ `ts` は
