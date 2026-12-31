@@ -1674,24 +1674,18 @@ def directory_has_open_files(path_s: str) -> bool:
             if not pid_dir.name.isdigit():
                 continue
             try:
-                # Other users' fds are usually unreadable; treat an
-                # unreadable fd table as busy only for a process we could
-                # plausibly own, so one unrelated system daemon does not
-                # preserve every candidate forever.
-                if pid_dir.stat().st_uid != os.getuid():
-                    continue
                 fds = list((pid_dir / "fd").iterdir())
-            except FileNotFoundError:
-                continue
             except OSError:
-                return True
+                # A process may exit while being scanned, and hardened or
+                # other users' fd tables are invisible to an unprivileged
+                # scan. Those entries cannot make every candidate busy
+                # forever; the visible ones still have to be checked.
+                continue
             for fd in fds:
                 try:
                     target = os.path.realpath(fd)
-                except FileNotFoundError:
-                    continue
                 except OSError:
-                    return True
+                    continue
                 if path_is_within(target, root):
                     return True
         return False
