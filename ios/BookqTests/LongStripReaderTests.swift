@@ -1553,6 +1553,30 @@ final class LongStripReaderTests: XCTestCase {
         XCTAssertNil(session.wayBack)
     }
 
+    /// Read on past the page of the 札, and only looked at it: the position
+    /// stays, and so does how deep that page was read.
+    func testALookAtAnOfferKeepsTheDepthOfThePosition() async throws {
+        readElsewhere(2, of: 5, at: 1000)
+        let (session, controller) = try await open(Self.twoStrips)
+        session.turn(.next)
+        readElsewhere(1, of: 5, at: 2000)
+        XCTAssertEqual(session.elsewhere?.text, "別の端末の続き: Book 2ページへ")
+        session.turn(.next)
+        session.flush()
+        XCTAssertEqual(progress.entries["Book"]?.page, 3)
+        let depth = try XCTUnwrap(depths.depth(leaf: "Book", page: Self.name(3)))
+        XCTAssertGreaterThan(depth, 0)
+
+        session.followElsewhere()
+        XCTAssertEqual(session.counterText, "2 / 5")
+        XCTAssertEqual(position(controller), 0)
+        session.turn(.next)
+        XCTAssertEqual(session.counterText, "2 / 5", "a step")
+        session.close()
+        XCTAssertEqual(progress.entries["Book"]?.page, 3)
+        XCTAssertEqual(depths.depth(leaf: "Book", page: Self.name(3)), depth)
+    }
+
     /// The same page under another number is no turn either.
     func testFindingAStripTakesNoOfferAway() async throws {
         prefs.landscapeSpread = true

@@ -2730,6 +2730,201 @@ final class ReaderSessionTests: XCTestCase {
         XCTAssertGreaterThan(try XCTUnwrap(progress.entries["Long"]?.ts), 3000)
     }
 
+    /// Read on here past the page of the 札, which is still there. A look at
+    /// that page is not where the reading went on from, until it is turned.
+    func testAnOfferLeftBehindTakesNoPositionBack() async throws {
+        let cases: [(name: String, isSaved: Bool, turnsThere: Int, page: Int, ts: Int)] = [
+            ("closed there", true, 0, 7, 3000),
+            ("tapped before the last turn was saved", false, 0, 7, 3000),
+            ("read on there", true, 1, 5, 4000),
+            ("gone back", true, -1, 7, 3000),
+        ]
+        for (n, c) in cases.enumerated() {
+            let scope = "\(Self.scope).\(n)"
+            progress = ReadingProgressStore(scopeProvider: { scope })
+            defer {
+                UserDefaults.standard.removeObject(
+                    forKey: ReadingProgressStore.storageKey(scope: scope))
+            }
+            let s = try await readingLongFromPage3()
+            progress.mergeRemote(path: "Long", page: 4, total: 10, ts: 2000)
+            progress.nowMs = { 3000 }
+            for _ in 0..<4 { s.turn(.next) }
+            if c.isSaved { s.flush() }
+            XCTAssertEqual(progress.entries["Long"]?.page, c.isSaved ? 7 : 4, c.name)
+            XCTAssertEqual(s.elsewhere?.text, "別の端末の続き: Long 5ページへ", c.name)
+
+            s.followElsewhere()
+            XCTAssertEqual(s.currentIdx, 4, c.name)
+            XCTAssertEqual(s.wayBack?.text, "Long 8ページへ戻る", c.name)
+            progress.nowMs = { 4000 }
+            if c.turnsThere < 0 { s.goBack() }
+            for _ in 0..<max(c.turnsThere, 0) { s.turn(.next) }
+            s.close()
+            XCTAssertEqual(progress.entries["Long"]?.page, c.page, c.name)
+            XCTAssertEqual(progress.entries["Long"]?.ts, c.ts, c.name)
+        }
+    }
+
+    /// The same when the 札 leads to an earlier volume: the later one stays
+    /// the one to go on with.
+    func testAnOfferOfAnEarlierVolumeTakesNoPositionBack() async throws {
+        let (ch1, ch2) = ("Lib/Series/ch1", "Lib/Series/ch2")
+        progress.nowMs = { 1500 }
+        let s = try await reading(ch2)
+        s.turn(.next)
+        progress.mergeRemote(path: ch1, page: 1, total: 3, ts: 2000)
+        XCTAssertEqual(s.elsewhere?.text, "別の端末の続き: ch1 2ページへ")
+        progress.nowMs = { 3000 }
+        s.turn(.previous)
+        s.flush()
+        XCTAssertEqual(progress.lastRead?.path, ch2)
+
+        progress.nowMs = { 4000 }
+        s.followElsewhere()
+        XCTAssertEqual(s.chapterTitle, "ch1")
+        s.flush()
+        XCTAssertEqual(progress.lastRead?.path, ch2, "only looked at")
+        XCTAssertEqual(progress.entries[ch1]?.ts, 2000)
+        s.turn(.next)
+        s.close()
+        XCTAssertEqual(progress.lastRead?.path, ch1, "read on there")
+        XCTAssertEqual(progress.entries[ch1]?.page, 2)
+        XCTAssertEqual(progress.entries[ch2]?.page, 0)
+    }
+
+    /// Tapped in a volume that was only looked into or gone past: that one
+    /// keeps its position, as it does without the 札.
+    func testAnOfferSavesNoVolumeOnlyLookedInto() async throws {
+        let ways: [(String, left: Int, (ReaderSession) -> Void)] = [
+            ("turned", 2, { s in for _ in 0..<2 { s.turn(.next) } }),
+            ("button", 1, { $0.goToNextChapter() }),
+        ]
+        for (n, (way, left, goOn)) in ways.enumerated() {
+            let (a, b) = ("S\(n)/a", "S\(n)/b")
+            let base = 10_000 * (n + 1)
+            progress.mergeRemote(path: b, page: 5, total: 6, ts: base)
+            let s = await readingVolumes([(a, 3), (b, 6)], from: a)
+            s.turn(.next)
+            progress.mergeRemote(path: a, page: 0, total: 3, ts: base + 1000)
+            XCTAssertEqual(s.elsewhere?.text, "別の端末の続き: a 1ページへ", way)
+            progress.nowMs = { base + 2000 }
+            goOn(s)
+            XCTAssertEqual(s.chapterTitle, "b", way)
+            s.followElsewhere()
+            XCTAssertEqual(s.counterText, "1 / 3", way)
+            s.close()
+            XCTAssertEqual(progress.entries[b]?.page, 5, way)
+            XCTAssertEqual(progress.entries[b]?.ts, base, way)
+            XCTAssertEqual(progress.entries[a]?.page, left, way)
+        }
+    }
+
+    /// The same where the look leads into the volume of the 札.
+    func testAnOfferTappedInALookBackTakesNoPositionBack() async throws {
+        let s = await readingVolumes([("S/a", 4), ("S/b", 3)], from: "S/b")
+        s.turn(.next)
+        progress.mergeRemote(path: "S/a", page: 1, total: 4, ts: 2000)
+        XCTAssertEqual(s.elsewhere?.text, "別の端末の続き: a 2ページへ")
+        progress.nowMs = { 3000 }
+        s.turn(.previous)
+        s.flush()
+        XCTAssertEqual(progress.lastRead?.path, "S/b")
+        progress.nowMs = { 4000 }
+        s.turn(.previous)
+        XCTAssertEqual(s.counterText, "4 / 4")
+        s.followElsewhere()
+        XCTAssertEqual(s.counterText, "2 / 4")
+        s.close()
+        XCTAssertEqual(progress.lastRead?.path, "S/b")
+        XCTAssertEqual(progress.entries["S/a"]?.page, 1)
+        XCTAssertEqual(progress.entries["S/a"]?.ts, 2000)
+    }
+
+    /// Turned to the page this volume was left at: it is read again now.
+    func testTurningOnFromAnOfferMakesItsVolumeTheNewest() async throws {
+        progress.nowMs = { 1500 }
+        let s = await readingVolumes([("S/a", 4), ("S/b", 3)], from: "S/a")
+        s.turn(.next)
+        progress.mergeRemote(path: "S/a", page: 2, total: 4, ts: 2000)
+        progress.nowMs = { 3000 }
+        for _ in 0..<3 { s.turn(.next) }
+        s.flush()
+        XCTAssertEqual(progress.entries["S/a"]?.page, 3)
+        XCTAssertEqual(progress.lastRead?.path, "S/b")
+        progress.nowMs = { 4000 }
+        s.followElsewhere()
+        XCTAssertEqual(s.counterText, "3 / 4")
+        s.flush()
+        XCTAssertEqual(progress.lastRead?.path, "S/b")
+        s.turn(.next)
+        s.close()
+        XCTAssertEqual(progress.lastRead?.path, "S/a")
+        XCTAssertEqual(progress.entries["S/a"]?.page, 3)
+    }
+
+    /// Another device stored the first page of the last pair. Turned on from
+    /// there, the volume is read to its end; its position is as it came.
+    func testTurningOutOfTheOfferedVolumeFinishesIt() async throws {
+        progress.nowMs = { 1500 }
+        let s = await readingVolumes([("S/a", 4), ("S/b", 5)], from: "S/b", viewport: Self.landscape)
+        s.turn(.next)
+        progress.mergeRemote(path: "S/a", page: 2, total: 4, ts: 2000)
+        progress.nowMs = { 3000 }
+        s.turn(.next)
+        s.flush()
+        XCTAssertEqual(progress.lastRead?.path, "S/b")
+        s.followElsewhere()
+        XCTAssertEqual(s.work?.spreads[safe: s.currentSpread], [2, 3])
+        XCTAssertEqual(progress.entries["S/a"]?.isFinished, false)
+        s.turn(.next)
+        XCTAssertEqual(s.chapterTitle, "b")
+        XCTAssertEqual(progress.entries["S/a"]?.isFinished, true)
+        XCTAssertEqual(progress.entries["S/a"]?.page, 2)
+        XCTAssertEqual(progress.entries["S/a"]?.ts, 2000)
+        s.close()
+        XCTAssertEqual(progress.lastRead?.path, "S/b")
+    }
+
+    /// The page of the 札 is the second of its pair, and the device is turned
+    /// to and fro: still nobody has turned a page.
+    func testTurningTheDeviceAtAnOfferTakesNoPositionBack() async throws {
+        progress.nowMs = { 1500 }
+        progress.mergeRemote(path: "Long", page: 4, total: 10, ts: 1000)
+        let s = try await reading("Long", viewport: Self.landscape)
+        s.turn(.next)
+        progress.mergeRemote(path: "Long", page: 3, total: 10, ts: 2000)
+        progress.nowMs = { 3000 }
+        s.turn(.next)
+        s.followElsewhere()
+        XCTAssertEqual(s.work?.spreads[safe: s.currentSpread], [2, 3])
+        XCTAssertEqual(s.currentIdx, 3)
+        for viewport in [Self.portrait, Self.landscape] {
+            s.viewportChanged(viewport)
+            s.flush()
+        }
+        s.close()
+        XCTAssertEqual(progress.entries["Long"]?.page, 8)
+        XCTAssertEqual(progress.entries["Long"]?.ts, 3000)
+    }
+
+    /// A swipe that no finger can take back has gone on, too.
+    func testAnOfferTappedDuringASlideKeepsThePageSlidTo() async throws {
+        let s = try await readingLongFromPage3()
+        progress.mergeRemote(path: "Long", page: 4, total: 10, ts: 2000)
+        progress.nowMs = { 3000 }
+        s.turn(.next)
+        s.flush()
+        XCTAssertNotNil(s.elsewhere)
+        s.engineWillBeginDragging()
+        s.engineDidChangeSpread(5, userInitiated: true)
+        s.followElsewhere()
+        XCTAssertEqual(s.currentIdx, 4)
+        s.close()
+        XCTAssertEqual(progress.entries["Long"]?.page, 5)
+        XCTAssertEqual(progress.entries["Long"]?.ts, 3000)
+    }
+
     /// The 札 of another book opens it at its saved page, and from there one
     /// leads back to the very page that was left.
     func testAnotherBookOpensAndLeadsBack() async throws {
