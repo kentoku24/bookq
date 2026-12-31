@@ -839,10 +839,14 @@ final class PageCurlTests: XCTestCase {
         let (session, controller, curl) = try await openReader(spread: 6)
         await wait("the strip's shape") { session.work?.longStrip(inSpread: 5) != nil }
         let pager = controller.pagerScrollView
-        controller.scrollViewWillBeginDragging(pager)
         var target = pager.contentOffset
-        controller.scrollViewWillEndDragging(pager, withVelocity: CGPoint(x: -1, y: 0),
-                                             targetContentOffset: &target)
+        // As UIKit has it. The page ahead may arrive in this very moment, and
+        // a strip that nothing moves would hand the finger to the paper.
+        try pretend(pager, dragging: true) {
+            controller.scrollViewWillBeginDragging(pager)
+            controller.scrollViewWillEndDragging(pager, withVelocity: CGPoint(x: -1, y: 0),
+                                                 targetContentOffset: &target)
+        }
         XCTAssertEqual(session.currentSpread, 7)
         try pretend(pager, decelerating: true) {
             controller.pageGeometryChanged()
