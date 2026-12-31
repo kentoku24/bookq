@@ -1811,6 +1811,15 @@ final class ReaderSession {
         // account's shelf.
         guard deps.progress.lastScope == progressScope,
               let position = position(at: page, in: work) else { return }
+        if let noted, noted.isLook, noted.position == position {
+            // Where the stored page is this very one, only what else has been
+            // on screen with it: that may be the last page.
+            if let stored = deps.progress.entries[position.path],
+               stored.page == position.page, stored.total == position.total {
+                record(position, at: page, in: work)
+            }
+            return
+        }
         let isArrival = noted?.hasLeft ?? true
         // Unmoved, the stored page stays, whoever it is from.
         let isMoved = !isUnmoved(at: position, page: page, in: work)
@@ -1873,6 +1882,9 @@ final class ReaderSession {
         var hasLeft = false
         /// The book was opened from its start: its position is meant to go.
         var startsOver = false
+        /// `noteLook`: nothing is saved until the page is turned, as if the
+        /// reader were not here yet (`hasLeft`).
+        var isLook = false
     }
 
     private func position(at page: Int, in work: ReaderWork) -> Position? {
@@ -1980,7 +1992,32 @@ final class ReaderSession {
             offers.dropElsewhere()
             return
         }
+        // A swipe still sliding is as good as landed.
+        rest()
+        // Within a chapter the landing notes the depth of its position, so
+        // the look is noted before. Leaving a chapter may save it, and what
+        // is saved by then tells whether it is a look.
+        let isHere = work.chapterInfo(at: index).chapterIdx
+            == work.chapterInfo(at: currentIdx).chapterIdx
+        if isHere {
+            // The page just turned to, not yet saved, has been read as well.
+            // Not one that was only looked into or jumped to.
+            if currentIdx > index, enteredFrom == nil, !isPassingBy {
+                cancelSave()
+                saveNow()
+            }
+            noteLook(at: index, in: work)
+        }
         go(toOffered: index, in: work)
+        if !isHere { noteLook(at: currentIdx, in: work) }
+    }
+
+    /// Led by the 札 to `page`, which the reading here has left behind: it is
+    /// only looked at, and the position stays where that has got to.
+    private func noteLook(at page: Int, in work: ReaderWork) {
+        guard ReaderOffers.isReadPast(page, in: work, entries: deps.progress.entries),
+              let position = position(at: page, in: work) else { return }
+        noted = Noted(position: position, hasLeft: true, isLook: true)
     }
 
     /// 「戻る」 was tapped.
