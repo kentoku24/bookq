@@ -158,12 +158,28 @@ final class ImageCachePolicyTests: XCTestCase {
             etag: "\"e1\"", validatedAt: t0.addingTimeInterval(2 * day), now: t0))
     }
 
+    /// The user asked what is new: only what was confirmed since then counts.
+    func testBytesConfirmedBeforeTheUserAskedAreRechecked() {
+        let policy = ImageRevalidationPolicy()
+        let asked = t0.addingTimeInterval(60)
+        func isDue(_ etag: String?, confirmed: TimeInterval) -> Bool {
+            policy.needsRevalidation(etag: etag, validatedAt: t0.addingTimeInterval(confirmed),
+                                     now: t0.addingTimeInterval(120), askedAt: asked)
+        }
+        XCTAssertTrue(isDue("\"e1\"", confirmed: 59))
+        XCTAssertFalse(isDue("\"e1\"", confirmed: 61))
+        XCTAssertFalse(isDue(nil, confirmed: 59), "nothing to send")
+    }
+
     // MARK: - RevalidationFailure
 
     func testStatusClassification() {
         XCTAssertEqual(RevalidationFailure.classify(status: 404), .answered)
         XCTAssertEqual(RevalidationFailure.classify(status: 410), .answered)
         XCTAssertEqual(RevalidationFailure.classify(status: 400), .answered)
+        // A volume whose files have other names now: this one has no picture,
+        // the next one may.
+        XCTAssertEqual(RevalidationFailure.classify(status: 501), .answered)
         for status in [401, 403, 408, 429, 500, 502, 503, 504] {
             XCTAssertEqual(RevalidationFailure.classify(status: status), .unreachable,
                            "status \(status)")

@@ -186,7 +186,7 @@ struct LibraryView: View {
                 }
                 .pickerStyle(.menu)
                 Divider()
-                Button { Task { await model.library?.refresh() } } label: {
+                Button { Task { await model.reloadLibrary() } } label: {
                     Label("再読み込み", systemImage: "arrow.clockwise")
                 }
                 if let library = model.library {

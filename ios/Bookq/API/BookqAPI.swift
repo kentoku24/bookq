@@ -134,16 +134,16 @@ final class BookqAPI: Sendable {
     /// book or list, not a sign that the server is gone — it must not turn
     /// the whole app offline.
     ///
-    /// `isUnasked`: the user did not ask for this and sees nothing of it.
-    /// That it failed is not reported either: the shelf would go offline and
-    /// come back for it, again and again.
+    /// `hidesFailure`: that it failed is not reported, or the shelf would go
+    /// offline and come back for it. For what the user did not ask for and
+    /// sees nothing of, and for what may take the server longer than we wait.
     private func send(_ req: URLRequest, unavailableIsAnswer: Bool = false,
-                      isUnasked: Bool = false) async throws -> (Data, HTTPURLResponse) {
+                      hidesFailure: Bool = false) async throws -> (Data, HTTPURLResponse) {
         try await mayAsk()
         var first = req
         try authorize(&first)
         var (data, resp) = try await sendOnce(first, unavailableIsAnswer: unavailableIsAnswer,
-                                              isUnasked: isUnasked)
+                                              hidesFailure: hidesFailure)
         guard var http = resp as? HTTPURLResponse else {
             throw APIError.protocolError
         }
@@ -165,7 +165,7 @@ final class BookqAPI: Sendable {
                 var retry = req
                 try authorize(&retry, token: fresh)
                 (data, resp) = try await sendOnce(retry, unavailableIsAnswer: unavailableIsAnswer,
-                                                  isUnasked: isUnasked)
+                                                  hidesFailure: hidesFailure)
                 guard let h2 = resp as? HTTPURLResponse else {
                     throw APIError.protocolError
                 }
@@ -207,20 +207,20 @@ final class BookqAPI: Sendable {
     /// the server did not answer; any other status is a real response
     /// (neutral), and 2xx proves reachability.
     private func sendOnce(_ req: URLRequest, unavailableIsAnswer: Bool,
-                          isUnasked: Bool) async throws -> (Data, URLResponse) {
+                          hidesFailure: Bool) async throws -> (Data, URLResponse) {
         do {
             let (data, resp) = try await session.data(for: req)
             if let http = resp as? HTTPURLResponse {
                 if (200..<300).contains(http.statusCode) {
                     reporter?.success()
-                } else if !isUnasked, Self.unansweredStatuses.contains(http.statusCode),
+                } else if !hidesFailure, Self.unansweredStatuses.contains(http.statusCode),
                           !(unavailableIsAnswer && http.statusCode == 503) {
                     reporter?.unreachable()
                 }
             }
             return (data, resp)
         } catch let e as URLError {
-            if !isUnasked, Self.isUnreachable(e) { reporter?.unreachable() }
+            if !hidesFailure, Self.isUnreachable(e) { reporter?.unreachable() }
             throw e
         }
     }
@@ -525,7 +525,7 @@ final class BookqAPI: Sendable {
         if let ifNoneMatch {
             req.setValue(ifNoneMatch, forHTTPHeaderField: "If-None-Match")
         }
-        let (data, resp) = try await send(req, isUnasked: isUnasked)
+        let (data, resp) = try await send(req, hidesFailure: isUnasked)
         if ifNoneMatch != nil, resp.statusCode == 304 { return .notModified }
         guard resp.statusCode == 200 else {
             throw APIError.status(resp.statusCode)
@@ -680,9 +680,12 @@ final class BookqAPI: Sendable {
         return try decode(Facets.self, data, resp)
     }
 
-    /// POST /api/v1/index/refresh — synchronous metadata rebuild.
+    /// POST /api/v1/index/refresh — synchronous metadata rebuild. The whole
+    /// library is read again, which may take longer than the 60 s we wait;
+    /// the server finishes it all the same.
     func refresh() async throws {
-        let (_, resp) = try await send(makeRequest(path: "api/v1/index/refresh", method: "POST"))
+        let (_, resp) = try await send(makeRequest(path: "api/v1/index/refresh", method: "POST"),
+                                       hidesFailure: true)
         guard (200..<300).contains(resp.statusCode) else {
             throw APIError.status(resp.statusCode)
         }

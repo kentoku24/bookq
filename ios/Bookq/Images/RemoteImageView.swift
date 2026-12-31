@@ -65,7 +65,8 @@ struct RemoteImageView: View {
     @State private var loaded: Loaded?
     /// URL whose last load failed (⚠). Tagged for the same reason.
     @State private var failedURL: URL?
-    /// Bumped by retry() — the `.task(id:)` key changes and load() reruns.
+    /// Bumped by retry(), and when the server has replaced the picture — the
+    /// `.task(id:)` key changes and load() reruns.
     @State private var retryTick = 0
     /// Bumped when a freshly fetched image arrives → 0.15 s fade-in.
     @State private var fadeTick = 0
@@ -86,6 +87,8 @@ struct RemoteImageView: View {
         /// `ImageRetry.epoch`: a cover that failed loads again once the
         /// network is back; one that is showing returns at once.
         var networkEpoch: Int
+        /// `ImageRetry.asks`: one that is showing is rechecked.
+        var asks: Int
     }
 
     /// nonisolated: read inside the keyframe builder closure.
@@ -154,8 +157,13 @@ struct RemoteImageView: View {
             }
             .onChange(of: standIn != nil, initial: true) { _, has in hasStandIn = has }
             .task(id: LoadKey(url: url, request: request, tick: retryTick,
-                              networkEpoch: ImageRetry.shared.epoch)) {
+                              networkEpoch: ImageRetry.shared.epoch,
+                              asks: ImageRetry.shared.asks)) {
                 await load(url: url, request: request)
+                await recheck()
+            }
+            .onReceive(ImageRetry.shared.replaced) { replaced in
+                if replaced == url { retryTick += 1 }
             }
     }
 
@@ -243,7 +251,7 @@ struct RemoteImageView: View {
         let pipeline = ImagePipeline.shared
         // Already showing at least this much detail (e.g. the view shrank).
         if let loaded, loaded.url == url, loaded.tone == request.tone,
-           loaded.image.covers(request.target) { return }
+           loaded.image.covers(request.target), !isOutdated(loaded.image, url) { return }
         if let hit = pipeline.cached(request) {
             present(hit, for: request, fadeIn: false)
             return
@@ -265,6 +273,7 @@ struct RemoteImageView: View {
                 // result must not overwrite the newer page.
                 guard !Task.isCancelled else { return }
                 present(image, for: request, fadeIn: fadeIn)
+                if isOutdated(image, url) { continue }
                 return
             } catch ImagePipelineError.cancelled {
                 if Task.isCancelled { return }
@@ -275,6 +284,24 @@ struct RemoteImageView: View {
                 return
             }
         }
+    }
+
+    /// Covers and thumbnails only: a page keeps still while it is read.
+    private static func followsTheServer(_ url: URL) -> Bool {
+        ImageCacheClass.of(path: url.path) == .thumbnail
+    }
+
+    /// The server has another picture by now. This one stays until that one
+    /// is here.
+    private func isOutdated(_ image: DecodedImage, _ url: URL) -> Bool {
+        Self.followsTheServer(url) && !ImagePipeline.shared.isCurrent(image, for: url)
+    }
+
+    /// After the picture is up, so that asking about it delays nothing.
+    private func recheck() async {
+        guard ImageRetry.shared.asks > 0, !Task.isCancelled, let url,
+              Self.followsTheServer(url) else { return }
+        await ImagePipeline.shared.recheck(url)
     }
 
     private func present(_ image: DecodedImage, for request: ImageRequest, fadeIn: Bool) {

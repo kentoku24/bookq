@@ -47,6 +47,50 @@ final class AppModelTests: XCTestCase {
         XCTAssertGreaterThan(ImageRetry.shared.epoch, before)
     }
 
+    /// A pull on the shelf that did not get what was asked for says so, and
+    /// one that did says nothing. The covers are asked about while online.
+    func testReloadingTheLibrarySaysWhenItDidNotWork() async throws {
+        let host = "app-\(UUID().uuidString).test"
+        StubURLProtocol.reset()
+        defer {
+            StubURLProtocol.reset()
+            LibraryStore.removeSnapshot(host: host)
+        }
+        let tree = StubURLProtocol.json(["kind": "tree", "nodes": [Any](), "generation": 1])
+        func reloaded(rescan: Int?, isOnline: Bool = true) async -> (AppModel, asks: Int) {
+            StubURLProtocol.isUnanswered = {
+                rescan == nil && $0.url?.path == "/api/v1/index/refresh"
+            }
+            let asks = ImageRetry.shared.asks
+            StubURLProtocol.asyncHandler = {
+                guard $0.url?.path == "/api/v1/tree" else {
+                    return StubURLProtocol.json([:], status: rescan ?? 0)
+                }
+                // Asked about by the names of the old tree, a cover made of
+                // several gets a hole where one of them is gone.
+                let asksSoFar = await ImageRetry.shared.asks
+                XCTAssertEqual(asksSoFar, asks, "before the new tree")
+                return tree
+            }
+            let model = AppModel()
+            model.library = LibraryStore(api: StubURLProtocol.api(host: host))
+            if isOnline { model.online.reportSuccess() }
+            await model.reloadLibrary()
+            return (model, ImageRetry.shared.asks - asks)
+        }
+        var (model, asks) = await reloaded(rescan: 200)
+        XCTAssertNil(model.notice)
+        XCTAssertEqual(asks, 1)
+        (model, asks) = await reloaded(rescan: 500)
+        XCTAssertEqual(model.notice, "蔵書を読み直せませんでした: サーバーエラー (HTTP 500)")
+        XCTAssertTrue(model.noticeIsError)
+        (model, asks) = await reloaded(rescan: nil)
+        XCTAssertEqual(model.notice, "まだ読み直しています。終わると棚に出ます")
+        XCTAssertFalse(model.noticeIsError)
+        (model, asks) = await reloaded(rescan: 200, isOnline: false)
+        XCTAssertEqual(asks, 0, "there is nobody to ask about the covers")
+    }
+
     /// Bookmarks from another device come with the connection and with every
     /// return to the front.
     func testRecoveryAndForegroundSyncTheNotes() async {

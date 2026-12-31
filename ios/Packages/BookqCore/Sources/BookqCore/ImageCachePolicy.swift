@@ -132,10 +132,13 @@ public struct ImageRevalidationPolicy: Sendable, Equatable {
     /// need a conditional request at `now`. Without an ETag there is
     /// nothing to send, so such bytes are never re-checked (the server
     /// sends one on every `/image`, `/view` and `/thumb` 200). A missing
-    /// stamp means "never validated" and is due at once.
-    public func needsRevalidation(etag: String?, validatedAt: Date?, now: Date) -> Bool {
+    /// stamp means "never validated" and is due at once. `askedAt`: the user
+    /// asked then what is new, so what was validated before that is due.
+    public func needsRevalidation(etag: String?, validatedAt: Date?, now: Date,
+                                  askedAt: Date? = nil) -> Bool {
         guard let etag, !etag.isEmpty else { return false }
         guard let validatedAt else { return true }
+        if let askedAt, validatedAt < askedAt { return true }
         let age = now.timeIntervalSince(validatedAt)
         if age < -futureSlack { return true }
         return age >= interval
@@ -149,16 +152,18 @@ public enum RevalidationFailure: Sendable, Equatable {
     /// Every other image would fail the same way, so all revalidation
     /// pauses (`RevalidationBackoff`).
     case unreachable
-    /// The server answered about this image (404, 410, …). The cached
-    /// bytes stay, and this image is not asked about again until the
-    /// next interval — retrying sooner would get the same answer.
+    /// The server answered about this image (404, 410, … and 501: it has
+    /// no picture by this name, as after a volume was replaced by one whose
+    /// files have other names). The cached bytes stay, and this image is not
+    /// asked about again until the next interval — retrying sooner would get
+    /// the same answer.
     case answered
 
     /// Classifies an HTTP status other than 200/304.
     public static func classify(status: Int) -> RevalidationFailure {
         switch status {
         case 401, 403, 408, 429: return .unreachable
-        case 400..<500: return .answered
+        case 400..<500, 501: return .answered
         default: return .unreachable
         }
     }

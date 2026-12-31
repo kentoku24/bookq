@@ -78,6 +78,8 @@ struct DecodedImage: @unchecked Sendable {
     /// The part of the page the bitmap shows; of a piece, the part it is a
     /// piece of.
     var crop = PageCrop.whole
+    /// Which bytes of its URL it was decoded from (`ImagePipeline.isCurrent`).
+    var version: UInt64 = 0
 
     var aspectRatio: CGFloat { sourcePixelSize.width / max(sourcePixelSize.height, 1) }
 
@@ -131,11 +133,12 @@ enum ImagePipelineError: Error, Equatable {
 /// I/O for an image.
 ///
 /// Bytes served from the disk cache are re-checked with the server in the
-/// background once a day (`If-None-Match` with the stored ETag) — the
-/// caller gets the cached bytes at once and never waits for it. A 304
-/// moves the stamp forward; changed bytes replace the cached ones and
-/// every decode of the old bytes is dropped (stale-while-revalidate: what
-/// is on screen stays, the next load shows the new image).
+/// background once a day (`If-None-Match` with the stored ETag), and once
+/// after the user asked what is new (`askAgain`) — the caller gets the
+/// cached bytes at once and never waits for it. A 304 moves the stamp
+/// forward; changed bytes replace the cached ones and every decode of the
+/// old bytes is dropped (stale-while-revalidate: a page on screen stays,
+/// the next load shows the new image; a cover on screen is replaced).
 ///
 /// Bytes read from a copy on this device that do not decode are not the
 /// end of the load: the next source is tried, at most once each and so at
@@ -235,6 +238,10 @@ actor ImagePipeline {
         /// Same keys. Pages only: nothing would ever start a cover's count
         /// over, and it would be gone until the app is.
         var pageFailures = PageFailureLedger()
+        /// When the user last asked what is new (`askAgain`).
+        var askedAt: Date?
+        /// What `recheck` has looked at since.
+        var rechecked: Set<URL> = []
 
         mutating func markUndecodable(_ key: String, _ mark: UndecodableMark) {
             if undecodableFromServer.count >= ImagePipeline.maxUndecodableMarks,
@@ -492,6 +499,8 @@ actor ImagePipeline {
             s.configuration = configuration
             s.undecodableFromServer = [:]
             s.pageFailures = PageFailureLedger()
+            s.askedAt = nil
+            s.rechecked = []
             return previous
         }
         memory.removeAll()
@@ -519,6 +528,8 @@ actor ImagePipeline {
             s.configuration = nil
             s.undecodableFromServer = [:]
             s.pageFailures = PageFailureLedger()
+            s.askedAt = nil
+            s.rechecked = []
         }
         memory.removeAll()
         aspectRatios.removeAll()
@@ -1004,7 +1015,8 @@ actor ImagePipeline {
         // A piece nobody wants any more was scrolled past (`keepPieces`).
         if job == nil, request.target.piece != nil { return }
         switch result {
-        case .success(let image):
+        case .success(var image):
+            image.version = version
             // Even an orphaned job (its waiters cancelled) keeps the
             // bitmap when the epoch still matches — the work is done.
             switch storeInMemory(image, for: request, epoch: epoch, version: version) {
@@ -1262,6 +1274,51 @@ actor ImagePipeline {
 
     // MARK: - Revalidation
 
+    /// The user asked what is new (a pull on the shelf). A work whose files
+    /// were replaced keeps its URLs, so what is on this device is asked about
+    /// once more, whenever it was last: the covers on screen by `recheck`, the
+    /// rest when it is next read from the disk. A pause after a server that
+    /// could not be reached is over.
+    func askAgain() {
+        sync.withLock {
+            $0.askedAt = Date()
+            $0.rechecked = []
+        }
+        revalidationBackoff.recordSuccess()
+    }
+
+    /// Asks the server about a cover that is on screen, until it has answered
+    /// once after each `askAgain`. The cover may have come from memory, where
+    /// nothing is ever due.
+    func recheck(_ url: URL) async {
+        let (epoch, configuration, isWanted) = sync.withLock {
+            ($0.epoch, $0.configuration, $0.askedAt != nil && !$0.rechecked.contains(url))
+        }
+        guard isWanted, let configuration else { return }
+        for write in pendingWrites.values where write.url == url { await write.task.value }
+        let cache = ImageDiskCache(root: diskRoot, scope: configuration.scope)
+        let generation = diskGeneration.current
+        guard let cached = await Task.detached(priority: .utility, operation: {
+            cache.read(url)
+        }).value, currentEpoch == epoch else { return }
+        guard revalidateIfDue(url: url, cached: cached, epoch: epoch, generation: generation,
+                              configuration: configuration) || !isDue(cached, at: Date())
+        else { return }
+        sync.withLock { if $0.epoch == epoch { $0.rechecked.insert(url) } }
+    }
+
+    /// Whether the server has not replaced the bytes `image` is of. A load
+    /// that was under way then still hands out the old picture.
+    nonisolated func isCurrent(_ image: DecodedImage, for url: URL) -> Bool {
+        image.version == memory.version(for: url)
+    }
+
+    private func isDue(_ cached: ImageDiskCache.Entry, at now: Date) -> Bool {
+        revalidationPolicy.needsRevalidation(
+            etag: cached.etag, validatedAt: cached.validatedAt, now: now,
+            askedAt: sync.withLock { $0.askedAt })
+    }
+
     /// Starts a background conditional request for bytes just served from
     /// the disk cache, when they are due (`ImageRevalidationPolicy`) and
     /// revalidation is not paused after the server could not be reached
@@ -1270,9 +1327,7 @@ actor ImagePipeline {
     private func revalidateIfDue(url: URL, cached: ImageDiskCache.Entry, epoch: UInt64,
                                  generation: UInt64, configuration: Configuration) -> Bool {
         let now = Date()
-        guard let etag = cached.etag,
-              revalidationPolicy.needsRevalidation(
-                etag: etag, validatedAt: cached.validatedAt, now: now),
+        guard let etag = cached.etag, isDue(cached, at: now),
               revalidationBackoff.allows(at: now) else { return false }
         if let existing = revalidations[url] {
             if existing.epoch == epoch { return true }
@@ -1351,8 +1406,9 @@ actor ImagePipeline {
         let sync = self.sync
         switch outcome {
         case .abandoned:
-            return
+            sync.withLock { _ = $0.rechecked.remove(url) }
         case .unreachable:
+            sync.withLock { _ = $0.rechecked.remove(url) }
             recordUnreachable()
         case .keep:
             revalidationBackoff.recordSuccess()
@@ -1387,6 +1443,9 @@ actor ImagePipeline {
                 // bytes, and a decode of the old ones still in flight is
                 // refused by the memory cache.
                 memory.invalidate(url)
+                if ImageCacheClass.of(path: url.path) == .thumbnail {
+                    await ImageRetry.shared.wasReplaced(url)
+                }
             case .unchanged:
                 revalidationBackoff.recordSuccess()
             }

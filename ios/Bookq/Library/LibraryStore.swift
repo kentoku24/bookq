@@ -16,7 +16,7 @@ struct FolderMatch: Identifiable, Equatable {
 }
 
 /// Folder tree + hidden-root state. Loaded on boot, refreshed via
-/// `/api/v1/index/refresh` + generation tracking.
+/// `/api/v1/index/refresh` + generation tracking (`reload`).
 @MainActor
 final class LibraryStore: ObservableObject {
     @Published private(set) var tree: [TreeNode] = [] {
@@ -264,36 +264,70 @@ final class LibraryStore: ObservableObject {
         }
     }
 
-    /// Pull-to-refresh on a browse level: ask the server to scan the
-    /// library again — the tree it already has does not hold a work added
-    /// a moment ago — then fetch the whole tree (not a `since` delta) and
-    /// the visibility snapshot, also when the scan was refused. Offline
-    /// the scan is not asked for: the tree request alone finds out whether
-    /// the server is back. A pull during a running load (the 3 s poll, an
-    /// online recovery) waits for it and then fetches once more — that load
-    /// may have been sent before the change the user is pulling for, so it
-    /// cannot stand in for this one.
-    func reload() async {
-        if !offlineMode { try? await api.refresh() }
-        await waitForRunningLoad()
-        await load(force: true, refreshVisibility: false)
+    /// What came of asking the server to read its library again.
+    enum Rescan: Equatable {
+        case done
+        /// It is not through yet. It finishes without us, and the 3 s poll
+        /// brings what it finds.
+        case goesOn
+        /// Why the shelf may not be what the library is.
+        case failed(String)
+        /// There is no connection, or the server or account was changed.
+        case notAsked
+    }
+
+    /// Pull-to-refresh on a browse level, and 再読み込み in the menu: ask the
+    /// server to scan the library again — the tree it already has does not
+    /// hold a work added a moment ago — then fetch the whole tree (not a
+    /// `since` delta) and the visibility snapshot, also when the scan was
+    /// refused. Offline the scan is asked for only once the tree request
+    /// has found that the server is back.
+    @discardableResult
+    func reload() async -> Rescan {
+        var rescan = Rescan.notAsked
+        var treeError = offlineMode ? await loadWholeTree() : nil
+        if treeError == nil {
+            rescan = await askForRescan()
+            treeError = await loadWholeTree()
+        }
         // Same for visibility: a GET the poll sent before the pull cannot
         // answer it.
         await visibility?.refresh(afterChange: true)
+        // Not asked for, there is nothing to tell: offline the badge says it.
+        guard rescan != .notAsked, let treeError else { return rescan }
+        return .failed(treeError)
     }
 
-    /// POST /api/v1/index/refresh (server rescan) then reload unconditionally.
-    /// Like a pull, it waits for a running load first: `load` returns at
-    /// once while one runs, so the rescan's tree was dropped until the next
-    /// poll (and that load set `loadedOnce` back, making the poll a delta).
-    func refresh() async {
-        do { try await api.refresh() } catch {
-            self.error = error.localizedDescription
-            return
-        }
+    /// A call during a running load (the 3 s poll, an online recovery) waits
+    /// for it and then fetches once more — that load may have been sent
+    /// before the change the user is pulling for, so it cannot stand in for
+    /// this one. Returns what went wrong, before the next poll clears it.
+    private func loadWholeTree() async -> String? {
         await waitForRunningLoad()
-        loadedOnce = false
-        await load(force: true)
+        await load(force: true, refreshVisibility: false)
+        return error
+    }
+
+    private func askForRescan() async -> Rescan {
+        do {
+            do {
+                try await api.refresh()
+            } catch let error as URLError where error.code == .networkConnectionLost {
+                // Mostly a kept connection that was gone when the app came
+                // back to it: the server never got the question.
+                try await api.refresh()
+            }
+            return .done
+        } catch let error as URLError where [.timedOut, .networkConnectionLost].contains(error.code) {
+            return .goesOn
+        } catch APIError.status(504), APIError.status(524) {
+            // A proxy in between did not wait longer (524: Cloudflare's).
+            return .goesOn
+        } catch APIError.staleCredentialScope {
+            return .notAsked
+        } catch {
+            return .failed(error.localizedDescription)
+        }
     }
 
     /// Returns once no load runs. No suspension lies between the return and

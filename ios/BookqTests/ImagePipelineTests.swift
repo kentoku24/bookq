@@ -1295,6 +1295,110 @@ final class ImagePipelineTests: XCTestCase {
         XCTAssertNotNil(pipeline.cached(request), "unchanged bytes dropped the decode")
     }
 
+    /// The user asks what is new (a pull on the shelf): a cover that was
+    /// confirmed a minute ago is asked about again, once, and that its bytes
+    /// were replaced is told, so the shelf can show the new one.
+    @MainActor
+    func testACoverIsRecheckedOnceTheUserAsks() async throws {
+        let old = Self.makePNG(width: 40, height: 60)
+        let new = Self.makePNG(width: 80, height: 120)
+        let url = try XCTUnwrap(URL(string: "https://x.example/thumb/a/1.png?w=400"))
+        seedDisk(old, etag: "\"e1\"", age: 60, url: url)
+        let sent = Box<[String?]>([])
+        let pipeline = makePipeline()
+        pipeline.configure(Self.conditionalConfig(fetch: { _, etag in
+            sent.value += [etag]
+            return .data(new, etag: "\"e2\"")
+        }))
+        var told: [URL] = []
+        let watch = ImageRetry.shared.replaced.sink { told.append($0) }
+        defer { watch.cancel() }
+        let request = ImageRequest(url: url, target: .original)
+        let before = try await pipeline.image(request)
+        XCTAssertTrue(pipeline.isCurrent(before, for: url))
+        await pipeline.recheck(url)
+        await pipeline.drainBackgroundWorkForTesting()
+        XCTAssertEqual(sent.value, [], "nobody asked yet")
+
+        await pipeline.askAgain()
+        for _ in 0..<3 {
+            await pipeline.recheck(url)
+            await pipeline.drainBackgroundWorkForTesting()
+        }
+        XCTAssertEqual(sent.value, ["\"e1\""])
+        let isTold = await eventually { told == [url] }
+        XCTAssertTrue(isTold, "\(told)")
+        XCTAssertNil(pipeline.cached(request), "a decode of the old bytes survived")
+        XCTAssertFalse(pipeline.isCurrent(before, for: url))
+        let shown = try await pipeline.image(request)
+        XCTAssertEqual(shown.sourcePixelSize, CGSize(width: 80, height: 120))
+        XCTAssertTrue(pipeline.isCurrent(shown, for: url))
+    }
+
+    /// A cover the server did not answer about is still to be asked about,
+    /// the next time it comes on screen.
+    func testACoverWithoutAnAnswerIsRecheckedAgain() async throws {
+        let png = Self.makePNG(width: 40, height: 60)
+        let url = try XCTUnwrap(URL(string: "https://x.example/thumb/a/1.png?w=400"))
+        seedDisk(png, etag: "\"e1\"", age: 60, url: url)
+        let conditional = Counter()
+        let pipeline = makePipeline(revalidationBackoff: RevalidationBackoff(base: 0, cap: 0))
+        pipeline.configure(Self.conditionalConfig(fetch: { _, _ in
+            conditional.increment()
+            if conditional.value == 1 { throw URLError(.timedOut) }
+            return .notModified
+        }))
+        await pipeline.askAgain()
+        for expected in [1, 2, 2] {
+            await pipeline.recheck(url)
+            await pipeline.drainBackgroundWorkForTesting()
+            XCTAssertEqual(conditional.value, expected)
+        }
+    }
+
+    /// What is not on the shelf at that moment is asked about when it is
+    /// next read from the disk.
+    func testBytesReadAfterTheUserAskedAreRechecked() async throws {
+        let png = Self.makePNG(width: 40, height: 60)
+        let url = try Self.pageURL("a/1.png")
+        seedDisk(png, etag: "\"e1\"", age: 60, url: url)
+        let conditional = Counter()
+        let pipeline = makePipeline()
+        pipeline.configure(Self.conditionalConfig(fetch: { _, _ in
+            conditional.increment()
+            return .notModified
+        }))
+        await pipeline.askAgain()
+        for _ in 0..<2 {
+            _ = try await pipeline.image(ImageRequest(url: url, target: .original))
+            await pipeline.drainBackgroundWorkForTesting()
+            pipeline.clearMemory()
+        }
+        XCTAssertEqual(conditional.value, 1, "once: the answer is newer than the question")
+    }
+
+    /// The pause after a server that could not be reached is over when the
+    /// user asks.
+    func testAskingLiftsThePauseOfTheRevalidation() async throws {
+        let png = Self.makePNG(width: 40, height: 60)
+        let url = try Self.pageURL("a/1.png")
+        seedDisk(png, etag: "\"e1\"", age: 2 * Self.day, url: url)
+        let conditional = Counter()
+        let pipeline = makePipeline(
+            revalidationBackoff: RevalidationBackoff(base: 3600, cap: 3600))
+        pipeline.configure(Self.conditionalConfig(fetch: { _, _ in
+            conditional.increment()
+            throw URLError(.timedOut)
+        }))
+        for count in 1...2 {
+            _ = try await pipeline.image(ImageRequest(url: url, target: .original))
+            await pipeline.drainBackgroundWorkForTesting()
+            pipeline.clearMemory()
+            XCTAssertEqual(conditional.value, count)
+            await pipeline.askAgain()
+        }
+    }
+
     /// While the server cannot be reached, one failed revalidation pauses
     /// all of them: neither another stale image nor the same one sends a
     /// second doomed request. A plain fetch that reaches the server lifts
