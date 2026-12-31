@@ -62,6 +62,13 @@ final class BookqAPI: Sendable {
     /// `APIError.staleCredentialScope` without touching the network.
     var isCurrent: Bool { lease?.isCurrent ?? true }
 
+    /// Whether there is a Bearer to send. Still so after a 401, the renewal
+    /// got no answer: refused, it would have ended the sign-in.
+    var isSignedIn: Bool {
+        guard let lease else { return tokenProvider() != nil }
+        return lease.withCurrent(tokenProvider).flatMap { $0 } != nil
+    }
+
     /// Returns once requests go out at all (`ScreenGate`). For a caller whose
     /// time limit must not run out before that.
     func mayAsk() async throws { try await gate?.pass() }

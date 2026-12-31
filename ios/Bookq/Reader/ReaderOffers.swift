@@ -138,4 +138,18 @@ final class ReaderOffers {
               let index = work.index(of: place), !shown.contains(index) else { return .nothing }
         return .thisWork(place, index: index)
     }
+
+    /// The saved positions are past the page at `index` of `work`: the one of
+    /// its chapter is, or one of a later chapter that is no older than that.
+    static func isReadPast(_ index: Int, in work: ReaderWork,
+                           entries: ServerPathMap<ReadingProgressStore.Entry>) -> Bool {
+        guard let savedAt = work.place(at: index).flatMap({ entries[$0.path]?.ts })
+        else { return false }
+        return work.chapters.contains { chapter in
+            guard let entry = entries[chapter.fullPath], entry.ts >= savedAt,
+                  let page = work.index(of: .init(path: chapter.fullPath, page: entry.page))
+            else { return false }
+            return page > index
+        }
+    }
 }

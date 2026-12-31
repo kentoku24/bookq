@@ -34,7 +34,7 @@ final class ProgressSync {
     /// What the server turned down (`droppable`): folder → ts. The same
     /// record would be turned down again, so it waits for `sendAll`.
     private var refused: ServerPathMap<Int> = [:]
-    /// The server answered 401/403: nothing goes out until the next
+    /// The server turned the account down: nothing goes out until the next
     /// sign-in, which brings a new `ProgressSync`.
     private var unauthorized = false
     private var inFlight = false
@@ -117,13 +117,14 @@ final class ProgressSync {
                 outcome = .accepted
             } catch APIError.status(let s) where Self.droppable(s) {
                 outcome = .refused
-            } catch APIError.unauthorized {
+            } catch APIError.unauthorized(let status) {
                 // BookqAPI reports 401/403 as `.unauthorized`, not
                 // `.status` — after its one token refresh has already
                 // failed. It is about who sends, not about this record: no
                 // other one can succeed either until the user signs in
-                // again.
-                outcome = .unauthorized
+                // again. A refresh that only got no answer is like any
+                // other request that did not.
+                outcome = status == 401 && api.isSignedIn ? .retry : .unauthorized
             } catch {
                 outcome = .retry
             }

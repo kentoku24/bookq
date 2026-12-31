@@ -569,6 +569,101 @@ final class ProgressSyncTests: XCTestCase {
         }
     }
 
+    /// The access token has run out. No answer to the renewal is a bad line
+    /// like any other: the position goes out once the line is back, without
+    /// another sign-in. Refused, the renewal ends the sign-in, and then
+    /// nothing more is sent.
+    func testOnlyARefusedRenewalStopsTheSending() async throws {
+        let auth = AuthManager(session: StubURLProtocol.session())
+        defer { auth.logout() }
+        let base = try XCTUnwrap(URL(string: "http://unit.test"))
+        auth.baseURLProvider = { base }
+        let ok = StubURLProtocol.json(["status": "ok"])
+        let list = StubURLProtocol.json(["positions": [Any]()])
+        let expired = StubURLProtocol.json([:], status: 401)
+        /// Only the token "new" is good; the renewal is answered with `renewal`,
+        /// nil: not at all.
+        func serve(renewal: StubURLProtocol.Response?) {
+            StubURLProtocol.reset()
+            StubURLProtocol.isUnanswered = {
+                renewal == nil && $0.url?.path == "/api/v1/auth/token"
+            }
+            StubURLProtocol.handler = { req in
+                if req.url?.path == "/api/v1/auth/token" { return renewal ?? expired }
+                guard req.value(forHTTPHeaderField: "Authorization") == "Bearer new" else {
+                    return expired
+                }
+                return req.httpMethod == "GET" ? list : ok
+            }
+        }
+        let renewed = StubURLProtocol.json(["access_token": "new", "token_type": "Bearer",
+                                            "expires_in": 3600, "refresh_token": "r2"])
+        let failures: [(String, StubURLProtocol.Response?)] = [
+            ("no answer", nil), ("503", StubURLProtocol.json([:], status: 503)),
+        ]
+        for (n, (name, failure)) in failures.enumerated() {
+            let folder = "Book\(n)"
+            auth.testSeed(TokenPair(.init(access_token: "old", token_type: "Bearer",
+                                          expires_in: 3600, refresh_token: "r1")))
+            let api = BookqAPI(baseURL: base, session: StubURLProtocol.session(),
+                               tokenProvider: { [box = auth.tokenBox] in box.token },
+                               tokenRefresher: { await auth.refreshAccessToken() },
+                               lease: auth.credentialScope.current)
+            let clock = ManualClock()
+            let sync = ProgressSync(api: api)
+            defer { sync.reset() }
+            sync.sleep = { try? await clock.sleep($0) }
+            let store = ReadingProgressStore(scopeProvider: { "h|\(folder)" })
+            store.attach(sync)
+
+            serve(renewal: failure)
+            store.nowMs = { 100 }
+            store.record(path: folder, page: 1, total: 10)
+            sync.flush()
+            let isWaiting = await eventually { clock.asked.contains(4) }
+            XCTAssertTrue(isWaiting, "\(name): not tried again")
+            XCTAssertEqual(store.entries[folder]?.unsent, true, name)
+
+            serve(renewal: renewed)
+            clock.advance(by: 4)
+            let isSent = await eventually { store.entries[folder]?.unsent == false }
+            XCTAssertTrue(isSent, "\(name): never sent")
+            XCTAssertEqual(puts, ["\(folder) p1 @100", "\(folder) p1 @100"],
+                           "\(name): with the old token, then with the new one")
+
+            // The token runs out again, and this renewal is refused.
+            auth.tokenBox.token = "old"
+            serve(renewal: expired)
+            store.nowMs = { 200 }
+            store.record(path: folder, page: 2, total: 10)
+            sync.flush()
+            let isOver = await eventually { auth.token == nil }
+            XCTAssertTrue(isOver, "\(name): still signed in")
+            await expectPuts(["\(folder) p2 @200"], name)
+            clock.advance(by: 3600)
+            sync.sendAll()
+            await expectPuts(["\(folder) p2 @200"], "\(name): nobody is signed in")
+            XCTAssertEqual(store.entries[folder]?.unsent, true, name)
+        }
+    }
+
+    /// 403 is the server's word on the account, whatever the token is worth.
+    func testAnAccountTurnedDownIsNotTriedAgain() async throws {
+        serve(refusing: ["A": 403])
+        let api = BookqAPI(baseURL: try XCTUnwrap(URL(string: "http://unit.test")),
+                           session: StubURLProtocol.session(), tokenProvider: { "good" })
+        XCTAssertTrue(api.isSignedIn)
+        let sync = ProgressSync(api: api)
+        defer { sync.reset() }
+        sync.sleep = { _ in }
+        let store = ReadingProgressStore()
+        store.attach(sync)
+        store.nowMs = { 100 }
+        store.record(path: "A", page: 1, total: 10)
+        await expectPuts(["A p1 @100"])
+        XCTAssertEqual(store.entries["A"]?.unsent, true)
+    }
+
     func testAnotherAccountNeverSendsThem() async {
         var account = "alice@example.com"
         let store = ReadingProgressStore(scopeProvider: { "h|\(account)" })

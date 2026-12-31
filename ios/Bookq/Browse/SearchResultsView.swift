@@ -128,21 +128,10 @@ struct SearchResultsView: View {
     private func open(_ path: String, node: TreeNode, chain: [String]?) {
         search.clear()
         if library.node(at: path) != nil, BrowseModel.drillsDown(node) {
-            model.showLevel(path, chain: chain ?? ancestorChain(of: path))
+            model.showLevel(path, chain: chain ?? library.ancestors(of: path))
         } else {
             model.openWork(path, sourceID: "tile:\(path)")
         }
-    }
-
-    /// Ancestors of a server hit, root first, as far as the tree knows.
-    private func ancestorChain(of path: String) -> [String] {
-        var chain: [String] = []
-        var cur = library.parentPath(of: path)
-        while !cur.isEmpty {
-            chain.insert(cur, at: 0)
-            cur = library.parentPath(of: cur)
-        }
-        return chain
     }
 
     /// Result folder not present in the tree (index built vs. tree drift) —

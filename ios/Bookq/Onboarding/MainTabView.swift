@@ -50,7 +50,6 @@ struct MainTabView: View {
     @EnvironmentObject private var search: SearchModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var zoomNamespace
-    @State private var tab: MainTab = .library
 
     var body: some View {
         tabs
@@ -97,7 +96,7 @@ struct MainTabView: View {
     @ViewBuilder
     private var tabs: some View {
         if #available(iOS 18.0, *) {
-            TabView(selection: $tab) {
+            TabView(selection: $model.tab) {
                 Tab("ライブラリ", systemImage: "books.vertical", value: MainTab.library) {
                     LibraryView()
                 }
@@ -107,7 +106,7 @@ struct MainTabView: View {
             }
             .tabViewStyle(.sidebarAdaptable)
         } else {
-            TabView(selection: $tab) {
+            TabView(selection: $model.tab) {
                 LibraryView()
                     .tabItem { Label("ライブラリ", systemImage: "books.vertical") }
                     .tag(MainTab.library)
