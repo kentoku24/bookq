@@ -642,6 +642,26 @@ final class LibraryStore: ObservableObject {
         return ServerPath.parent(of: path)
     }
 
+    /// The folders above `path`, root first, as far as the tree knows.
+    func ancestors(of path: String) -> [String] {
+        var chain: [String] = []
+        var cur = parentPath(of: path)
+        while !cur.isEmpty {
+            chain.insert(cur, at: 0)
+            cur = parentPath(of: cur)
+        }
+        return chain
+    }
+
+    /// The levels down to the one with the tile that opens `book`, root
+    /// first; none for a book at the top. The pages of a mixed folder are
+    /// opened by a tile inside of it. Folders that are gone are left out.
+    func levels(holding book: String) -> [String] {
+        var levels = ancestors(of: book).filter { node(at: $0) != nil }
+        if let folder = node(at: book), BrowseModel.isMixed(folder) { levels.append(book) }
+        return levels
+    }
+
     /// The work a leaf belongs to: its series folder, or the leaf itself
     /// when it sits at the root. Groups downloads per work and keeps the
     /// continue shelf to one card per series.
