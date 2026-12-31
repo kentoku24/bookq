@@ -1268,6 +1268,7 @@ final class LongStripReaderTests: XCTestCase {
             XCTAssertEqual(position(controller), stop)
             XCTAssertEqual(session.counterText, "2 / 3")
             XCTAssertFalse(session.chromeVisible)
+            XCTAssertTrue(session.barsVisible, "the bars go once the page lies still")
         }
         session.turn(.next)
         XCTAssertEqual(session.counterText, "3 / 3")

@@ -1037,6 +1037,18 @@ final class VigilTests: XCTestCase {
             let followed = await eventually { statusBar.isStatusBarHidden == !visible }
             XCTAssertTrue(followed, "the status bar did not follow the chrome (\(visible))")
         }
+        // With a turn it goes later than the chrome (`followBars`).
+        session.toggleChrome()
+        let isBack = await eventually { !statusBar.isStatusBarHidden }
+        XCTAssertTrue(isBack)
+        session.turn(.next)
+        XCTAssertFalse(session.chromeVisible)
+        XCTAssertFalse(root.prefersStatusBarHidden)
+        XCTAssertFalse(root.prefersHomeIndicatorAutoHidden)
+        let gone = await eventually { statusBar.isStatusBarHidden }
+        XCTAssertTrue(gone, "the status bar stayed after the turn")
+        XCTAssertTrue(root.prefersStatusBarHidden)
+        XCTAssertTrue(root.prefersHomeIndicatorAutoHidden)
         // Its glyphs are to be read on the canvas.
         XCTAssertEqual(root.preferredStatusBarStyle, .lightContent)
         session.setBackground(.white)

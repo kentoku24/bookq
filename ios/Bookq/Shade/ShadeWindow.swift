@@ -152,11 +152,11 @@ private final class ShadeRoot: UIViewController {
     }
 
     override var prefersStatusBarHidden: Bool {
-        vigil.reader.map { !$0.chromeVisible } ?? vigil.hidesStatusBar
+        vigil.reader.map { !$0.barsVisible } ?? vigil.hidesStatusBar
     }
 
     override var prefersHomeIndicatorAutoHidden: Bool {
-        vigil.reader.map { !$0.chromeVisible } ?? vigil.hidesHomeIndicator
+        vigil.reader.map { !$0.barsVisible } ?? vigil.hidesHomeIndicator
     }
 
     override var preferredStatusBarStyle: UIStatusBarStyle {
