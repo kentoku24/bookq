@@ -1721,7 +1721,7 @@ GPU が iPhone の画面で中央値 0.7 ms、iPad 13 インチの見開きで 1
 - `Sync/CanonicalJSON.swift` — `json.dumps(sort_keys,separators,
   ensure_ascii)` バイト互換。manifest digest 検証に使用。
 - `Sync/PairSheet.swift` — ペアリング UI（作成=コード+QR / 6桁参加 /
-  MATCH 自動接続 / セッション情報 / 切断）。
+  QR 読み取りで参加 / MATCH 自動接続 / セッション情報 / 切断）。
 - `Sync/PairedReaderView.swift` — pairedView.js 相当。自分の side の
   単ページ描画、タップゾーン/スワイプ/キー TURN(cross — ソロリーダーと
   同じく全ページ送り操作が章跨ぎ可)、章ローカルスライダー GOTO
@@ -1865,8 +1865,9 @@ GPU が iPhone の画面で中央値 0.7 ms、iPad 13 インチの見開きで 1
 
 ## 既知の制約
 
-- webrtc-dc データプレーン・UI_SYNC ブラウズ同期・QR スキャンは非対応
-  （server-ws plane とコード/MATCH 入力で代替）
+- webrtc-dc データプレーン・UI_SYNC ブラウズ同期は非対応（server-ws plane で代替）
+- QR の読み取り（`Sync/QRScannerSheet.swift`、VisionKit）は、`DataScannerViewController` が
+  対応しない端末とカメラを許可していない端末では使えない。6 桁のコードか MATCH で参加する
 - ページ画像は既定 `/view/`（web 既定は `/image/`。原本モードは設定で切替可）
 - idb の HID 注入では swipe/pinch が成立しないため実機 QA が必要
 - 外部ディスプレイはシミュレータで生成できないため投影経路は実機 QA のみ
