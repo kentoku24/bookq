@@ -76,6 +76,7 @@ final class ReaderPreferences {
         case landscapeSpread
         case tapForwardLeft
         case pageTurnAnimation
+        case paperPageTurn
         case landscapePeek
         case background
         case paper
@@ -109,6 +110,13 @@ final class ReaderPreferences {
     /// false → taps and keys land instantly instead of sliding.
     var pageTurnAnimation = true {
         didSet { persist(pageTurnAnimation, .pageTurnAnimation) }
+    }
+    /// Feature flag: pages turn as paper (`PageCurl`) instead of sliding.
+    /// Off until it has proved itself on real devices; the default is all
+    /// there is to change then. A launch argument overrides what is stored:
+    /// `-bookq.reader.paperPageTurn '<true/>'`.
+    var paperPageTurn = false {
+        didSet { persist(paperPageTurn, .paperPageTurn) }
     }
     /// Landscape single-page mode shows the neighbouring pages in the
     /// side margins (#496).
@@ -163,6 +171,7 @@ final class ReaderPreferences {
         if let v = storedBool(.landscapeSpread) { landscapeSpread = v }
         if let v = storedBool(.tapForwardLeft) { tapForwardLeft = v }
         if let v = storedBool(.pageTurnAnimation) { pageTurnAnimation = v }
+        if let v = storedBool(.paperPageTurn) { paperPageTurn = v }
         if let v = storedBool(.landscapePeek) { landscapePeek = v }
         if let v = storedBool(.haptics) { haptics = v }
         if let v = storedBool(.trimsMargins) { trimsMargins = v }

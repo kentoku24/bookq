@@ -101,10 +101,14 @@ struct ReaderPreferencesSections: View {
         Section {
             Toggle("ページめくりのアニメーション", isOn: binding(\.pageTurnAnimation))
                 .accessibilityIdentifier("readerPrefPageTurnAnimation")
+            Toggle("紙のようにめくる", isOn: binding(\.paperPageTurn))
+                .accessibilityIdentifier("readerPrefPaperPageTurn")
             Toggle("触覚フィードバック", isOn: binding(\.haptics))
                 .accessibilityIdentifier("readerPrefHaptics")
         } header: {
             Text("操作")
+        } footer: {
+            Text("「紙のようにめくる」は試験中の機能です。オンにすると、ページが紙のように曲がって指に付いてきます。「視差効果を減らす」がオンのときと、横向きで前後のページを見せているとき、縦に長いページの前後では、紙のめくりになりません。")
         }
 
         Section {

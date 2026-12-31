@@ -29,6 +29,9 @@ final class SpreadView: UIView {
         var displayScale: CGFloat
     }
 
+    /// A page has another bitmap on screen.
+    var onDisplay: ((_ page: Int) -> Void)?
+
     private(set) var spreadIndex = -1
     private(set) var pages: [Int] = []
     private var aspectRatios: [CGFloat] = []
@@ -99,6 +102,7 @@ final class SpreadView: UIView {
             view.onAspectRatio = { [weak self] ratio in
                 onAspectRatio(page, ratio, self?.aspectRatios[safe: i])
             }
+            view.onDisplay = { [weak self] in self?.onDisplay?(page) }
             view.preview = { preview(page) }
             view.onLoading = onLoading
             view.pageNumber = content.pageNumbers[safe: i]
@@ -181,6 +185,21 @@ final class SpreadView: UIView {
         stripView?.stopLoading()
     }
 
+    /// What is on screen of `page`, if this spread has it.
+    func picture(ofPage page: Int, in frame: CGSize) -> CurlPicture? {
+        pages.firstIndex(of: page).flatMap { pageViews[safe: $0]?.picture(in: frame) }
+    }
+
+    /// `page` has failed, and nothing is on screen of it.
+    func isEmptied(ofPage page: Int) -> Bool {
+        guard let i = pages.firstIndex(of: page), let view = pageViews[safe: i] else { return false }
+        return view.isShowingFailure && view.displayedImage == nil
+    }
+
+    func finishFades() {
+        for view in pageViews { view.finishFade() }
+    }
+
     /// Some page lies at least partly inside `rect` of `view` — on screen
     /// when `rect` is the viewport (the perf monitor's "visible").
     func hasPage(inside rect: CGRect, of view: UIView) -> Bool {
@@ -212,6 +231,7 @@ final class SpreadView: UIView {
 
     func prepareForReuse() {
         for view in pageViews { view.prepareForReuse() }
+        onDisplay = nil
         stripView?.prepareForReuse()
         spreadIndex = -1
         pages = []
@@ -225,13 +245,17 @@ final class SpreadView: UIView {
         stripView?.frame = box
         guard let placement, placement.pages.count == pageViews.count else { return }
         // The box, not this view, begins on a whole pixel of the screen.
-        let x = box.minX + Self.margin(beside: placement.size.width, in: box.width,
-                                       scale: style.displayScale)
-        let y = box.minY + Self.margin(beside: placement.size.height, in: box.height,
-                                       scale: style.displayScale)
-        for (view, page) in zip(pageViews, placement.pages) {
-            view.frame = page.frame.offsetBy(dx: x, dy: y)
-        }
+        let frames = Self.frames(of: placement, in: box, scale: style.displayScale)
+        for (view, frame) in zip(pageViews, frames) { view.frame = frame }
+    }
+
+    /// The pages of a spread in the middle of `box`. The paper that turns
+    /// (`PageCurl`) has them there, too, or a page would move as the one
+    /// takes over from the other.
+    static func frames(of placement: SpreadPlacement, in box: CGRect, scale: CGFloat) -> [CGRect] {
+        let x = box.minX + margin(beside: placement.size.width, in: box.width, scale: scale)
+        let y = box.minY + margin(beside: placement.size.height, in: box.height, scale: scale)
+        return placement.pages.map { $0.frame.offsetBy(dx: x, dy: y) }
     }
 
     /// Where something `length` long begins to lie in the middle of `whole`:

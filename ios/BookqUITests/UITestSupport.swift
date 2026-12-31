@@ -37,6 +37,12 @@ enum UITestSupport {
         return "\(header).\(payload).sig"
     }()
 
+    /// Runs the whole suite with pages that turn as paper (the feature flag
+    /// `ReaderPreferences.paperPageTurn`), which is off by default:
+    /// `TEST_RUNNER_BOOKQ_UI_TEST_PAPER=1 xcodebuild test …`.
+    static let paperByDefault =
+        ProcessInfo.processInfo.environment["BOOKQ_UI_TEST_PAPER"] == "1"
+
     /// Launch the app pre-configured for the TEST_MODE fixture server.
     /// `extraArguments` follow the standard ones (`-perfMonitor`).
     ///
@@ -46,13 +52,14 @@ enum UITestSupport {
     /// inside a test with what the launch before left on the device.
     @MainActor
     static func launch(_ app: XCUIApplication, reset: Bool = true,
-                       extraArguments: [String] = []) {
+                       extraArguments: [String] = [], paper: Bool = paperByDefault) {
         app.launchArguments = [
             "-serverURL", serverURL,
             "-testToken", testToken,
             // Its fade can leave XCTest waiting before every tap.
             "-uitestNoStatusBarFade",
-        ] + (reset ? ["-uitestReset"] : []) + extraArguments
+        ] + (reset ? ["-uitestReset"] : [])
+            + (paper ? ["-bookq.reader.paperPageTurn", "<true/>"] : []) + extraArguments
         app.launch()
     }
 }

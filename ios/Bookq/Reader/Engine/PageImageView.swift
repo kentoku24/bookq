@@ -48,6 +48,8 @@ final class PageImageView: UIView {
 
     /// Real aspect ratio (w/h) of the page once a bitmap is known.
     var onAspectRatio: ((CGFloat) -> Void)?
+    /// Another bitmap is on screen, of whichever kind, or none any more.
+    var onDisplay: (() -> Void)?
     /// The page's preview, when one is ready.
     var preview: (() -> UIImage?)?
     /// `isAwaitingPage` may have changed.
@@ -370,6 +372,7 @@ final class PageImageView: UIView {
         activeRequest = nil
         resolutionFactor = 1
         onAspectRatio = nil
+        onDisplay = nil
         preview = nil
         onLoading = nil
         onFailureChange = nil
@@ -541,6 +544,7 @@ final class PageImageView: UIView {
         placeholderTone = request?.tone ?? .white
         fitImage()
         applyFrameColor()
+        onDisplay?()
     }
 
     private func present(_ image: DecodedImage, as request: ImageRequest?, url: URL, fade: Bool) {
@@ -566,6 +570,13 @@ final class PageImageView: UIView {
             imageView.alpha = 1
         }
         onAspectRatio?(image.aspectRatio)
+        onDisplay?()
+    }
+
+    /// The page has been on screen at full strength already, on the turning
+    /// paper: whatever is still fading in is there now.
+    func finishFade() {
+        imageView.layer.removeAllAnimations()
     }
 
     private func showFailure(_ failure: PageFailure) {
@@ -584,6 +595,7 @@ final class PageImageView: UIView {
         // own pixels gets the ⚠.
         guard shownURL == nil || showsPreview else { return }
         shownFailure = failure
+        onDisplay?()
     }
 
     private func clearImage() {
@@ -626,17 +638,60 @@ final class PageImageView: UIView {
         }
         let place = shownCrop.map { target.crop.place(of: $0, in: bounds) } ?? bounds
         imageView.frame = place
-        // Not stretched: a page whose shape was not known before is fitted
-        // into the frame made for it, until the frame is made anew.
-        let fills: Bool
-        if case .exact = target, !showsPlaceholder {
-            fills = Self.isShaped(size, like: place.size, within: PageRenderer.shapeTolerance)
-        } else if case .exact = target {
-            fills = Self.isPreview(size, shapedLike: place.size)
-        } else {
-            fills = showsPreview && Self.isPreview(size, shapedLike: place.size)
+        imageView.contentMode = Self.fills(place.size, with: size, of: shownKind, for: target)
+            ? .scaleToFill : .scaleAspectFit
+    }
+
+    /// What a bitmap is of its page.
+    enum Kind { case page, thumbnail, preview }
+
+    private var shownKind: Kind { showsPreview ? .preview : showsPlaceholder ? .thumbnail : .page }
+
+    /// Whether a bitmap of `size` is stretched over `place`. Not a page whose
+    /// shape was not known before: it is fitted into the frame made for it,
+    /// until the frame is made anew.
+    private static func fills(_ place: CGSize, with size: CGSize, of kind: Kind,
+                              for target: ImageRequest.Target) -> Bool {
+        guard case .exact = target else {
+            return kind == .preview && isPreview(size, shapedLike: place)
         }
-        imageView.contentMode = fills ? .scaleToFill : .scaleAspectFit
+        return kind == .page ? isShaped(size, like: place, within: PageRenderer.shapeTolerance)
+            : isPreview(size, shapedLike: place)
+    }
+
+    /// What this view shows in a frame of that size, whether or not it has
+    /// been laid out in one yet.
+    func picture(in frame: CGSize) -> CurlPicture? {
+        guard let image = displayedImage, let target = request?.target, target.piece == nil
+        else { return nil }
+        return Self.picture(image, showing: shownCrop, of: shownKind, for: target, in: frame)
+    }
+
+    /// The same of a bitmap that no view shows, which has `crop` of the page.
+    static func picture(_ image: UIImage, showing crop: PageCrop?, of kind: Kind,
+                        for target: ImageRequest.Target, in frame: CGSize) -> CurlPicture {
+        guard frame.width > 0, frame.height > 0, image.size.width > 0, image.size.height > 0
+        else { return CurlPicture(image: image) }
+        guard let crop, crop != target.crop else {
+            // The paper fits what is not quite of the frame's shape
+            // (`CurlScene.Print.fit`); a preview is stretched to it.
+            let isStretched = fills(frame, with: image.size, of: kind, for: target)
+                && !isShaped(image.size, like: frame, within: PageRenderer.shapeTolerance)
+            guard isStretched else { return CurlPicture(image: image) }
+            return CurlPicture(image: image, place: CGRect(x: 0, y: 0, width: 1, height: 1),
+                               shape: frame.width / frame.height)
+        }
+        var place = target.crop.place(of: crop, in: CGRect(origin: .zero, size: frame))
+        if !fills(place.size, with: image.size, of: kind, for: target) {
+            let scale = min(place.width / image.size.width, place.height / image.size.height)
+            let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+            place = CGRect(x: place.midX - size.width / 2, y: place.midY - size.height / 2,
+                           width: size.width, height: size.height)
+        }
+        return CurlPicture(image: image, place: CGRect(
+            x: place.minX / frame.width, y: place.minY / frame.height,
+            width: place.width / frame.width, height: place.height / frame.height),
+            shape: frame.width / frame.height)
     }
 
     /// The frame (slightly lighter than the reader background) marks where

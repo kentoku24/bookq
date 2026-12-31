@@ -11,6 +11,7 @@ import UIKit
 ///        └ pagerScrollView isPagingEnabled strip of spread slots
 ///           └ SpreadView × (current ±2, pooled)
 ///              └ PageImageView × 1…2
+///  └ PageCurl.view         the turning pages, only while they turn
 /// ```
 ///
 /// Swipes are a real paging `UIScrollView`, so drag, momentum and the
@@ -19,8 +20,18 @@ import UIKit
 /// spring on a display link instead of `setContentOffset(animated:)`: a
 /// new tap re-targets the running spring without restarting it from rest,
 /// so every tap of a burst lands one spread further and the strip never
-/// stalls between them. All reading state lives in `ReaderSession`; this
-/// controller only reports what the finger did and draws what it is told.
+/// stalls between them.
+///
+/// With `ReaderPreferences.paperPageTurn` on, pages turn as paper instead
+/// (`PageCurl`): it draws them with the GPU over the strip, which waits
+/// underneath, already where the pages lead, and is what is on screen as
+/// soon as nothing moves. The strip still slides by itself where paper would
+/// be wrong: with Reduce Motion, in the landscape strip that shows the
+/// neighbouring pages, on, to and from a spread beside a long strip, and
+/// where the GPU cannot run the curl. Switched off, there is no `curl` and nothing of it runs.
+///
+/// All reading state lives in `ReaderSession`; this controller only reports
+/// what the finger did and draws what it is told.
 @MainActor
 final class ReaderPagerController: UIViewController, ReaderEngine {
     // MARK: Tuning
@@ -65,6 +76,8 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     #if DEBUG
     /// Programmatic turns that slid to rest (read via `-uitestTurnProbe`).
     private var slidTurns = 0
+    /// Those of them that were paper.
+    private var paperTurns = 0
     #endif
     private var peekActive = false
     private var layoutSize: CGSize = .zero
@@ -96,6 +109,23 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     private var chase: Chase?
     private var displayLink: CADisplayLink?
 
+    /// `ReaderPreferences.paperPageTurn` as the strip is laid out for it.
+    private var paperPageTurn: Bool
+    /// The turning pages; nil while they are switched off, until the GPU is
+    /// ready to draw them, or where it cannot.
+    private(set) var curl: PageCurl?
+    /// Ready, but the strip was moving: takes over when it is at rest.
+    private var nextCurl: PageCurl?
+    /// No long strip next to the spread being read, as that is no sheet of
+    /// paper, and nothing sliding: the finger may catch the strip on its way.
+    private var paperFits = true
+    /// Where on screen the tap was that is asking for a turn.
+    private var tapHeight: CGFloat?
+    #if DEBUG
+    /// The pages in the air were sent by a command, not lifted by a finger.
+    private var curlCommanded = false
+    #endif
+
     private var zoomed = false
     private var resolutionFactor: CGFloat = 1
     private var pinchStartZoom: CGFloat = 1
@@ -119,6 +149,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     init(session: ReaderSession, onClose: @escaping () -> Void) {
         self.session = session
         self.onClose = onClose
+        paperPageTurn = session.prefs.paperPageTurn
         super.init(nibName: nil, bundle: nil)
         session.engine = self
     }
@@ -183,6 +214,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
 
         configureGestures()
         configureAccessibility()
+        configureCurl()
         PerfMonitor.shared?.readerProbe = self
     }
 
@@ -194,6 +226,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
         if let target = chase?.target { finishChase(at: target) }
+        landCurl()
     }
 
     override func viewDidLayoutSubviews() {
@@ -216,6 +249,8 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     /// every page load.
     func teardown() {
         stopChase()
+        _ = curl?.land()
+        curl?.releaseTextures()
         for view in spreadViews.values { view.prepareForReuse() }
         for view in spreadPool { view.prepareForReuse() }
     }
@@ -226,11 +261,21 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         canvas = background.uiColor(on: tone)
         leftCurtain.backgroundColor = canvas
         rightCurtain.backgroundColor = canvas
+        defer { curl?.setting = curlSetting }
         let color = Self.frameColor(for: canvas)
         guard color != frameColor else { return }
         frameColor = color
         for view in spreadViews.values { view.setFrameColor(color) }
         for view in spreadPool { view.setFrameColor(color) }
+    }
+
+    /// Paper and strip change places only in a layout pass, which has the
+    /// strip at rest on a page.
+    func apply(paperPageTurn on: Bool) {
+        guard on != paperPageTurn else { return }
+        paperPageTurn = on
+        needsRebuild = true
+        rootView.setNeedsLayout()
     }
 
     /// The overview or the settings sheet covers the pager: hide it from
@@ -239,6 +284,8 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         guard covered != isCovered else { return }
         isCovered = covered
         rootView.accessibilityElementsHidden = covered
+        // The end face slides in over a last page that still gives.
+        if covered, !session.endReached { landCurl() }
         if !covered, isViewLoaded, view.window != nil { becomeFirstResponder() }
     }
 
@@ -281,17 +328,24 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
             jump(to: spread, reports: animated)
             return
         }
-        startChase(to: spread)
+        if turnsAsPaper(to: spread) {
+            startCurl(to: spread)
+        } else {
+            dropCurl()
+            startChase(to: spread)
+        }
     }
 
     /// A finger has the strip, which must not slide away under it. Not
     /// `isTracking`: a tap turns while the scroll view still counts its
     /// finger, and gating on that made every tap turn an instant cut. Nor
     /// `isDragging` alone: it is true until a released swipe has landed, and
-    /// still true as a tap that slipped a little lifts.
+    /// still true as a tap that slipped a little lifts. A page of paper that
+    /// such a tap has lifted goes on by itself.
     var isStripHeld: Bool {
-        pagerScrollView.isDragging && !pagerScrollView.isDecelerating
-            && !tapRecognizer.isReleasing
+        guard !tapRecognizer.isReleasing else { return false }
+        return pagerScrollView.isDragging && !pagerScrollView.isDecelerating
+            || curl?.isDragging == true
     }
 
     func resetZoom(animated: Bool) {
@@ -305,6 +359,14 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         guard isViewLoaded, let work = session.work, !needsRebuild else { return }
         for (s, view) in spreadViews where work.spreads[safe: s] == view.pages {
             configure(view, spread: s, in: work)
+        }
+        if let curl {
+            curl.layoutChanged()
+            // A strip on its way would stop between two pages: it is asked
+            // again when it is there (`didSettleLocally`).
+            if !curl.isActive, !pagerScrollView.isDragging, !pagerScrollView.isDecelerating {
+                updateTurnStyle()
+            }
         }
         // The page being read may have turned out to be a long strip, or not
         // to be one: another view shows it now.
@@ -352,6 +414,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         chase != nil || pagerScrollView.isDragging || pagerScrollView.isDecelerating
             || zoomScrollView.isZooming || zoomScrollView.isDragging
             || zoomScrollView.isDecelerating || isLongStripMoving
+            || curl?.isActive == true
     }
 
     /// Nothing to look at yet counts as loading: a strip that is still to be
@@ -414,7 +477,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     /// Full (re)build: geometry, offset at `target`, fresh spread views.
     /// Any running turn animation lands at its target first.
     private func layoutStrip(size: CGSize, target requested: Int) {
-        let settlingChase = chase != nil
+        let settlingTurn = curl?.land() != nil || chase != nil
         stopChase()
         layoutSize = size
         needsRebuild = false
@@ -448,8 +511,10 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         updateCurtains()
         updateZoomLimit()
         updateAccessibility()
+        layoutCurl()
+        updateTurnStyle()
         session.pagesOnScreenChanged()
-        if settlingChase { session.engineDidSettle(on: target) }
+        if settlingTurn { session.engineDidSettle(on: target) }
         if let monitor = PerfMonitor.shared {
             // The new spread views place their pages later in this layout
             // pass; until then every page frame is .zero and nothing is
@@ -614,6 +679,10 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
             strip: session.stripContent(ofSpread: s))
         let style = SpreadView.Style(horizontalInset: pageInset, frameColor: frameColor,
                                      displayScale: session.displayScale)
+        view.onDisplay = { [weak self] page in
+            guard let self, let curl = self.curl else { return }
+            if self.isEmptied(page) { curl.pageEmptied(page) } else { curl.pageChanged(page) }
+        }
         view.configure(content, style: style, pipeline: session.pipeline,
                        priority: priority(for: s),
                        preview: { [weak self] in self?.session.previewImage(ofPage: $0) },
@@ -686,6 +755,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     /// to hear of its end.
     private func jump(to spread: Int, reports: Bool) {
         stopChase()
+        dropCurl()
         stopDeceleration()
         setPagerOffset(strip.offsetX(of: spread))
         reportedSpread = spread
@@ -699,12 +769,182 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         placeStrips()
         updatePriorities()
         updateAccessibility()
+        adoptCurl()
+        updateTurnStyle()
         if peekSwitches(at: reportedSpread) || peekPitchDiffers(at: reportedSpread) {
             layoutStrip(size: layoutSize, target: reportedSpread)
         } else if peekActive {
             remeasurePeekStrip()
         }
         PerfMonitor.shared?.stripRested()
+    }
+
+    /// The paper only: a slide goes on under a sheet over the reader.
+    private func landCurl() {
+        if let target = curl?.land() { curlRested(on: target) }
+    }
+
+    // MARK: - Turning pages (PageCurl)
+
+    /// The same for a turn that goes on in another way: its end is told.
+    private func dropCurl() {
+        guard curl?.land() != nil else { return }
+        #if DEBUG
+        curlCommanded = false
+        #endif
+    }
+
+    /// Pages turn as paper, by finger and by command.
+    var curlsPages: Bool {
+        curl != nil && paperFits && !peekActive && !isReduceMotionEnabled()
+    }
+
+    /// Not while the strip slides, which goes on to the next target, nor over
+    /// a long strip.
+    private func turnsAsPaper(to spread: Int) -> Bool {
+        guard curlsPages, chase == nil, !isStrip(spread) else { return false }
+        let from = focusSpread
+        return abs(spread - from) > CurlBook.maxSteps
+            || !(min(from, spread)...max(from, spread)).contains(where: isStrip)
+    }
+
+    /// A finger drawn across the page turns it, one way or the other.
+    var swipesTurnPages: Bool {
+        pagerScrollView.isScrollEnabled || curl?.pan.isEnabled == true
+    }
+
+    private func configureCurl() {
+        if paperPageTurn { makeCurl() }
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(appWillResignActive),
+                           name: UIApplication.willResignActiveNotification, object: nil)
+        center.addObserver(self, selector: #selector(appDidBecomeActive),
+                           name: UIApplication.didBecomeActiveNotification, object: nil)
+        center.addObserver(self, selector: #selector(memoryIsShort),
+                           name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+        center.addObserver(self, selector: #selector(reduceMotionChanged),
+                           name: UIAccessibility.reduceMotionStatusDidChangeNotification, object: nil)
+    }
+
+    /// The first time, the GPU's driver compiles the shaders, which can take
+    /// longer than a frame: never on the main thread. Pages slide until it is
+    /// done — in practice, while the book still loads.
+    private func makeCurl() {
+        Task { [weak self] in
+            let pipelines = await Task.detached(priority: .userInitiated) {
+                CurlPipelines.shared
+            }.value
+            // Switched off, or on twice, while it took its time?
+            guard let self, let pipelines, self.paperPageTurn,
+                  self.curl == nil, self.nextCurl == nil else { return }
+            self.nextCurl = PageCurl(renderer: CurlRenderer(pipelines: pipelines), host: self)
+            self.adoptCurl()
+        }
+    }
+
+    /// Switched off: the strip has the swipes back and nothing of the paper
+    /// stays. Only called with no page in the air.
+    private func removeCurl() {
+        nextCurl = nil
+        guard let curl else { return }
+        curl.view.removeFromSuperview()
+        rootView.removeGestureRecognizer(curl.pan)
+        self.curl = nil
+    }
+
+    /// The GPU must not be used in the background, and what the app
+    /// switcher shows should be a page, not half a turn.
+    @objc private func appWillResignActive() { landCurl() }
+
+    /// Pages that arrived in the meantime have no texture yet: the GPU does
+    /// no work for an app in the background.
+    @objc private func appDidBecomeActive() {
+        if curlsPages { curl?.rest(at: reportedSpread) }
+    }
+
+    @objc private func memoryIsShort() { curl?.releaseTextures() }
+
+    /// See `apply(paperPageTurn:)`.
+    @objc private func reduceMotionChanged() {
+        guard curl != nil else { return }
+        needsRebuild = true
+        rootView.setNeedsLayout()
+    }
+
+    private var curlSetting: PageCurl.Setting {
+        PageCurl.Setting(size: layoutSize, direction: strip.direction,
+                         gap: ReaderSession.pageGap(scale: session.displayScale),
+                         background: CurlColour(canvas), frame: CurlColour(frameColor),
+                         paper: .paper(session.tone))
+    }
+
+    /// Never under a finger or a slide: the strip would stop where it is,
+    /// between two pages.
+    private func adoptCurl() {
+        guard let made = nextCurl, chase == nil, !pagerScrollView.isTracking,
+              !pagerScrollView.isDragging, !pagerScrollView.isDecelerating else { return }
+        nextCurl = nil
+        made.pan.delegate = self
+        rootView.addSubview(made.view)
+        rootView.addGestureRecognizer(made.pan)
+        curl = made
+        guard layoutSize != .zero else { return }
+        layoutCurl()
+        updateTurnStyle()
+    }
+
+    /// Part of every layout pass: paper or none, as the setting has it, and
+    /// the book as it lies open on the new strip.
+    private func layoutCurl() {
+        guard paperPageTurn else { return removeCurl() }
+        guard let curl else { return nextCurl == nil ? makeCurl() : adoptCurl() }
+        curl.view.frame = CGRect(origin: .zero, size: layoutSize)
+        curl.setting = curlSetting
+        // Among double spreads a single page is on two sheets (`CurlBook`).
+        let spreads = session.work?.spreads ?? []
+        let singles = session.work?.pageMode == .spread
+            ? spreads.indices.filter { spreads[$0].count == 1 } : []
+        curl.open(count: spreads.count, at: reportedSpread, shared: Set(singles))
+    }
+
+    /// Who gets the swipes: the paper, the strip, or — zoomed — neither.
+    private func updateTurnStyle() {
+        #if DEBUG
+        defer { if Self.turnProbe { updateAccessibility() } }
+        #endif
+        guard curl != nil else {
+            pagerScrollView.isScrollEnabled = !zoomed
+            return
+        }
+        let fits = chase == nil && !(focusSpread - 1...focusSpread + 1).contains(where: isStrip)
+        // The strip keeps a finger that is on it already.
+        if !fits || !pagerScrollView.isTracking || tapRecognizer.isReleasing { paperFits = fits }
+        pagerScrollView.isScrollEnabled = !zoomed && !curlsPages
+        curl?.pan.isEnabled = !zoomed && curlsPages
+        if curlsPages { curl?.rest(at: reportedSpread) }
+    }
+
+    private func startCurl(to spread: Int) {
+        guard let curl else { return }
+        landing = nil
+        stopDeceleration()
+        #if DEBUG
+        if curl.isActive { slowTurn = false }   // `-uitestSlowFirstTurn`
+        curlCommanded = true
+        #endif
+        PerfMonitor.shared?.stripMoved()
+        curl.timeScale = chaseTimeScale
+        curl.rest(at: reportedSpread)   // the book may lie open where it was last used
+        let turns = curl.turn(to: spread, at: tapHeight)
+        // The strip waits under the pages, already where they lead, so the
+        // pages there load first.
+        setPagerOffset(strip.offsetX(of: spread))
+        reportedSpread = spread
+        updatePriorities()
+        updateTurnStyle()
+        // The first frame is out already, not in a display link's callback.
+        PerfMonitor.shared?.checkReader()
+        if !turns { curlRested(on: spread) }
     }
 
     // MARK: - Programmatic turns (spring chase)
@@ -726,6 +966,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         }
         chase = state
         updatePriorities()
+        updateTurnStyle()
         startDisplayLink()
     }
 
@@ -796,10 +1037,10 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
 
     private func syncZoomState() {
         let isZoomedNow = zoomScrollView.zoomScale > 1.01
-        pagerScrollView.isScrollEnabled = !isZoomedNow
         zoomScrollView.isScrollEnabled = isZoomedNow
         guard isZoomedNow != zoomed else { return }
         zoomed = isZoomedNow
+        updateTurnStyle()
         updateCurtains()
         session.engineZoomChanged(isZoomedNow)
         if !isZoomedNow { setResolutionFactor(1) }
@@ -864,8 +1105,12 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         parts += spreadViews[focusSpread]?.failureNotes ?? []
         #if DEBUG
         // `-uitestTurnProbe` (Debug only): how many programmatic turns
-        // slid to rest, for the UI test that pins tap turns to a slide.
-        if Self.turnProbe { parts.append("slid:\(slidTurns)") }
+        // slid to rest, for the UI test that pins tap turns to a slide, and
+        // how many of them were paper. `style:` is how the next one goes.
+        if Self.turnProbe {
+            parts += ["style:\(curlsPages ? "paper" : "strip")",
+                      "paper:\(paperTurns)", "slid:\(slidTurns)"]
+        }
         #endif
         pagerScrollView.accessibilityValue = parts
             .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "、")
@@ -1014,6 +1259,9 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
         // It caught the strip on its way somewhere: count from there.
         if let landing { report(landing) }
         currentStripView?.tapped()
+        // A page is turned where it was touched.
+        tapHeight = landed.y
+        defer { tapHeight = nil }
         // Landscape single page: a tap on a neighbour showing in a margin
         // goes to that neighbour, whatever the zones say there (main's
         // "tap the page you see"). Part of each margin lies in the centre
@@ -1055,8 +1303,8 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
     /// catches a decelerating strip has ~0 velocity, so such a tap still
     /// counts, and so does one beside the finger that flicks.
     private func isFlicking(at point: CGPoint) -> Bool {
-        [pagerScrollView, zoomScrollView].contains {
-            $0.panGestureRecognizer.isFlicked(along: \.x, byFingerAt: point, in: rootView)
+        [pagerScrollView.panGestureRecognizer, zoomScrollView.panGestureRecognizer, curl?.pan].contains {
+            $0?.isFlicked(along: \.x, byFingerAt: point, in: rootView) == true
         } || currentStripView?.scrollView.panGestureRecognizer
             .isFlicked(along: \.y, byFingerAt: point, in: rootView) == true
     }
@@ -1082,6 +1330,8 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                            shouldReceive touch: UITouch) -> Bool {
+        // A drag turns the page wherever it begins.
+        if gestureRecognizer === curl?.pan { return true }
         // Controls (a page's 再読み込み) handle their own taps.
         var view = touch.view
         while let current = view, current !== rootView {
@@ -1094,6 +1344,95 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
         true
+    }
+}
+
+// MARK: - The turning pages
+
+extension ReaderPagerController: PageCurlHost {
+    /// Exactly where `SpreadView` puts the pages when this spread is the one
+    /// on screen; nil for a long strip.
+    func curlSpread(_ s: Int) -> LeafLayout.Spread? {
+        guard !isStrip(s), let pages = session.work?.spreads[safe: s],
+              let placement = session.placement(ofSpread: s, in: session.viewport) else { return nil }
+        return .init(pages: pages, frames: SpreadView.frames(
+            of: placement, in: CGRect(origin: .zero, size: layoutSize), scale: session.displayScale))
+    }
+
+    func curlPicture(ofPage page: Int) -> CurlPicture? {
+        guard let s = session.work?.idxToSpread[safe: page], !isStrip(s),
+              let i = session.work?.spreads[safe: s]?.firstIndex(of: page),
+              let frame = session.placement(ofSpread: s, in: session.viewport)?.pages[safe: i]?.frame.size,
+              // Decoded larger for the zoom, not for a turn.
+              resolutionFactor == 1 || s != focusSpread
+        else { return nil }
+        if let shown = spreadViews.values.lazy
+            .compactMap({ $0.picture(ofPage: page, in: frame) }).first { return shown }
+        if isEmptied(page) { return nil }
+        // What the page's own view would begin with (`PageImageView.load`).
+        guard let request = session.pageRequest(page) else { return nil }
+        let pipeline = session.pipeline
+        func picture(_ image: UIImage, _ crop: PageCrop?, _ kind: PageImageView.Kind) -> CurlPicture {
+            PageImageView.picture(image, showing: crop, of: kind, for: request.target, in: frame)
+        }
+        if let own = pipeline.cached(request) {
+            return picture(own.image, own.crop == request.target.crop ? own.crop : nil, .page)
+        }
+        if let standIn = pipeline.cachedStandIn(for: request) {
+            return picture(standIn.image, standIn.crop, .page)
+        }
+        if let thumbnail = pipeline.cachedPlaceholder(forPage: request.url, on: request.tone) {
+            return picture(thumbnail.image, .whole, .thumbnail)
+        }
+        return session.previewImage(ofPage: page).map { picture($0, .whole, .preview) }
+    }
+
+    /// The page has failed and there is nothing to show of it: its frame is
+    /// empty, whatever small picture the caches still have.
+    private func isEmptied(_ page: Int) -> Bool {
+        spreadViews.values.contains { $0.isEmptied(ofPage: page) }
+    }
+
+    func curlWillFollowFinger() {
+        session.engineWillBeginDragging()
+        PerfMonitor.shared?.stripMoved()
+    }
+
+    func curlFollowedFinger() {
+        guard let curl else { return }
+        tapRecognizer.fingerDragged(at: curl.pan.location(in: rootView))
+    }
+
+    func curlReleased(pastEnd: Bool) {
+        // Next to a long strip the next swipe is the strip's, even if this
+        // page is still coming down.
+        updateTurnStyle()
+        // As with the strip, once the drag is over.
+        guard pastEnd else { return }
+        Task { @MainActor [weak self] in self?.session.turn(.next, pastStrip: true) }
+    }
+
+    func curlTurned(to spread: Int) {
+        setPagerOffset(strip.offsetX(of: spread))
+        guard spread != reportedSpread else { return }
+        reportedSpread = spread
+        session.engineDidChangeSpread(spread, userInitiated: true)
+        updatePriorities()
+        updateAccessibility()
+    }
+
+    func curlRested(on spread: Int) {
+        reportedSpread = spread
+        #if DEBUG
+        if curlCommanded {
+            slidTurns += 1
+            paperTurns += 1
+        }
+        curlCommanded = false
+        #endif
+        spreadViews[spread]?.finishFades()
+        session.engineDidSettle(on: spread)
+        didSettleLocally()
     }
 }
 
@@ -1125,7 +1464,10 @@ extension ReaderPagerController: UIScrollViewDelegate {
         // after its turn has set out: that turn keeps the strip.
         let isHeld = !tapRecognizer.isReleasing
         // Before the hand-over below, which is no turn back.
-        if isHeld { session.engineWillBeginDragging() }
+        if isHeld {
+            dropCurl()
+            session.engineWillBeginDragging()
+        }
         PerfMonitor.shared?.stripMoved()
         // The finger takes over a programmatic turn mid-flight: the session
         // already points at the chase target, so measure the hand-over
@@ -1266,6 +1608,7 @@ extension ReaderPagerController: UIScrollViewDelegate {
         guard scrollView === zoomScrollView else { return }
         // Zoom always acts on a settled spread.
         if let target = chase?.target ?? landing { finishChase(at: target) }
+        landCurl()
     }
 
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
@@ -1297,6 +1640,9 @@ extension ReaderPagerController: PerfReaderProbe {
 
     func perfSpreadOnScreen(_ s: Int) -> Bool {
         guard let view = spreadViews[s], view.showsAllPages else { return false }
+        // Under the turning pages the strip is where they lead from the
+        // start: what counts is what they have uncovered.
+        if let curl, curl.isActive { return curl.shows(s) }
         return view.hasPage(inside: rootView.bounds, of: rootView)
     }
 }

@@ -1,4 +1,5 @@
 import BookqCore
+import Metal
 import SwiftUI
 import UIKit
 import XCTest
@@ -289,6 +290,43 @@ final class ReaderTrimTests: XCTestCase {
             XCTAssertEqual(server.pageRequests, requests, "\(size): fetched again")
             for (now, before) in zip(pictures(), ahead) {
                 XCTAssertTrue(now === before, "\(size): drawn again")
+            }
+        }
+    }
+
+    /// The paper that turns (`PageCurl`) shows the same parts of the pages in
+    /// the same places, or they would jump as a turn begins and ends.
+    func testPaperLiesWhereThePagesDo() async throws {
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no GPU on this machine")
+        let (server, app) = launch()
+        server.set("/view/Book", .image(TestPicture.fields(size: Self.pageSize)))
+        let reading = try await open(server, app)
+        let controller = reading.controller
+        controller.isReduceMotionEnabled = { false }
+        controller.apply(paperPageTurn: true)
+        controller.view.layoutIfNeeded()
+        let isReady = await eventually(within: 20) { controller.curlsPages }
+        XCTAssertTrue(isReady)
+        for size in [PreviewHarness.size, Self.landscape] {
+            reading.resize(to: size)
+            reading.session.goTo(page: 3, animated: false)
+            let s = reading.session.currentSpread
+            let pages = try XCTUnwrap(reading.session.work?.spreads[s])
+            let areUp = await eventually(within: 20) { pages.allSatisfy(reading.isDrawn) }
+            XCTAssertTrue(areUp, "\(size)")
+            let spread = try XCTUnwrap(controller.curlSpread(s))
+            XCTAssertEqual(spread.pages, pages)
+            for (page, frame) in zip(pages, spread.frames) {
+                let view = try reading.view(page)
+                XCTAssertNotEqual(view.request?.target.crop, .whole, "nothing is cut")
+                let shown = view.convert(view.bounds, to: controller.view)
+                for (a, b) in [(shown.minX, frame.minX), (shown.minY, frame.minY),
+                               (shown.width, frame.width), (shown.height, frame.height)] {
+                    XCTAssertEqual(a, b, accuracy: 1e-6, "\(size), page \(page)")
+                }
+                let picture = try XCTUnwrap(controller.curlPicture(ofPage: page))
+                XCTAssertTrue(picture.image === view.displayedImage)
+                XCTAssertNil(picture.place, "made for this frame")
             }
         }
     }
