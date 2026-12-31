@@ -438,6 +438,24 @@ final class PageCurlTests: XCTestCase {
         await wait("release") { !curl.isActive }
     }
 
+    /// The system's bars go once the page lies still (`followBars`): a sheet
+    /// in the air is not, however long it is held there.
+    func testTheBarsWaitForThePaper() async throws {
+        let (session, controller, curl) = try await openReader(size: Self.landscape)
+        XCTAssertTrue(session.barsVisible)
+        curl.dragBegan(at: CGPoint(x: 160, y: 200))
+        curl.dragMoved(to: CGPoint(x: 700, y: 200))
+        XCTAssertEqual(session.currentSpread, 4)
+        XCTAssertFalse(session.chromeVisible)
+        try await Task.sleep(for: ReaderSession.barsDelay * 3)
+        XCTAssertTrue(session.barsVisible, "gone under the held sheet")
+        curl.dragEnded(at: CGPoint(x: 700, y: 200), velocity: .zero)
+        await wait("release") { !curl.isActive }
+        XCTAssertTrue(session.barsVisible, "gone in the frame it lands in")
+        await wait("bars") { !session.barsVisible }
+        assertAtRest(session, controller, on: 4)
+    }
+
     func testFingerCatchesAFlyingPage() async throws {
         let (session, controller, curl) = try await openReader()
         session.turn(.next)
