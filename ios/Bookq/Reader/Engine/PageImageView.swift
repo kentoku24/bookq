@@ -462,9 +462,11 @@ final class PageImageView: UIView {
         loadTask = Task { [weak self] in
             // `.cancelled` while our own task is alive means the pipeline's
             // scope changed (login / server switch): retry in the new one.
-            // Bounded so it can never spin.
+            // Bounded so it can never spin; the last one is a failure like
+            // any other, or the frame would go on waiting for the page.
             var askedAgain = false
-            for _ in 0..<4 {
+            var timesCalledOff = 0
+            while true {
                 do {
                     let image = try await pipeline.image(target, priority: priority)
                     guard !Task.isCancelled, let self, self.activeRequest == target else { return }
@@ -475,14 +477,14 @@ final class PageImageView: UIView {
                     self.present(image, as: target, url: target.url, fade: fade)
                     self.onLoading?()
                     return
-                } catch ImagePipelineError.cancelled {
+                } catch ImagePipelineError.cancelled where timesCalledOff < 3 {
                     if Task.isCancelled { return }
+                    timesCalledOff += 1
                 } catch {
                     guard !Task.isCancelled, let self, self.activeRequest == target else { return }
                     let failure = PageFailure(error)
                     if failure == .temporary, self.networkReturn == .whileLoading {
                         self.networkReturn = .askedAgain
-                        // Not another pass of this loop: those are counted.
                         return self.load()
                     }
                     if failure == .unreadable, self.asksAgain, !askedAgain,
@@ -496,8 +498,6 @@ final class PageImageView: UIView {
                     return
                 }
             }
-            self?.loadTask = nil
-            self?.onLoading?()
         }
     }
 

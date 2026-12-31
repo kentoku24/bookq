@@ -280,8 +280,14 @@ final class PageImageViewTests: XCTestCase {
         let pipeline = ImagePipeline(diskRoot: root.appendingPathComponent("disk"),
                                      memoryLimitBytes: 64 * 1024 * 1024,
                                      aspectRatioFile: nil)
+        configure(pipeline, scope: "page-image.test|anon", server, answer: answer)
+        return pipeline
+    }
+
+    private func configure(_ pipeline: ImagePipeline, scope: String, _ server: Server,
+                           answer: @escaping @Sendable (Int) async throws -> Data) {
         pipeline.configure(ImagePipeline.Configuration(
-            scope: "page-image.test|anon",
+            scope: scope,
             fetch: { _, _ in
                 let n = server.pages.withLock { count -> Int in
                     count += 1
@@ -289,7 +295,41 @@ final class PageImageViewTests: XCTestCase {
                 }
                 return .data(try await answer(n), etag: nil)
             }))
-        return pipeline
+    }
+
+    /// The server or the account changes under a load, which begins anew
+    /// each time — but not without end. A page given up like that says so: a
+    /// spinner nobody will ever stop would leave the reader waiting.
+    func testAPageCalledOffTimeAndAgainIsNotLeftLoading() async throws {
+        let server = Server()
+        let png = Self.makePNG(width: 600, height: 800)
+        let parked = AsyncGate()
+        defer { parked.resume() }
+        let pipeline = pipeline(server) { n in
+            if n <= 4 { await parked.wait() }
+            return png
+        }
+        let view = PageImageView(frame: CGRect(x: 0, y: 0, width: 300, height: 400))
+        view.setRequest(ImageRequest(url: pageURL, target: oneX), pipeline: pipeline,
+                        priority: .high)
+        for n in 1...4 {
+            await waitUntil { server.pages.withLock { $0 } == n }
+            XCTAssertTrue(view.isLoading, "\(n)")
+            configure(pipeline, scope: "page-image.test|\(n)", server) { n in
+                if n <= 4 { await parked.wait() }
+                return png
+            }
+        }
+        await waitUntil { !view.isLoading }
+        XCTAssertNil(view.displayedImage)
+        XCTAssertFalse(view.hasSpinner, "it waits for a page that nobody loads")
+        XCTAssertEqual(view.failure, .temporary)
+        XCTAssertTrue(view.isShowingFailure)
+        XCTAssertEqual(server.pages.withLock { $0 }, 4)
+
+        view.retry()
+        await waitUntil { view.showsOwnImage }
+        XCTAssertFalse(view.isShowingFailure)
     }
 
     /// What the failure overlay says, top to bottom; nil while it is down.
