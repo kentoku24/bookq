@@ -1165,6 +1165,10 @@ ReaderPreferences   @MainActor @Observable。UserDefaults "bookq.reader.*"
   取得したばかりでディスクへ書いている途中の URL は、書き終わりを待ってディスクから読む。
   待っている全員がキャンセルし prefetch でもないときだけ下のジョブを取り消す。
   並列上限はネットワーク 6・デコード 3、priority の高い順。
+- 読み込みの途中で接続先かアカウントが変わると、進行中の取得は `.cancelled` で終わり、
+  `RemoteImageView`（表紙、ページ一覧、ペア読書、外部ディスプレイ）は新しい方で
+  頼み直す。3 回続けて変わったら諦めて、ほかの失敗と同じ ⚠ にする（ペア読書では
+  「再読み込み」も出る）。読み込み中の見た目のまま残さない。
 - ImageIO で表示サイズに縮小デコード（`CGImageSourceCreateThumbnailAtIndex`）。
   デコード前にヘッダから画素寸法を読み、`AspectRatioStore`
   （`Application Support/bookq-aspect-ratios.json`、キーは `url.path` なので

@@ -257,8 +257,11 @@ struct RemoteImageView: View {
         if asksAnew { pipeline.reopenPages(under: [url]) }
         // `.cancelled` without our own task being cancelled means the
         // pipeline's scope changed mid-load (login / server switch) — the
-        // retry runs in the new scope. Bounded so it can never spin.
-        for _ in 0..<3 {
+        // retry runs in the new scope. Bounded so it can never spin; the
+        // last one is a failure like any other, or the view would look as
+        // if it were still loading.
+        var timesCalledOff = 0
+        while true {
             do {
                 let image = try await pipeline.image(request, priority: .high)
                 // `.task(id:)` cancels this task when url/size change; a late
@@ -266,8 +269,9 @@ struct RemoteImageView: View {
                 guard !Task.isCancelled else { return }
                 present(image, for: request, fadeIn: fadeIn)
                 return
-            } catch ImagePipelineError.cancelled {
+            } catch ImagePipelineError.cancelled where timesCalledOff < 2 {
                 if Task.isCancelled { return }
+                timesCalledOff += 1
             } catch {
                 if Task.isCancelled { return }
                 failedURL = url
