@@ -807,18 +807,37 @@ final class ReaderUITests: XCTestCase {
         tap(atX: 0.15)
         expectCounter("2 / 3")
         expectTurns("paper:0、slid:1")
+        tap(atX: 0.85)
+        expectCounter("1 / 3")
+        expectTurns("paper:0、slid:2")
         switchPaper(to: "1")
         // Until the shaders are compiled the pages go on sliding.
         expectTurns("style:paper", within: 60)
+        expectCounter("1 / 3")
+        // Page 2 faces page 1 or page 3, as the cover lies alone or not: one
+        // of the two turns is paper, and within the opening it slides.
+        tap(atX: 0.15)
         expectCounter("2 / 3")
+        expectTurns("slid:3")
         tap(atX: 0.15)
         expectCounter("3 / 3")
-        expectTurns("paper:1、slid:2")
-        // The finger has the paper too: a slow drag to the left turns back.
+        expectTurns("paper:1、slid:4")
+        // The finger turns them too: slow drags to the left and back again,
+        // one of them on the paper and one on the strip.
         let pager = element("readerPager")
         pager.coordinate(withNormalizedOffset: CGVector(dx: 0.60, dy: 0.5))
             .press(forDuration: 0.05,
                    thenDragTo: pager.coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.5)),
+                   withVelocity: 150, thenHoldForDuration: 0.4)
+        expectCounter("2 / 3")
+        pager.coordinate(withNormalizedOffset: CGVector(dx: 0.60, dy: 0.5))
+            .press(forDuration: 0.05,
+                   thenDragTo: pager.coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.5)),
+                   withVelocity: 150, thenHoldForDuration: 0.4)
+        expectCounter("1 / 3")
+        pager.coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.5))
+            .press(forDuration: 0.05,
+                   thenDragTo: pager.coordinate(withNormalizedOffset: CGVector(dx: 0.60, dy: 0.5)),
                    withVelocity: 150, thenHoldForDuration: 0.4)
         expectCounter("2 / 3")
         switchPaper(to: "0")
@@ -826,7 +845,7 @@ final class ReaderUITests: XCTestCase {
         // Back on page 1, where the next test resumes.
         tap(atX: 0.85)
         expectCounter("1 / 3")
-        expectTurns("paper:1、slid:3")
+        expectTurns("paper:1、slid:5")
     }
 
     /// Landscape: two pages side by side, and the sheet of paper between two

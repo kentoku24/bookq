@@ -115,6 +115,30 @@ final class ReaderModelTests: XCTestCase {
         }
     }
 
+    /// On single pages, which two would lie open side by side.
+    func testOpeningsOnSinglePages() {
+        let chapters = [chapter("01", "w/01", 3), chapter("02", "w/02", 2)]
+        let work = ReaderWork.assemble(clickedPath: "w/01", chapters: chapters, pageMode: .single)
+        /// The turns within an opening, by the spread they start from.
+        func within(_ work: ReaderWork) -> [Int] {
+            work.spreads.indices.filter { s in
+                XCTAssertEqual(work.isOneOpening(s, s + 1), work.isOneOpening(s + 1, s))
+                return work.isOneOpening(s, s + 1)
+            }
+        }
+        XCTAssertEqual(work.spreads, [[0], [1], [2], [4], [5]])
+        XCTAssertEqual(within(work), [0, 3], "0 1 | 2 | 4 5")
+        XCTAssertFalse(work.isOneOpening(0, 0))
+        XCTAssertFalse(work.isOneOpening(0, 2))
+        XCTAssertFalse(work.isOneOpening(-1, 0))
+
+        var evidence = PairEvidence()
+        evidence.pins[1] = .together
+        XCTAssertEqual(within(work.regrouped(evidence: evidence)), [1, 3], "0 | 1 2 | 4 5")
+        XCTAssertEqual(within(work.regrouped(longStrips: [1])), [3], "a long strip is alone")
+        XCTAssertEqual(within(work.withMode(.spread)), [], "a spread is the whole opening")
+    }
+
     /// Half-measured pages lean only because their partners are still to
     /// come, and a page the server does not know of is no partner either.
     func testOnlyWhatIsCertainCounts() {

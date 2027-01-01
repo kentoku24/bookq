@@ -69,10 +69,26 @@ extension ReaderWork {
         }
     }
 
-    /// Chapter by chapter: pages of two chapters never face each other.
+    /// What is on screen at once, chapter by chapter.
     func faces(ofChapter c: Int) -> [Range<Int>] {
+        pageMode == .spread ? openings(ofChapter: c) : pages(ofChapter: c).map { $0..<$0 + 1 }
+    }
+
+    /// On single pages: spreads `a` and `b` are the two pages that lie open
+    /// side by side in the book, so that no sheet is turned between them.
+    public func isOneOpening(_ a: Int, _ b: Int) -> Bool {
+        guard pageMode == .single, abs(a - b) == 1,
+              spreads.indices.contains(a), spreads.indices.contains(b),
+              let first = spreads[min(a, b)].first, let second = spreads[max(a, b)].first
+        else { return false }
+        return openings(ofChapter: chapterInfo(at: first).chapterIdx)
+            .contains { $0.contains(first) && $0.contains(second) }
+    }
+
+    /// The pages that lie open together, however many of them the screen
+    /// shows. Pages of two chapters never face each other.
+    private func openings(ofChapter c: Int) -> [Range<Int>] {
         let pages = pages(ofChapter: c), start = pages.lowerBound
-        guard pageMode == .spread else { return pages.map { $0..<$0 + 1 } }
         var pins: [Int: PagePin] = [:]
         for (page, pin) in evidence.pins where pages.contains(page) { pins[page - start] = pin }
         return Spreads.faces(pairPages(ofChapter: c), hasCover: evidence.covers.contains(start), pins: pins)

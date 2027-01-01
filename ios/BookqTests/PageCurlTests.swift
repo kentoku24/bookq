@@ -95,15 +95,17 @@ final class PageCurlTests: XCTestCase {
         }
     }
 
-    /// A 12-page chapter open on `spread` in a window of its own.
-    private func openReader(spread: Int = 3, size: CGSize = portrait) async throws
+    /// A 12-page chapter open on `spread` in a window of its own. In portrait
+    /// its pages are all on sheets of their own, so that every turn is paper,
+    /// unless they are `paired`: 0 1 | 2 3 | 4 5 | …
+    private func openReader(spread: Int = 3, size: CGSize = portrait, paired: Bool = false) async throws
         -> (ReaderSession, ReaderPagerController, PageCurl) {
-        let (session, controller) = try await openBook(spread: spread, size: size)
+        let (session, controller) = try await openBook(spread: spread, size: size, paired: paired)
         return (session, controller, try XCTUnwrap(controller.curl))
     }
 
     /// The same, whichever way its pages turn.
-    private func openBook(spread: Int = 3, size: CGSize = portrait) async throws
+    private func openBook(spread: Int = 3, size: CGSize = portrait, paired: Bool = false) async throws
         -> (ReaderSession, ReaderPagerController) {
         let tree = [TreeNode(name: "Book", type: "folder", children: (0..<12).map {
             TreeNode(name: String(format: "p%02d.jpg", $0), type: "image")
@@ -123,6 +125,10 @@ final class PageCurlTests: XCTestCase {
         if prefs.paperPageTurn { await wait("shaders") { controller.curl != nil } }
         await session.load(viewport: size)
         XCTAssertEqual(session.loadState, .ready)
+        if size == Self.portrait, !paired {
+            for page in 0..<11 { session.evidence.pins[page] = .apart }
+            session.regroup(atOnce: true)
+        }
         layOut(controller, size)
         let page = try XCTUnwrap(session.work?.spreads[safe: spread]?.first)
         session.goTo(page: page, animated: false)
@@ -889,6 +895,117 @@ final class PageCurlTests: XCTestCase {
         assertAtRest(session, controller, on: 5)
     }
 
+    // MARK: - The two pages of an opening
+
+    /// Portrait shows an open book one page at a time. From the first page of
+    /// an opening to the second, and back, no sheet is turned: that slides.
+    func testWithinAnOpeningPagesSlide() async throws {
+        for direction in ReadingDirection.allCases {
+            prefs.applyDirection(direction)
+            let (session, controller, curl) = try await openReader(spread: 2, paired: true)
+            XCTAssertTrue(controller.curlsPages)
+            for (intent, target, isPaper) in [(TapIntent.next, 3, false), (.next, 4, true),
+                                              (.next, 5, false), (.previous, 4, false),
+                                              (.previous, 3, true), (.previous, 2, false)] {
+                let what = "\(direction): to \(target)", landings = session.landings
+                session.turn(intent)
+                XCTAssertEqual(curl.isActive, isPaper, what)
+                XCTAssertEqual(curl.view.isHidden, !isPaper, what)
+                XCTAssertTrue(controller.isSliding, "\(what): no cut")
+                await wait("turn") { !controller.isSliding }
+                assertAtRest(session, controller, on: target)
+                XCTAssertEqual(session.landings, landings + 1, what)
+            }
+        }
+    }
+
+    /// Landscape on single pages is left as it is.
+    func testWithinAnOpeningPagesTurnInLandscape() async throws {
+        prefs.landscapeSpread = false
+        prefs.landscapePeek = false
+        let (session, controller, curl) = try await openReader(spread: 2, size: Self.landscape)
+        XCTAssertEqual(session.work?.pageMode, .single)
+        session.turn(.next)
+        XCTAssertTrue(curl.isActive)
+        await wait("turn") { !curl.isActive }
+        assertAtRest(session, controller, on: 3)
+    }
+
+    /// Each swipe goes to one of the two, by the side it leads to.
+    func testASwipeGoesToTheStripWithinAnOpening() async throws {
+        let (session, controller, curl) = try await openReader(spread: 2, paired: true)
+        let pager = controller.pagerScrollView
+        /// Who begins for a finger that has moved by `x`, `y`.
+        func begins(_ x: CGFloat, _ y: CGFloat = 0) -> (paper: Bool, strip: Bool) {
+            let pan = SwipedPan()
+            pan.moved = CGPoint(x: x, y: y)
+            XCTAssertTrue(curl.pan.isEnabled && pager.isScrollEnabled)
+            return (!controller.stripTakes(pan), controller.stripTakes(pan))
+        }
+        XCTAssertTrue(begins(12) == (false, true), "on to 3")
+        XCTAssertTrue(begins(-12) == (true, false), "back to 1")
+        XCTAssertTrue(begins(3, 12) == (true, false), "down the page")
+        session.goTo(page: 3, animated: false)
+        XCTAssertTrue(begins(12) == (true, false), "on to 4")
+        XCTAssertTrue(begins(-12) == (false, true), "back to 2")
+
+        // On its way the strip keeps the finger, whichever way that goes.
+        var target = pager.contentOffset
+        controller.scrollViewWillBeginDragging(pager)
+        controller.scrollViewWillEndDragging(pager, withVelocity: CGPoint(x: 1, y: 0),
+                                             targetContentOffset: &target)
+        XCTAssertEqual(session.currentSpread, 2)
+        XCTAssertTrue(begins(12) == (false, true))
+        XCTAssertTrue(begins(-12) == (false, true))
+        pager.contentOffset = target
+        controller.scrollViewDidEndDecelerating(pager)
+        assertAtRest(session, controller, on: 2)
+        XCTAssertTrue(begins(-12) == (true, false), "at rest again")
+
+        // And the paper lies open where the strip has led.
+        curl.dragBegan(at: CGPoint(x: 330, y: 400))
+        curl.dragMoved(to: CGPoint(x: 100, y: 400))
+        curl.dragEnded(at: CGPoint(x: 100, y: 400), velocity: .zero)
+        await wait("turn") { !curl.isActive }
+        assertAtRest(session, controller, on: 1)
+    }
+
+    /// A finger that has lifted a page and goes back past where it began lays
+    /// it down, but the page on the other side is none to be lifted.
+    func testDragBackWithinAnOpeningLiftsNothing() async throws {
+        let (session, controller, curl) = try await openReader(spread: 2, paired: true)
+        curl.dragBegan(at: CGPoint(x: 200, y: 400))
+        curl.dragMoved(to: CGPoint(x: 140, y: 400))
+        XCTAssertTrue(curl.isDragging)
+        curl.dragMoved(to: CGPoint(x: 202, y: 400))
+        curl.dragMoved(to: CGPoint(x: 300, y: 400))
+        XCTAssertFalse(curl.isDragging)
+        curl.dragEnded(at: CGPoint(x: 300, y: 400), velocity: CGPoint(x: 900, y: 0))
+        await wait("down") { !curl.isActive }
+        assertAtRest(session, controller, on: 2)
+    }
+
+    /// Tapped on before the page is down: the sheet makes way for the slide,
+    /// and taps during a slide go on sliding.
+    func testQuickTapsAcrossOpenings() async throws {
+        let (session, controller, curl) = try await openReader(spread: 1, paired: true)
+        session.turn(.next)
+        XCTAssertTrue(curl.isActive)
+        for target in [3, 4, 5] {
+            try? await Task.sleep(for: .milliseconds(40))
+            session.turn(.next)
+            XCTAssertFalse(curl.isActive, "to \(target)")
+            XCTAssertTrue(curl.view.isHidden)
+            XCTAssertEqual(session.currentSpread, target)
+        }
+        await wait("slides") { !controller.isSliding }
+        assertAtRest(session, controller, on: 5)
+        session.turn(.next)
+        XCTAssertTrue(curl.isActive, "paper again")
+        await wait("turn") { !curl.isActive }
+        assertAtRest(session, controller, on: 6)
+    }
+
     // MARK: - The hand-over
 
     /// The overlay places pages where the strip shows them, to the bit: a
@@ -1029,6 +1146,15 @@ final class PageCurlTests: XCTestCase {
     }
 }
 
+/// A pan whose finger has moved as the test says.
+private final class SwipedPan: UIPanGestureRecognizer {
+    var moved = CGPoint.zero
+
+    init() { super.init(target: nil, action: nil) }
+
+    override func translation(in view: UIView?) -> CGPoint { moved }
+}
+
 /// A book of single pages that all have the same picture.
 @MainActor
 private final class StubHost: PageCurlHost {
@@ -1042,6 +1168,7 @@ private final class StubHost: PageCurlHost {
     func curlPicture(ofPage page: Int) -> CurlPicture? {
         hasPictures ? CurlPicture(image: image, place: place) : nil
     }
+    func curlLifts(from spread: Int, forward: Bool) -> Bool { true }
     func curlWillFollowFinger() {}
     func curlFollowedFinger() {}
     func curlReleased(pastEnd: Bool) {}

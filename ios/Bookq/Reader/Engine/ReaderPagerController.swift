@@ -27,8 +27,9 @@ import UIKit
 /// underneath, already where the pages lead, and is what is on screen as
 /// soon as nothing moves. The strip still slides by itself where paper would
 /// be wrong: with Reduce Motion, in the landscape strip that shows the
-/// neighbouring pages, on, to and from a spread beside a long strip, and
-/// where the GPU cannot run the curl. Switched off, there is no `curl` and nothing of it runs.
+/// neighbouring pages, on, to and from a spread beside a long strip, in
+/// portrait between the two pages of an opening, and where the GPU cannot run
+/// the curl. Switched off, there is no `curl` and nothing of it runs.
 ///
 /// All reading state lives in `ReaderSession`; this controller only reports
 /// what the finger did and draws what it is told.
@@ -121,6 +122,9 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     /// No long strip next to the spread being read, as that is no sheet of
     /// paper, and nothing sliding: the finger may catch the strip on its way.
     private var paperFits = true
+    /// Paper, but on one side of the spread being read is the other page of
+    /// its opening (`slidesWithinOpening`): swipes to that side are the strip's.
+    private var stripSharesSwipes = false
     /// Where on screen the tap was that is asking for a turn.
     private var tapHeight: CGFloat?
     #if DEBUG
@@ -211,6 +215,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         pagerScrollView.backgroundColor = .clear
         // Two fingers belong to the zoom pinch, never to a page swipe.
         pagerScrollView.panGestureRecognizer.maximumNumberOfTouches = 1
+        pagerScrollView.takesSwipe = { [weak self] in self?.stripTakes($0) ?? true }
         stripContainer.addSubview(pagerScrollView)
 
         rootView.pager = pagerScrollView
@@ -803,10 +808,36 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         curl != nil && paperFits && !peekActive && !isReduceMotionEnabled()
     }
 
+    /// Portrait shows an open book one page at a time. From the one page of an
+    /// opening to the other no sheet is turned: the strip slides, as the eye
+    /// would move on.
+    private func slidesWithinOpening(from spread: Int, to other: Int) -> Bool {
+        layoutSize.width < layoutSize.height
+            && session.work?.isOneOpening(spread, other) == true
+    }
+
+    /// Where both the paper and the strip take swipes, this one is the
+    /// strip's: it leads to the other page of the opening, or the strip is on
+    /// its way already. One of the two begins for a finger, never both.
+    func stripTakes(_ pan: UIPanGestureRecognizer) -> Bool {
+        guard curlsPages, isStripAtRest else { return true }
+        // See `gestureRecognizerShouldBegin` for the two.
+        let moved = pan.translation(in: rootView)
+        let heading = moved == .zero ? pan.velocity(in: rootView) : moved
+        guard heading.x != 0, abs(heading.y) <= abs(heading.x) * PageCurl.steepestDrag else { return false }
+        let forward = (heading.x > 0) == (strip.direction == .rightToLeft)
+        return slidesWithinOpening(from: reportedSpread, to: reportedSpread + (forward ? 1 : -1))
+    }
+
+    private var isStripAtRest: Bool {
+        chase == nil && landing == nil && !pagerScrollView.isDragging && !pagerScrollView.isDecelerating
+    }
+
     /// Not while the strip slides, which goes on to the next target, nor over
-    /// a long strip.
+    /// a long strip, nor within an opening.
     private func turnsAsPaper(to spread: Int) -> Bool {
-        guard curlsPages, chase == nil, !isStrip(spread) else { return false }
+        guard curlsPages, chase == nil, !isStrip(spread),
+              !slidesWithinOpening(from: focusSpread, to: spread) else { return false }
         let from = focusSpread
         return abs(spread - from) > CurlBook.maxSteps
             || !(min(from, spread)...max(from, spread)).contains(where: isStrip)
@@ -911,8 +942,9 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         curl.open(count: spreads.count, at: reportedSpread, shared: Set(singles))
     }
 
-    /// Who gets the swipes: the paper, the strip, or — zoomed, and while a
-    /// finger is taking the book away — neither.
+    /// Who gets the swipes: the paper, the strip, each those to one side
+    /// (`stripTakes`), or — zoomed, and while a finger is taking the book
+    /// away — neither.
     private func updateTurnStyle() {
         #if DEBUG
         defer { if Self.turnProbe { updateAccessibility() } }
@@ -923,8 +955,11 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         }
         let fits = chase == nil && !(focusSpread - 1...focusSpread + 1).contains(where: isStrip)
         // The strip keeps a finger that is on it already.
-        if !fits || !pagerScrollView.isTracking || tapRecognizer.isReleasing { paperFits = fits }
-        pagerScrollView.isScrollEnabled = !zoomed && !isClosing && !curlsPages
+        let shares = [-1, 1].contains { slidesWithinOpening(from: focusSpread, to: focusSpread + $0) }
+        let isFree = !pagerScrollView.isTracking || tapRecognizer.isReleasing
+        if !fits || isFree { paperFits = fits }
+        if shares || isFree { stripSharesSwipes = shares }
+        pagerScrollView.isScrollEnabled = !zoomed && !isClosing && (!curlsPages || stripSharesSwipes)
         curl?.pan.isEnabled = !zoomed && !isClosing && curlsPages
         if curlsPages { curl?.rest(at: reportedSpread) }
     }
@@ -1300,6 +1335,7 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
     }
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if let pan = curl?.pan, gestureRecognizer === pan { return !stripTakes(pan) }
         guard gestureRecognizer === closeRecognizer else { return true }
         // Of a quick swipe UIKit knows the way so far but no speed yet (0, 0),
         // of a slow one the speed but no way.
@@ -1458,6 +1494,10 @@ extension ReaderPagerController: PageCurlHost {
     /// empty, whatever small picture the caches still have.
     private func isEmptied(_ page: Int) -> Bool {
         spreadViews.values.contains { $0.isEmptied(ofPage: page) }
+    }
+
+    func curlLifts(from spread: Int, forward: Bool) -> Bool {
+        !slidesWithinOpening(from: spread, to: spread + (forward ? 1 : -1))
     }
 
     func curlWillFollowFinger() {
@@ -1737,6 +1777,13 @@ final class ReaderRootView: UIView {
 final class PagerScrollView: UIScrollView {
     var onAccessibilityTurn: ((TapIntent) -> Void)?
     var readingDirection: ReadingDirection = .rightToLeft
+    /// Asked as the strip's own pan is about to begin.
+    var takesSwipe: ((UIPanGestureRecognizer) -> Bool)?
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard super.gestureRecognizerShouldBegin(gestureRecognizer) else { return false }
+        return gestureRecognizer !== panGestureRecognizer || takesSwipe?(panGestureRecognizer) ?? true
+    }
 
     override func accessibilityIncrement() {
         onAccessibilityTurn?(.next)
