@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # test_ios_ui_test.sh — regression tests for infra_failure() in ios-ui-test.sh:
-# which failed runs get a second attempt.
+# which failed runs get a second attempt. (From claude/ci-macos-requeue.)
 #
 # Usage: bash .github/scripts/test_ios_ui_test.sh
 #
@@ -11,8 +11,8 @@
 set -uo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
+# Left to the system to clear: a few KB in the temporary directory.
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/ios-ui-test.XXXXXX")" || exit 1
-trap 'rm -rf "$TMP"' EXIT
 
 passed=0
 failed=0
@@ -54,18 +54,16 @@ HANG="Failed to get matching snapshots: Timed out while evaluating UI query."
 
 expect red "an assertion" "$(console "$ASSERT")" "$ASSERT"
 expect retry "an app that went away" "$(console "$LOST")" "$LOST"
-expect retry "an app that stopped answering" "$(console "$HANG")" "$HANG"
 expect retry "an app that did not launch" "" \
   "Failed to launch dev.bookq.reader" "The app does not have a process ID"
 expect red "no failure message at all" "** TEST EXECUTE FAILED **"
+# A screen that is too slow could pass the second time.
+expect red "an app that stopped answering" "$(console "$HANG")" "$HANG"
 
 # One test must not speak for the others.
 expect red "an assertion beside an app that went away" \
   "$(console "$ASSERT")
 $(console "$LOST")" "$ASSERT" "$LOST"
-expect red "an assertion beside an app that stopped answering" \
-  "$(console "$ASSERT")
-$(console "$HANG")" "$ASSERT" "$HANG"
 expect red "an assertion that quotes a signature" \
   "$(console "XCTAssertEqual failed: (\"encountered an error\") is not equal to (\"\")")" \
   'XCTAssertEqual failed: ("encountered an error") is not equal to ("")'
@@ -80,6 +78,9 @@ expect red "a signature in the steps of a test" \
 expect red "a signature in the app's own log" \
   "2026-12-25 01:29:50.775607+0000 Bookq[18374:64783] [Default] sync encountered an error
 2026-12-25 01:29:50.77 Bo2026-12-25 01:29:50.78 Bookq[18374:63079] [Default] sync encountered an error" "$ASSERT"
+expect red "a signature in what the app prints" \
+  "[bookq] pair: timed out waiting for the seat
+), NSLocalizedDescripti[bookq] sync encountered an error" "$ASSERT"
 
 # What xcodebuild says about the session counts whatever the tests recorded.
 expect retry "the test runner went away" "Lost connection to the test runner" "$ASSERT"
@@ -87,6 +88,11 @@ expect retry "testmanagerd went away" \
   "2026-12-25 01:29:50.775 xcodebuild[12151:45050] [MT] Lost connection to testmanagerd" "$ASSERT"
 expect retry "the runner did not start" \
   "BookqUITests-Runner (18166) encountered an error (Failed to install or launch the test runner.)"
+for error in 'Error Domain=com.apple.CoreSimulator.SimError Code=405 "Unable to boot"' \
+  "CoreSimulatorService connection became invalid.  Simulator services will no longer be available." \
+  "The connection to service named com.apple.CoreSimulator.CoreSimulatorService was invalidated"; do
+  expect retry "$error" "$error" "$ASSERT"
+done
 
 # grep stops at the first match, long before the end of a real log.
 expect retry "a signature at the head of a long log" \
@@ -97,9 +103,13 @@ $(yes 'Test Case passed' | head -200000)" "$ASSERT"
 expect retry "a log with a NUL in it" "@
 Lost connection to testmanagerd" "$ASSERT"
 
-# Runtime paths are in every log.
+# Runtime paths are in every log; the objc warning comes with every run.
 expect red "a simulator path" \
   "/Library/Developer/CoreSimulator/Volumes/iOS_24B/com.apple.CoreSimulator.SimRuntime.iOS-27-2" "$ASSERT"
+expect red "the warning about two classes" \
+  "objc[21146]: Class UIAccessibilityLoaderWebShared is implemented in both /private/var/run/mnt/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 27.2.simruntime/a (0x1) and /b (0x2)." "$ASSERT"
+expect red "the service's own path" \
+  "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/XPCServices/com.apple.CoreSimulator.CoreSimulatorService.xpc" "$ASSERT"
 
 echo "passed: $passed, failed: $failed"
 [ "$failed" -eq 0 ]

@@ -37,7 +37,7 @@ idb ui swipe 78 500 138 502 --duration 0.12 --udid $UD
 ## 3. 検証ループの型
 
 ```bash
-xcrun simctl openurl booted "http://127.0.0.1:8094/?perf=1#/view/...?p=0"
+./scripts/open-simulator.sh "http://127.0.0.1:8094/?perf=1#/view/...?p=0"
 sleep 6
 idb ui tap 78 500 --udid $UD # 静止タップ
 sleep 1.2

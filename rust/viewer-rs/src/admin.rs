@@ -322,6 +322,21 @@ async fn admin_member_action(st: AppState, req: Request<Body>, action: MemberAct
             return admin_internal_error("user update failed");
         }
     };
+    // Not those of an admin, who stays one (`AdminProtected`).
+    if matches!(
+        change,
+        users::Change::Disabled | users::Change::AlreadyDisabled
+    ) {
+        // Refresh tokens as well, or enabling the member again would bring back
+        // the sign-ins of a lost device.
+        if let Some(flow) = st.auth_flow.clone() {
+            let email = target_email.clone();
+            let ended = tokio::task::spawn_blocking(move || flow.revoke(&email)).await;
+            if !matches!(ended, Ok(Ok(_))) {
+                tracing::warn!(email = %target_email, "could not end the member's sign-ins");
+            }
+        }
+    }
     if matches!(action, MemberAction::Disable) && matches!(change, users::Change::Disabled) {
         // Grants are bearer material, not capability lookups — a disable
         // must revoke them outright or disable→re-enable would resurrect

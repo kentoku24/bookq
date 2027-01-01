@@ -12,7 +12,7 @@ xcrun simctl list devicetypes | grep iPad
 
 # 複数 Booted の確認
 xcrun simctl list | grep Booted
-xcrun simctl shutdown <UDID>  # 不要な Simulator を落とす
+python3 scripts/mac_lease.py run --device <UDID> -- xcrun simctl shutdown <UDID>  # 不要な Simulator を落とす
 ```
 
 複数台が `Booted` だと `openurl booted` はいずれか1台に解決される。ヘルパーは複数 boot 時に警告を出す。

@@ -21,7 +21,7 @@ use serde::Serialize;
 #[cfg(test)]
 use serde_json::Value;
 use sha1::{Digest, Sha1};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{watch, Mutex, Notify};
 
 use crate::tree;
 use bookq_core::{ComicRec, FsDir};
@@ -33,6 +33,8 @@ const FOLDERS_CACHE_CONTROL: &str = "private, max-age=60";
 /// accumulate unboundedly. On overflow the whole map is cleared (amortized;
 /// entries re-mint on demand) so the cap is hard.
 const BODY_CACHE_CAP: usize = 64 * 1024 * 1024;
+/// How often an index looks for what could not be read for it.
+const UNREAD_TRIED_SECS: u64 = 60;
 
 pub struct IndexState {
     /// `metadata_index_cache` — check-and-swap only, never held over a build.
@@ -47,7 +49,13 @@ pub struct IndexState {
     /// A schedule request that arrived mid-refresh — the running task
     /// re-scans once more instead of dropping the mutation for a TTL.
     refresh_pending: AtomicBool,
+    /// The full rebuild that was asked for and has not begun: who asks
+    /// meanwhile gets its answer too.
+    next_rebuild: Mutex<Option<watch::Receiver<RebuildAnswer>>>,
 }
+
+/// `None` until the rebuild is over, then what came of it.
+type RebuildAnswer = Option<Option<RebuildResult>>;
 
 pub struct CacheData {
     /// Physical classified directory skeleton behind `tree`. Kept so a
@@ -72,6 +80,10 @@ pub struct CacheData {
     pub generation: i64,
     /// `signature` — the post-scan compute_signature the next expiry gates on.
     pub signature: Option<String>,
+    /// The folders and archives that could not be read for it.
+    pub(crate) unread: Vec<PathBuf>,
+    /// When they were last tried, in epoch seconds.
+    tried: AtomicU64,
     /// `folders_body_cache` — (key_ns, path, depth) → (body, etag). Lives
     /// per-swap; an in-place timestamp re-stamp keeps the tree identical so
     /// hits stay semantically correct. `key_ns` mirrors Python's namespace
@@ -100,7 +112,13 @@ impl CacheData {
         // Once built, the index is event/manual-refresh driven rather than
         // periodically re-crawled. A zero stamp is reserved for the startup
         // snapshot verification and explicit write invalidation paths.
-        self.timestamp() != 0.0
+        self.timestamp() != 0.0 && !self.is_empty()
+    }
+    /// An unmounted drive leaves an empty folder, and nothing tells when it is back.
+    /// Whoever reads an index of nothing has the library looked at.
+    fn is_empty(&self) -> bool {
+        let fs = &self.fs;
+        fs.files.is_empty() && fs.archives.is_empty() && fs.pdfs.is_empty() && fs.subdirs.is_empty()
     }
 }
 
@@ -119,11 +137,12 @@ impl IndexState {
             updating: Mutex::new(()),
             refreshing: Mutex::new(false),
             refresh_pending: AtomicBool::new(false),
+            next_rebuild: Mutex::new(None),
         }
     }
 
     /// Current cache whatever its freshness (None = cold).
-    async fn current(&self) -> Option<Arc<CacheData>> {
+    pub(crate) async fn current(&self) -> Option<Arc<CacheData>> {
         self.cache.lock().await.clone()
     }
 
@@ -132,6 +151,23 @@ impl IndexState {
         let st = self.clone();
         tokio::spawn(async move {
             let _ = ensure_tree_and_index(&st, &library).await;
+        });
+    }
+
+    /// Nothing tells when what could not be read for the index can be read again, so
+    /// that is tried now and then while somebody reads. Then the index is made again.
+    fn try_unread(self: &Arc<Self>, c: &Arc<CacheData>, library: &Path) {
+        let (now, tried) = (now_secs() as u64, c.tried.load(Ordering::Relaxed));
+        if c.unread.is_empty() || now.saturating_sub(tried) < UNREAD_TRIED_SECS {
+            return;
+        }
+        c.tried.store(now, Ordering::Relaxed);
+        let (st, c, library) = (self.clone(), c.clone(), library.to_path_buf());
+        tokio::spawn(async move {
+            let is_any_open = move || c.unread.iter().any(|p| !crate::serve::is_closed(p));
+            if let Ok(true) = tokio::task::spawn_blocking(is_any_open).await {
+                st.schedule_refresh(&library);
+            }
         });
     }
 
@@ -178,6 +214,13 @@ impl IndexState {
     }
 }
 
+/// The signature that vouches for a tree, from those taken before its scan and
+/// beside it. There is none when the scan had a gap (`beside` is `None` then), or
+/// when they differ: a share may have been away for a moment.
+fn vouching(before: Option<String>, beside: Option<String>) -> Option<String> {
+    beside.filter(|beside| before.as_ref() == Some(beside))
+}
+
 /// `_background_index_refresh` — signature gate outside the lock; an
 /// unchanged tree re-stamps in place, a verified change swaps with prev+1.
 async fn background_index_refresh(st: &IndexState, library: &Path) {
@@ -211,12 +254,15 @@ async fn background_index_refresh(st: &IndexState, library: &Path) {
     let _write = st.updating.lock().await;
     let built = tokio::task::spawn_blocking({
         let d = library.to_path_buf();
-        move || build_cache(&d)
+        move || build_cache(&d, Some(&cur.fs))
     })
     .await
     .ok()
     .flatten();
-    let Some(mut data) = built else { return }; // failure keeps old cache
+    // Failure keeps the old cache, and so does a library that is away.
+    let Some(mut data) = built.filter(|data| !data.is_empty()) else {
+        return;
+    };
     {
         let mut c = st.cache.lock().await;
         if matches!(&*c, Some(d) if d.fresh()) {
@@ -230,7 +276,7 @@ async fn background_index_refresh(st: &IndexState, library: &Path) {
             !tree::cache_content_equal(&old.tree, &old.facets, &data.tree, &data.facets)
         });
         data.generation = if changed { prev_gen + 1 } else { prev_gen };
-        data.signature = sig;
+        data.signature = vouching(sig, data.signature);
         snapshot_save(&data);
         *c = Some(Arc::new(data));
     }
@@ -244,6 +290,10 @@ async fn background_index_refresh(st: &IndexState, library: &Path) {
 /// reorganised archives while we were down) → full rebuild + prev+1 swap.
 /// Self-healing with a brief stale window — semantically a TTL expiry.
 fn snapshot_path() -> PathBuf {
+    if cfg!(test) {
+        // They run side by side, each with a library of its own.
+        return PathBuf::from("/nonexistent/index-snapshot.json");
+    }
     PathBuf::from(std::env::var("BOOKQ_STATE_DIR").unwrap_or_else(|_| "/var/lib/bookq".into()))
         .join("index-snapshot.json")
 }
@@ -252,9 +302,14 @@ fn snapshot_path() -> PathBuf {
 // library-boundary check. The FS signature hashes names+stat only, so a
 // v1 snapshot would keep serving the old (listable-but-unservable)
 // classification until the library itself changed.
-const SNAPSHOT_VERSION: i64 = 3;
+// v4: names inside a ZIP are read differently (`archive::zip_names`), and the
+// signature does not see that either.
+const SNAPSHOT_VERSION: i64 = 4;
+/// Still understood, but not up to date: shown until the rebuild it causes is
+/// done. Its generation goes on, or `since=` of an open page could match by chance.
+const SNAPSHOT_VERSION_OUTDATED: i64 = 3;
 
-fn snapshot_save(c: &CacheData) {
+fn snapshot_bytes(c: &CacheData) -> Option<Vec<u8>> {
     // #322: borrowed serialization — `json!` here used to deep-clone the
     // whole tree + comics on every refresh.
     struct Snap<'a> {
@@ -263,7 +318,7 @@ fn snapshot_save(c: &CacheData) {
     impl Serialize for Snap<'_> {
         fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
             use serde::ser::SerializeMap;
-            let mut m = s.serialize_map(Some(6))?;
+            let mut m = s.serialize_map(Some(7))?;
             m.serialize_entry("version", &SNAPSHOT_VERSION)?;
             m.serialize_entry("generation", &self.c.generation)?;
             m.serialize_entry("signature", &self.c.signature)?;
@@ -278,10 +333,15 @@ fn snapshot_save(c: &CacheData) {
             )?;
             m.serialize_entry("comics", &self.c.comics)?;
             m.serialize_entry("fs", &self.c.fs)?;
+            m.serialize_entry("unread", &self.c.unread)?;
             m.end()
         }
     }
-    let Ok(bytes) = serde_json::to_vec(&Snap { c }) else {
+    serde_json::to_vec(&Snap { c }).ok()
+}
+
+fn snapshot_save(c: &CacheData) {
+    let Some(bytes) = snapshot_bytes(c) else {
         return;
     };
     let path = snapshot_path();
@@ -292,6 +352,10 @@ fn snapshot_save(c: &CacheData) {
 }
 
 fn snapshot_load() -> Option<CacheData> {
+    snapshot_parse(&std::fs::read(snapshot_path()).ok()?)
+}
+
+fn snapshot_parse(bytes: &[u8]) -> Option<CacheData> {
     #[derive(serde::Deserialize)]
     struct Snap {
         version: i64,
@@ -300,14 +364,17 @@ fn snapshot_load() -> Option<CacheData> {
         tree: Vec<tree::NodeDe>,
         comics: Vec<ComicRec>,
         fs: FsDir,
+        #[serde(default)]
+        unread: Vec<PathBuf>,
     }
-    let bytes = std::fs::read(snapshot_path()).ok()?;
     // #322: one-shot parse into typed nodes (was envelope-Value + per-field
     // from_value — a second full-tree clone at boot).
-    let v: Snap = serde_json::from_slice(&bytes).ok()?;
-    if v.version != SNAPSHOT_VERSION {
-        return None;
-    }
+    let v: Snap = serde_json::from_slice(bytes).ok()?;
+    let signature = match v.version {
+        SNAPSHOT_VERSION => v.signature,
+        SNAPSHOT_VERSION_OUTDATED => None,
+        _ => return None,
+    };
     let mut interner = tree::Interner::default();
     let tree: Vec<tree::Node> = v
         .tree
@@ -324,7 +391,9 @@ fn snapshot_load() -> Option<CacheData> {
         // which re-walks the signature and rebuilds only on a real change.
         timestamp_micros: AtomicU64::new(0),
         generation: v.generation,
-        signature: v.signature,
+        signature,
+        unread: v.unread,
+        tried: AtomicU64::new(0),
         body_cache: Mutex::new(HashMap::new()),
         body_bytes: AtomicU64::new(0),
     })
@@ -336,6 +405,7 @@ fn snapshot_load() -> Option<CacheData> {
 /// same rule as the background path — verified signature change bumps
 /// `prev+1`, otherwise `prev` — so `since=` tokens stay honest about a
 /// tree that actually changed.
+#[derive(Clone)]
 pub struct RebuildResult {
     pub folders: usize,
     pub generation: i64,
@@ -343,9 +413,10 @@ pub struct RebuildResult {
 }
 
 async fn force_rebuild_inner(st: &Arc<IndexState>, library: &Path) -> Option<RebuildResult> {
+    let last = st.current().await;
     let mut data = tokio::task::spawn_blocking({
         let d = library.to_path_buf();
-        move || build_cache_authoritative(&d)
+        move || build_cache_authoritative(&d, last.as_ref().map(|c| &c.fs))
     })
     .await
     .ok()
@@ -370,9 +441,31 @@ async fn force_rebuild_inner(st: &Arc<IndexState>, library: &Path) -> Option<Reb
     Some(result)
 }
 
+/// The rebuild goes on when the caller hangs up: a big library takes longer
+/// than the app or a proxy waits, and what was read would be thrown away, each
+/// time anew. As nobody takes a rebuild back then, those that wait for their
+/// turn are one. A rebuild that has begun may have passed by what the caller
+/// changed just now, so it is not joined.
 pub async fn force_rebuild_detailed(st: &Arc<IndexState>, library: &Path) -> Option<RebuildResult> {
-    let _write = st.updating.lock().await;
-    force_rebuild_inner(st, library).await
+    let mut answer = {
+        let mut next = st.next_rebuild.lock().await;
+        match &*next {
+            Some(waiting) => waiting.clone(),
+            None => {
+                let (tell, answer) = watch::channel(None);
+                *next = Some(answer.clone());
+                let (st, library) = (st.clone(), library.to_path_buf());
+                tokio::spawn(async move {
+                    let _write = st.updating.lock().await;
+                    *st.next_rebuild.lock().await = None;
+                    let _ = tell.send(Some(force_rebuild_inner(&st, &library).await));
+                });
+                answer
+            }
+        }
+    };
+    let result = answer.wait_for(Option::is_some).await.ok()?;
+    result.clone().flatten()
 }
 
 pub struct ScopedRefresh {
@@ -387,7 +480,20 @@ pub struct ScopedRefresh {
 /// memoized archive listings/metadata parses absorb unchanged works. If the
 /// path cannot be patched consistently (or no cache exists yet), fall back
 /// to the existing full rebuild so correctness never depends on path hints.
+/// Like that one, it is finished when the caller hangs up.
 pub async fn refresh_path(
+    st: &Arc<IndexState>,
+    library: &Path,
+    rel: &str,
+) -> Option<ScopedRefresh> {
+    let (st, library, rel) = (st.clone(), library.to_path_buf(), rel.to_string());
+    tokio::spawn(async move { refresh_path_inner(&st, &library, &rel).await })
+        .await
+        .ok()
+        .flatten()
+}
+
+async fn refresh_path_inner(
     st: &Arc<IndexState>,
     library: &Path,
     rel: &str,
@@ -415,6 +521,12 @@ pub async fn refresh_path(
             partial: false,
         });
     };
+    // Those outside the path are as they were.
+    let path = library.join(rel.trim_matches('/'));
+    let elsewhere = cur.unread.iter().filter(|p| !p.starts_with(&path));
+    let elsewhere = elsewhere.filter(|p| !data.unread.contains(p));
+    let elsewhere: Vec<_> = elsewhere.cloned().collect();
+    data.unread.extend(elsewhere);
     let changed = !tree::cache_content_equal(&cur.tree, &cur.facets, &data.tree, &data.facets);
     let folders = data.comics.len();
     {
@@ -464,6 +576,8 @@ fn finish_cache(
         timestamp_micros: AtomicU64::new((now_secs() * 1e6) as u64),
         generation,
         signature,
+        unread: std::mem::take(&mut interner.unread),
+        tried: AtomicU64::new(now_secs() as u64),
         body_cache: Mutex::new(HashMap::new()),
         body_bytes: AtomicU64::new(0),
     }
@@ -479,7 +593,12 @@ fn build_cache_from_fs(library: &Path, fs: FsDir, signature: Option<String>) -> 
 }
 
 /// `_scan_and_rebuild` — full tree + metadata + attaches in one walk.
-fn build_cache_inner(library: &Path, authoritative_media: bool) -> Option<CacheData> {
+/// `last` is the tree there was before.
+fn build_cache_inner(
+    library: &Path,
+    last: Option<&FsDir>,
+    authoritative_media: bool,
+) -> Option<CacheData> {
     // The signature walk is independent of the scan/metadata walk — run it
     // on its own thread so the two full-tree traversals overlap instead of
     // serialising back to back (each is a complete stat-walk of the volume).
@@ -488,7 +607,11 @@ fn build_cache_inner(library: &Path, authoritative_media: bool) -> Option<CacheD
         std::thread::spawn(move || bookq_core::tree_signature(&d))
     };
     let mut interner = tree::Interner::default();
-    let fs = bookq_core::scan_fs(library)?;
+    let scan = bookq_core::scan_fs_report(library)?;
+    let (mut fs, closed) = (scan.tree, scan.closed);
+    if let Some(last) = last {
+        tree::keep_closed(&mut fs, library, &closed, last);
+    }
     if authoritative_media {
         // Explicit full refreshes are authoritative. The scan already knows
         // every media path, so drop their memos before assembly without any
@@ -498,16 +621,20 @@ fn build_cache_inner(library: &Path, authoritative_media: bool) -> Option<CacheD
         tree::invalidate_metadata_prefix("");
     }
     let t = tree::assemble_tree(&fs, library, &mut interner);
-    let signature = signature_walk.join().ok().flatten();
+    interner.unread.extend(closed);
+    let has_gap = !interner.unread.is_empty();
+    // The signature describes the disk, not the scan. Beside a tree with a gap it
+    // would vouch for the gap, also after a restart, once the folder is back.
+    let signature = signature_walk.join().ok().flatten().filter(|_| !has_gap);
     Some(finish_cache(library, fs, t, &mut interner, signature))
 }
 
-fn build_cache(library: &Path) -> Option<CacheData> {
-    build_cache_inner(library, false)
+fn build_cache(library: &Path, last: Option<&FsDir>) -> Option<CacheData> {
+    build_cache_inner(library, last, false)
 }
 
-fn build_cache_authoritative(library: &Path) -> Option<CacheData> {
-    build_cache_inner(library, true)
+fn build_cache_authoritative(library: &Path, last: Option<&FsDir>) -> Option<CacheData> {
+    build_cache_inner(library, last, true)
 }
 
 pub enum Ensure {
@@ -524,9 +651,14 @@ pub enum Ensure {
 pub async fn ensure_tree_and_index(st: &Arc<IndexState>, library: &PathBuf) -> Ensure {
     if let Some(c) = st.current().await {
         if c.fresh() {
+            st.try_unread(&c, library);
             return Ensure::Fresh(c);
         }
-        st.schedule_refresh(library);
+        // The refresh that runs will do. Another pass, as after a write, would be
+        // followed by the next for as long as anyone reads.
+        if !*st.refreshing.lock().await {
+            st.schedule_refresh(library);
+        }
         return Ensure::Stale(c);
     }
     enum Role {
@@ -588,7 +720,7 @@ pub async fn ensure_tree_and_index(st: &Arc<IndexState>, library: &PathBuf) -> E
 
 /// Builder branch: scan outside the lock, swap under it, wake the waiters.
 async fn build_and_serve(st: &Arc<IndexState>, library: PathBuf, done: Arc<Notify>) -> Ensure {
-    let built = tokio::task::spawn_blocking(move || build_cache(&library))
+    let built = tokio::task::spawn_blocking(move || build_cache(&library, None))
         .await
         .ok()
         .flatten();
@@ -967,6 +1099,14 @@ pub async fn ensure_tree_and_index_wait(
     st.current().await
 }
 
+/// The index is what was saved of it, as after a restart.
+#[cfg(test)]
+pub(crate) async fn restart(st: &IndexState) {
+    let mut c = st.cache.lock().await;
+    let saved = snapshot_bytes(c.as_ref().unwrap()).unwrap();
+    *c = Some(Arc::new(snapshot_parse(&saved).unwrap()));
+}
+
 /// Test-only CacheData carrying just `comics` — search/facets unit tests
 /// exercise the index consumers without a real tree/signature.
 #[cfg(test)]
@@ -984,6 +1124,8 @@ pub(crate) fn test_cache_data(comics: Vec<ComicRec>) -> CacheData {
         timestamp_micros: AtomicU64::new((now_secs() * 1e6) as u64),
         generation: 1,
         signature: None,
+        unread: Vec::new(),
+        tried: AtomicU64::new(0),
         body_cache: Mutex::new(HashMap::new()),
         body_bytes: AtomicU64::new(0),
     }
@@ -1008,6 +1150,8 @@ mod tests {
             timestamp_micros: AtomicU64::new((now_secs() * 1e6) as u64),
             generation,
             signature: None,
+            unread: Vec::new(),
+            tried: AtomicU64::new(0),
             body_cache: Mutex::new(HashMap::new()),
             body_bytes: AtomicU64::new(0),
         })
@@ -1149,13 +1293,146 @@ mod tests {
         d
     }
 
+    #[test]
+    fn an_index_that_read_names_differently_is_only_shown_until_the_next() {
+        let of = |version: i64| {
+            let snapshot = serde_json::json!({
+                "version": version, "generation": 7, "signature": "abc", "tree": [],
+                "comics": [], "fs": {"files": [], "archives": [], "pdfs": [], "subdirs": []},
+            });
+            let data = snapshot_parse(&serde_json::to_vec(&snapshot).unwrap())?;
+            Some((data.generation, data.signature))
+        };
+        assert_eq!(of(SNAPSHOT_VERSION), Some((7, Some("abc".into()))));
+        // Without a signature nothing vouches for it: it is made again.
+        assert_eq!(of(SNAPSHOT_VERSION_OUTDATED), Some((7, None)));
+        assert_eq!(of(2), None);
+        assert_eq!(of(SNAPSHOT_VERSION + 1), None);
+    }
+
+    #[test]
+    fn nothing_vouches_for_an_index_with_a_gap() {
+        use std::os::unix::fs::PermissionsExt;
+        let library = tmp_library("gap");
+        for series in ["open", "closed"] {
+            std::fs::create_dir(library.join(series)).unwrap();
+            std::fs::write(library.join(series).join("p1.png"), b"x").unwrap();
+        }
+        let closed = library.join("closed");
+        let mode = |mode| std::fs::set_permissions(&closed, PermissionsExt::from_mode(mode));
+        mode(0o000).unwrap();
+        // Root reads everything.
+        let is_closed = std::fs::read_dir(&closed).is_err();
+        let with_gap = build_cache(&library, None);
+        mode(0o755).unwrap();
+        let whole = build_cache(&library, None).unwrap();
+        let _ = std::fs::remove_dir_all(&library);
+
+        let with_gap = with_gap.expect("the rest can be read");
+        assert_eq!(with_gap.tree.len(), if is_closed { 1 } else { 2 });
+        assert_eq!(with_gap.signature.is_none(), is_closed);
+        assert_eq!(whole.tree.len(), 2);
+        assert!(whole.signature.is_some());
+    }
+
+    #[test]
+    fn nothing_vouches_for_an_archive_that_could_not_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let library = tmp_library("unread");
+        let page = [("1.png", b"x".to_vec())];
+        crate::thumbs::tests::write_zip(&library.join("a.zip"), &page);
+        std::fs::write(library.join("b.pdf"), b"1 0 obj << /Type /Page >> endobj").unwrap();
+        // Broken for good, and nothing to look at: that is all there is to know.
+        std::fs::write(library.join("c.zip"), b"no archive").unwrap();
+        std::fs::write(library.join("d.pdf"), b"no document").unwrap();
+        crate::thumbs::tests::write_zip(&library.join("e.zip"), &[("1.txt", b"x".to_vec())]);
+        for name in ["a.zip", "b.pdf"] {
+            let file = library.join(name);
+            let mode = |mode| std::fs::set_permissions(&file, PermissionsExt::from_mode(mode));
+            tree::invalidate_archive_listing(&file);
+            bookq_core::invalidate_pdf_page_count(&file);
+            mode(0o000).unwrap();
+            let is_closed = std::fs::File::open(&file).is_err();
+            let with_gap = build_cache(&library, None).unwrap();
+            mode(0o644).unwrap();
+            assert_eq!(with_gap.signature.is_none(), is_closed, "{name}");
+            let whole = build_cache(&library, None).unwrap();
+            assert!(whole.signature.is_some(), "{name}");
+            let folder = whole.tree.iter().find(|n| n.name() == name).unwrap();
+            assert_eq!(folder.as_folder().unwrap().children.len(), 1, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&library);
+    }
+
+    #[test]
+    fn only_a_library_that_stood_still_vouches_for_its_tree() {
+        let of = |s: &str| Some(s.to_string());
+        assert_eq!(vouching(of("a"), of("a")), of("a"));
+        assert_eq!(vouching(of("a"), of("b")), None);
+        assert_eq!(vouching(of("a"), None), None);
+        assert_eq!(vouching(None, of("a")), None);
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_was_closed_for_a_while_comes_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let library = tmp_library("reopened");
+        for series in ["open", "closed"] {
+            std::fs::create_dir(library.join(series)).unwrap();
+            std::fs::write(library.join(series).join("p1.png"), b"x").unwrap();
+        }
+        let closed = library.join("closed");
+        let mode = |mode| std::fs::set_permissions(&closed, PermissionsExt::from_mode(mode));
+        let st = Arc::new(IndexState::new());
+        *st.cache.lock().await = Some(Arc::new(build_cache(&library, None).unwrap()));
+        let refreshed = || async {
+            st.current().await.unwrap().mark_stale();
+            background_index_refresh(&st, &library).await;
+            st.current().await.unwrap()
+        };
+        mode(0o000).unwrap();
+        if std::fs::read_dir(&closed).is_err() {
+            let with_gap = refreshed().await;
+            // Known from before, it stays.
+            assert_eq!((with_gap.tree.len(), &with_gap.signature), (2, &None));
+            assert_eq!(with_gap.unread, [closed.clone()]);
+            // Whoever only reads meanwhile asks for no further pass.
+            with_gap.mark_stale();
+            *st.refreshing.lock().await = true;
+            ensure_tree_and_index(&st, &library).await;
+            tokio::task::yield_now().await;
+            assert!(!st.refresh_pending.load(Ordering::SeqCst));
+            *st.refreshing.lock().await = false;
+        }
+        // As after a start with the folder closed.
+        *st.cache.lock().await = Some(Arc::new(build_cache(&library, None).unwrap()));
+        mode(0o755).unwrap();
+        // A minute later the first who reads sets it going.
+        st.current()
+            .await
+            .unwrap()
+            .tried
+            .store(0, Ordering::Relaxed);
+        for _ in 0..500 {
+            ensure_tree_and_index(&st, &library).await;
+            if st.current().await.unwrap().signature.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let whole = st.current().await.unwrap();
+        assert_eq!(whole.tree.len(), 2);
+        assert!(whole.signature.is_some() && whole.unread.is_empty());
+        let _ = std::fs::remove_dir_all(&library);
+    }
+
     #[tokio::test]
     async fn scoped_then_full_rebuild_tracks_semantic_generation() {
         let library = tmp_library("generation");
         std::fs::create_dir_all(library.join("series")).unwrap();
         std::fs::write(library.join("series/p1.png"), b"x").unwrap();
         let st = Arc::new(IndexState::new());
-        let initial = build_cache(&library).unwrap();
+        let initial = build_cache(&library, None).unwrap();
         *st.cache.lock().await = Some(Arc::new(initial));
         let g0 = st.current().await.unwrap().generation;
 
@@ -1180,6 +1457,98 @@ mod tests {
         assert!(!noop.changed);
         assert_eq!(noop.generation, full.generation);
 
+        let _ = std::fs::remove_dir_all(&library);
+    }
+
+    /// A library of one work, its index, and a second work the index lacks.
+    async fn library_with_news(tag: &str) -> (PathBuf, Arc<IndexState>) {
+        let library = tmp_library(tag);
+        std::fs::create_dir(library.join("old")).unwrap();
+        std::fs::write(library.join("old/p1.png"), b"x").unwrap();
+        let st = Arc::new(IndexState::new());
+        *st.cache.lock().await = Some(Arc::new(build_cache(&library, None).unwrap()));
+        std::fs::create_dir(library.join("new")).unwrap();
+        std::fs::write(library.join("new/p1.png"), b"x").unwrap();
+        (library, st)
+    }
+
+    async fn ask_and_hang_up(asked: impl std::future::Future) {
+        let mut asked = std::pin::pin!(asked);
+        std::future::poll_fn(|cx| {
+            assert!(asked.as_mut().poll(cx).is_pending(), "answered at once");
+            std::task::Poll::Ready(())
+        })
+        .await;
+    }
+
+    /// Whether the index comes to hold both works within a few seconds.
+    async fn news_arrives(st: &IndexState) -> bool {
+        for _ in 0..500 {
+            if st.current().await.unwrap().tree.len() == 2 {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    /// The app gives up after a minute, and a big library takes longer: the
+    /// handler is dropped, and what was read until then must not be lost.
+    #[tokio::test]
+    async fn a_full_rebuild_is_finished_after_the_caller_hung_up() {
+        let (library, st) = library_with_news("hung-up-full").await;
+        ask_and_hang_up(force_rebuild_detailed(&st, &library)).await;
+        assert!(news_arrives(&st).await);
+        let _ = std::fs::remove_dir_all(&library);
+    }
+
+    #[tokio::test]
+    async fn a_scoped_refresh_is_finished_after_the_caller_hung_up() {
+        let (library, st) = library_with_news("hung-up-scoped").await;
+        ask_and_hang_up(refresh_path(&st, &library, "new")).await;
+        assert!(news_arrives(&st).await);
+        let _ = std::fs::remove_dir_all(&library);
+    }
+
+    /// Those who ask while a rebuild is still to begin share it: nobody who
+    /// hangs up takes theirs back any more, and each reads every archive.
+    #[tokio::test]
+    async fn those_who_ask_before_a_full_rebuild_begins_share_it() {
+        let (library, st) = library_with_news("shared").await;
+        let busy = st.updating.lock().await;
+        let ask = || {
+            let (st, library) = (st.clone(), library.clone());
+            tokio::spawn(async move { force_rebuild_detailed(&st, &library).await.unwrap() })
+        };
+        let asked = [ask(), ask(), ask()];
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        drop(busy);
+        for answer in asked {
+            // A rebuild of its own would find nothing new after the first.
+            assert!(answer.await.unwrap().changed);
+        }
+        let _ = std::fs::remove_dir_all(&library);
+    }
+
+    /// One that has begun may have passed by what was added since.
+    #[tokio::test]
+    async fn a_full_rebuild_that_has_begun_is_not_joined() {
+        let (library, st) = library_with_news("begun").await;
+        let ask = || {
+            let (st, library) = (st.clone(), library.clone());
+            tokio::spawn(async move { force_rebuild_detailed(&st, &library).await.unwrap() })
+        };
+        // It begins, and cannot go on without the cache.
+        let cache = st.cache.lock().await;
+        let begun = ask();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(st.updating.try_lock().is_err(), "it has not begun");
+        let late = ask();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        drop(cache);
+        assert!(begun.await.unwrap().changed);
+        // Its own: after the first there is nothing new to find.
+        assert!(!late.await.unwrap().changed);
         let _ = std::fs::remove_dir_all(&library);
     }
 }

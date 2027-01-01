@@ -20,7 +20,7 @@
 //! JWT's `sub` (see `auth.rs`). Unidentified callers never reach this file:
 //! main.rs delegates them upstream.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -36,19 +36,21 @@ use serde_json::Value;
 use sha2::Sha256;
 
 const POSITION_MAX_USERS: usize = 100;
-const POSITION_MAX_FOLDERS: usize = 512;
-const POSITION_TS_FUTURE_SLACK_MS: i64 = 300_000;
+/// One record per volume or chapter ever opened; a long serial filed by
+/// chapter alone can run to hundreds.
+const POSITION_MAX_FOLDERS: usize = 8192;
+pub(crate) const POSITION_TS_FUTURE_SLACK_MS: i64 = 300_000;
 const MAX_ROOT_LENGTH: usize = 2048;
 const BUSY_TIMEOUT_MS: i64 = 5000;
 
-fn now_secs() -> f64 {
+pub(crate) fn now_secs() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
 }
 
-fn json_response(status: StatusCode, body: &Value) -> Response {
+pub(crate) fn json_response(status: StatusCode, body: &Value) -> Response {
     let mut res = Response::builder()
         .status(status)
         .body(Body::from(serde_json::to_string(body).unwrap()))
@@ -90,8 +92,8 @@ const REJECTED: &str = "rejected";
 
 #[derive(Clone, Debug)]
 pub(crate) struct Rec {
-    folder: String,
-    page: i64,
+    pub(crate) folder: String,
+    pub(crate) page: i64,
     total: i64,
     ts: i64,
     tombstone: bool,
@@ -238,7 +240,7 @@ impl Slot {
             },
         );
         self.updated_at = now;
-        self.trim();
+        self.trim(POSITION_MAX_FOLDERS);
     }
 
     /// `delete_folder` — per-folder tombstone carrying the wiped ts.
@@ -278,10 +280,10 @@ impl Slot {
         self.next_seq = 0;
     }
 
-    /// `_trim` — bound the folder map; evict the least-recently-written
-    /// entry (first minimum in insertion order on updated_at ties).
-    fn trim(&mut self) {
-        while self.folders.len() > POSITION_MAX_FOLDERS {
+    /// Bound the folder map; evict the least-recently-written entry (first
+    /// minimum in insertion order on updated_at ties).
+    fn trim(&mut self, max: usize) {
+        while self.folders.len() > max {
             let stalest = self
                 .folders
                 .values()
@@ -304,8 +306,7 @@ impl Slot {
 
 /// `ReadingPositionStore` — SQLite persistence on the shared user-state
 /// DB. Every op is one IMMEDIATE transaction: load slot → apply book →
-/// rewrite the user's rows in insertion (seq) order so rowid reproduces
-/// dict order for the other backend's reads.
+/// write back the rows it touched; rowid keeps the insertion (seq) order.
 pub struct PositionStore {
     path: PathBuf,
     init: Mutex<bool>,
@@ -380,7 +381,16 @@ impl PositionStore {
         Ok(Some(slot))
     }
 
-    fn save_slot(conn: &rusqlite::Connection, user_key: &str, slot: &Slot) -> rusqlite::Result<()> {
+    /// Persist what the last operation on `slot` changed: `before` is the set
+    /// of folders that were stored, and every record it wrote carries the
+    /// slot's own `updated_at`. An upsert keeps the rowid, so first-insertion
+    /// order survives.
+    fn save_slot(
+        conn: &rusqlite::Connection,
+        user_key: &str,
+        slot: &Slot,
+        before: &HashSet<String>,
+    ) -> rusqlite::Result<()> {
         conn.execute(
             "INSERT INTO position_users (user_key, tombstone_ts, updated_at) \
              VALUES (?1, ?2, ?3) \
@@ -389,28 +399,36 @@ impl PositionStore {
              updated_at = excluded.updated_at",
             rusqlite::params![user_key, slot.tombstone_ts, slot.updated_at],
         )?;
-        conn.execute(
-            "DELETE FROM position_folders WHERE user_key = ?1",
-            [user_key],
-        )?;
-        let mut recs: Vec<&Rec> = slot.folders.values().collect();
+        for gone in before.iter().filter(|f| !slot.folders.contains_key(*f)) {
+            conn.execute(
+                "DELETE FROM position_folders WHERE user_key = ?1 AND folder = ?2",
+                [user_key, gone],
+            )?;
+        }
+        let mut recs: Vec<&Rec> = slot
+            .folders
+            .values()
+            .filter(|r| r.updated_at == slot.updated_at || !before.contains(&r.folder))
+            .collect();
         recs.sort_by_key(|r| r.seq);
+        let mut upsert = conn.prepare(
+            "INSERT INTO position_folders \
+             (user_key, folder, page, total, ts, tombstone, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             ON CONFLICT(user_key, folder) DO UPDATE SET \
+             page = excluded.page, total = excluded.total, ts = excluded.ts, \
+             tombstone = excluded.tombstone, updated_at = excluded.updated_at",
+        )?;
         for r in recs {
-            if r.tombstone {
-                conn.execute(
-                    "INSERT INTO position_folders \
-                     (user_key, folder, page, total, ts, tombstone, updated_at) \
-                     VALUES (?1, ?2, NULL, NULL, ?3, 1, ?4)",
-                    rusqlite::params![user_key, r.folder, r.ts, r.updated_at],
-                )?;
-            } else {
-                conn.execute(
-                    "INSERT INTO position_folders \
-                     (user_key, folder, page, total, ts, tombstone, updated_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
-                    rusqlite::params![user_key, r.folder, r.page, r.total, r.ts, r.updated_at],
-                )?;
-            }
+            upsert.execute(rusqlite::params![
+                user_key,
+                r.folder,
+                (!r.tombstone).then_some(r.page),
+                (!r.tombstone).then_some(r.total),
+                r.ts,
+                r.tombstone,
+                r.updated_at
+            ])?;
         }
         Ok(())
     }
@@ -444,6 +462,7 @@ impl PositionStore {
         let existing = Self::load_slot(&tx, user_key)?;
         let is_new_user = existing.is_none();
         let mut slot = existing.unwrap_or_default();
+        let before: HashSet<String> = slot.folders.keys().cloned().collect();
         let result = op(&mut slot);
         if result == STORED {
             if is_new_user {
@@ -453,7 +472,7 @@ impl PositionStore {
                     Self::evict_stalest_user(&tx)?;
                 }
             }
-            Self::save_slot(&tx, user_key, &slot)?;
+            Self::save_slot(&tx, user_key, &slot, &before)?;
         }
         tx.commit()?;
         Ok(result)
@@ -482,12 +501,52 @@ impl PositionStore {
         })
     }
 
-    pub fn delete_folder(&self, user_key: &str, folder: &str) -> rusqlite::Result<()> {
+    /// `old`: the names it had before, where a position may still be. What is wiped is
+    /// the newest of them.
+    pub fn delete_folder(
+        &self,
+        user_key: &str,
+        folder: &str,
+        old: &[String],
+    ) -> rusqlite::Result<()> {
         self.write(user_key, |slot| {
+            for old in old {
+                let Some(rec) = slot.folders.remove(old) else {
+                    continue;
+                };
+                if slot.folders.get(folder).is_none_or(|r| r.ts < rec.ts) {
+                    let folder = folder.to_string();
+                    let rec = Rec {
+                        folder: folder.clone(),
+                        ..rec
+                    };
+                    slot.folders.insert(folder, rec);
+                }
+            }
             slot.delete_folder(folder, now_secs());
             STORED
         })
         .map(|_| ())
+    }
+
+    /// The names that `folder` had before and that still have a position: its archive
+    /// was away when they were moved.
+    fn old_names(
+        &self,
+        user_key: &str,
+        folder: &str,
+        library: &Path,
+    ) -> rusqlite::Result<Vec<String>> {
+        let Some((_, inner)) = crate::serve::resolve_archive(library, folder) else {
+            return Ok(Vec::new());
+        };
+        let archive = folder.strip_suffix(&*inner).unwrap_or(folder);
+        let is_old = |old: &String| {
+            old.starts_with(archive)
+                && crate::serve::folder_now(library, old).is_some_and(|now| now == folder)
+        };
+        let all = self.list_positions(user_key, None)?.into_iter();
+        Ok(all.map(|r| r.folder).filter(is_old).collect())
     }
 
     pub fn delete_all(&self, user_key: &str) -> rusqlite::Result<()> {
@@ -496,6 +555,37 @@ impl PositionStore {
             STORED
         })
         .map(|_| ())
+    }
+
+    /// Move the positions in folders that go by another name now, which
+    /// `now_called` tells. Where both names have one, the newer stays.
+    pub fn rename(&self, now_called: impl Fn(&str) -> Option<String>) -> rusqlite::Result<usize> {
+        let mut conn = self.connect()?;
+        let folders = conn
+            .prepare("SELECT DISTINCT folder FROM position_folders")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        // The archives are read before the store is locked.
+        let renamed: Vec<_> = folders
+            .into_iter()
+            .filter_map(|old| now_called(&old).map(|new| (old, new)))
+            .collect();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut moved = 0;
+        for (old, new) in &renamed {
+            tx.execute(
+                "DELETE FROM position_folders AS old WHERE folder = ?1 AND EXISTS \
+                 (SELECT 1 FROM position_folders AS new WHERE new.user_key = old.user_key \
+                  AND new.folder = ?2 AND new.ts >= old.ts)",
+                [old, new],
+            )?;
+            moved += tx.execute(
+                "UPDATE OR REPLACE position_folders SET folder = ?2 WHERE folder = ?1",
+                [old, new],
+            )?;
+        }
+        tx.commit()?;
+        Ok(moved)
     }
 
     /// `?hard=1` equivalent — drop the whole slot incl. tombstones.
@@ -526,7 +616,7 @@ fn valid_folder_param(folder: &str) -> bool {
 }
 
 /// `_as_int` — JSON integer admits integral floats; bools stay rejected.
-fn as_int(v: &Value) -> Option<i64> {
+pub(crate) fn as_int(v: &Value) -> Option<i64> {
     if v.is_boolean() {
         return None;
     }
@@ -578,10 +668,17 @@ pub async fn list_positions(
     res
 }
 
+/// The folder a client means that has not looked at the tree since the names in
+/// this archive were misread.
+fn folder_meant(library: &Path, folder: String) -> String {
+    crate::serve::folder_now(library, &folder).unwrap_or(folder)
+}
+
 /// PUT /api/v1/reading-positions — per-folder LWW; body `{page,total,ts}`,
 /// folder from the query param (FastAPI contract).
 pub async fn put_position(
     store: std::sync::Arc<PositionStore>,
+    library: &Path,
     user_key: &str,
     folder: &str,
     body_bytes: &[u8],
@@ -608,11 +705,13 @@ pub async fn put_position(
         _ => return detail(StatusCode::BAD_REQUEST, "invalid ts"),
     };
     let key = user_key.to_string();
-    let folder = folder.to_string();
-    let result = tokio::task::spawn_blocking(move || store.put_v1(&key, &folder, page, total, ts))
-        .await
-        .ok()
-        .and_then(|r| r.ok());
+    let (library, folder) = (library.to_path_buf(), folder.to_string());
+    let result = tokio::task::spawn_blocking(move || {
+        store.put_v1(&key, &folder_meant(&library, folder), page, total, ts)
+    })
+    .await
+    .ok()
+    .and_then(|r| r.ok());
     match result {
         // REJECTED = far-future ts — the wrong-clock guard lives in the
         // book so py/rs cannot diverge on it.
@@ -627,6 +726,7 @@ pub async fn put_position(
 /// delete-all tombstone when `folder` is omitted.
 pub async fn delete_positions(
     store: std::sync::Arc<PositionStore>,
+    library: &Path,
     user_key: &str,
     folder: Option<&str>,
 ) -> Response {
@@ -637,8 +737,13 @@ pub async fn delete_positions(
     }
     let key = user_key.to_string();
     let folder = folder.map(|f| f.to_string());
+    let library = library.to_path_buf();
     let result = tokio::task::spawn_blocking(move || match folder {
-        Some(f) => store.delete_folder(&key, &f),
+        Some(f) => {
+            let now = folder_meant(&library, f);
+            let old = store.old_names(&key, &now, &library)?;
+            store.delete_folder(&key, &now, &old)
+        }
         None => store.delete_all(&key),
     })
     .await
@@ -1025,7 +1130,7 @@ pub async fn put_folder_visibility(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1062,6 +1167,52 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(stamped, USER_STATE_SCHEMA_VERSION);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn positions_follow_a_folder_to_its_new_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "bookq-pos-rename-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = PositionStore::new(&dir);
+        for (user, folder, page, ts) in [
+            ("a", "old", 5, 100),
+            ("a", "other", 1, 50),
+            ("b", "old", 6, 100),
+            ("b", "new", 7, 200),
+            ("c", "old", 8, 200),
+            ("c", "new", 9, 100),
+        ] {
+            store.put_v1(user, folder, page, 20, ts).unwrap();
+        }
+        store.put_v1("d", "old", 3, 20, 100).unwrap();
+        store.delete_folder("d", "old", &[]).unwrap();
+        let now_called = |folder: &str| (folder == "old").then(|| "new".to_string());
+        assert_eq!(store.rename(now_called).unwrap(), 3);
+        assert_eq!(store.rename(now_called).unwrap(), 0);
+        let kept = |user: &str| {
+            let mut all: Vec<_> = store
+                .list_positions(user, None)
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.folder, r.page))
+                .collect();
+            all.sort();
+            all
+        };
+        let one = |folder: &str, page| (folder.to_string(), page);
+        assert_eq!(kept("a"), [one("new", 5), one("other", 1)]);
+        assert_eq!(kept("b"), [one("new", 7)], "read since");
+        assert_eq!(kept("c"), [one("new", 8)]);
+        // What was wiped stays wiped under the new name.
+        assert_eq!(kept("d"), []);
+        assert_eq!(store.put_v1("d", "new", 3, 20, 100).unwrap(), "stale");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1146,34 +1297,55 @@ mod tests {
                             );
                         }
                     }
-                    "check" => {
-                        let recs = slot.list_positions(None);
-                        if let Some(len) = op.get("len").and_then(|v| v.as_u64()) {
-                            assert_eq!(recs.len() as u64, len, "{where_}: len");
-                        }
-                        if let Some(first) = op.get("first") {
-                            assert!(
-                                recs.first().is_some_and(|r| subset_match(first, r)),
-                                "{where_}: first mismatch"
-                            );
-                        }
-                        for f in op
-                            .get("absent")
-                            .and_then(|v| v.as_array())
-                            .into_iter()
-                            .flatten()
-                        {
-                            let f = f.as_str().unwrap();
-                            assert!(
-                                recs.iter().all(|r| r.folder != f),
-                                "{where_}: {f} should have been evicted"
-                            );
-                        }
-                    }
                     other => panic!("{where_}: unknown op {other:?}"),
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_full_book_forgets_what_was_written_longest_ago() {
+        let mut slot = Slot::default();
+        for (i, folder) in ["a", "b", "c", "a"].iter().enumerate() {
+            let ts = i as i64 + 1;
+            slot.put_v1(folder, i as i64, 50, ts, 1000.0 + i as f64);
+        }
+        slot.trim(2);
+        let mut left: Vec<&str> = slot.folders.keys().map(String::as_str).collect();
+        left.sort();
+        assert_eq!(left, ["a", "c"]);
+    }
+
+    /// Only the touched rows are written back, so what the others hold has to
+    /// come through a write, a removal and a wipe unharmed.
+    #[test]
+    fn a_write_leaves_the_other_folders_as_they_were() {
+        let dir = std::env::temp_dir().join(format!(
+            "bookq-position-rows-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let list = |s: &PositionStore| -> Vec<(String, i64, i64)> {
+            s.list_positions("u", None)
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.folder, r.page, r.ts))
+                .collect()
+        };
+        let s = PositionStore::new(&dir);
+        for (folder, page, ts) in [("a", 1, 10), ("b", 2, 20), ("c", 3, 30)] {
+            s.put_v1("u", folder, page, 50, ts).unwrap();
+        }
+        s.put_v1("u", "b", 9, 50, 40).unwrap();
+        s.delete_folder("u", "c", &[]).unwrap();
+        let s = PositionStore::new(&dir);
+        assert_eq!(list(&s), [("b".into(), 9, 40), ("a".into(), 1, 10)]);
+        s.delete_all("u").unwrap();
+        s.put_v1("u", "d", 1, 50, 50).unwrap();
+        assert_eq!(list(&PositionStore::new(&dir)), [("d".into(), 1, 50)]);
     }
 
     #[test]
@@ -1189,7 +1361,7 @@ mod tests {
         let store = PositionStore::new(&dir);
         assert_eq!(store.put_v1("a@x.com", "vol1", 3, 10, 100).unwrap(), STORED);
         store.put_v1("a@x.com", "vol2", 7, 10, 200).unwrap();
-        store.delete_folder("a@x.com", "vol1").unwrap();
+        store.delete_folder("a@x.com", "vol1", &[]).unwrap();
         // "Restart": a fresh store on the same file sees the same rows.
         let store2 = PositionStore::new(&dir);
         let recs = store2.list_positions("a@x.com", None).unwrap();
@@ -1296,7 +1468,7 @@ mod tests {
         let dir = pos_dir("hard");
         let store = PositionStore::new(&dir);
         store.put_v1("u@x.com", "a", 1, 10, 100).unwrap();
-        store.delete_folder("u@x.com", "a").unwrap();
+        store.delete_folder("u@x.com", "a", &[]).unwrap();
         // TEST_MODE reset: the whole slot incl. tombstones is dropped, so
         // an old-ts write that was STALE is accepted again.
         store.delete_user("u@x.com").unwrap();
@@ -1332,7 +1504,7 @@ mod tests {
         let store = PositionStore::new(&dir);
         store.put_v1("u@x.com", "a", 1, 10, 100).unwrap();
         store.put_v1("u@x.com", "b", 2, 10, 200).unwrap();
-        store.delete_folder("u@x.com", "a").unwrap();
+        store.delete_folder("u@x.com", "a", &[]).unwrap();
         // Unfiltered: only the live record remains.
         let all = store.list_positions("u@x.com", None).unwrap();
         assert_eq!(all.len(), 1);
@@ -1467,7 +1639,7 @@ mod tests {
             let store = store.clone();
             let folder = folder.to_string();
             let body = body.to_vec();
-            async move { put_position(store, "u@x.com", &folder, &body).await }
+            async move { put_position(store, Path::new(""), "u@x.com", &folder, &body).await }
         };
         // folder param validation
         for bad in ["", "/lead", "a\0b"] {
@@ -1549,12 +1721,15 @@ mod tests {
         store.put_v1("u@x.com", "a", 1, 10, 100).unwrap();
         store.put_v1("u@x.com", "b", 2, 10, 200).unwrap();
         // folder delete → tombstone; stale re-put rejected via handler
-        let (s, b) = resp_json(delete_positions(store.clone(), "u@x.com", Some("a")).await).await;
+        let (s, b) =
+            resp_json(delete_positions(store.clone(), Path::new(""), "u@x.com", Some("a")).await)
+                .await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b["status"], "ok");
         let (s, b) = resp_json(
             put_position(
                 store.clone(),
+                Path::new(""),
                 "u@x.com",
                 "a",
                 br#"{"page":9,"total":10,"ts":100}"#,
@@ -1565,11 +1740,14 @@ mod tests {
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b["status"], "stale");
         // invalid folder → 400
-        let (s, _) =
-            resp_json(delete_positions(store.clone(), "u@x.com", Some("/bad")).await).await;
+        let (s, _) = resp_json(
+            delete_positions(store.clone(), Path::new(""), "u@x.com", Some("/bad")).await,
+        )
+        .await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
         // delete-all
-        let (s, b) = resp_json(delete_positions(store.clone(), "u@x.com", None).await).await;
+        let (s, b) =
+            resp_json(delete_positions(store.clone(), Path::new(""), "u@x.com", None).await).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b["status"], "ok");
         assert!(store.list_positions("u@x.com", None).unwrap().is_empty());
@@ -1582,7 +1760,7 @@ mod tests {
 
     // ── visibility HTTP handlers ────────────────────────────────────────
 
-    fn vis_state(dir: &Path) -> crate::AppState {
+    pub(crate) fn vis_state(dir: &Path) -> crate::AppState {
         let index = std::sync::Arc::new(crate::folders::IndexState::new());
         let library = dir.join("lib");
         let registry = crate::reader_sync::Registry::new(index.clone(), library.clone(), None);
@@ -1614,6 +1792,8 @@ mod tests {
             session_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             csp_extra: Vec::new(),
             guest_redeem_limit: crate::guest::RedeemRateLimit::default(),
+            books: Default::default(),
+            reader_state: std::sync::Arc::new(crate::reader_state::Store::new(dir)),
         }
     }
 
@@ -1759,10 +1939,6 @@ mod tests {
         std::fs::create_dir_all(lib.join("secret")).unwrap();
         std::fs::write(lib.join("secret").join("cover.png"), b"png").unwrap();
         std::fs::write(lib.join("top.png"), b"png").unwrap();
-        // snapshot_path() falls back to /var/lib/bookq — a real
-        // index-snapshot.json there would replace the synthetic tree and
-        // make membership environment-dependent. Point it inside the tempdir.
-        std::env::set_var("BOOKQ_STATE_DIR", &dir);
         let st = vis_state(&dir);
         let owner = visibility_owner("u@x.com", "test-secret");
         let put = |body: &'static [u8]| {
@@ -1791,7 +1967,6 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         let (_, body) = resp_json(res).await;
         assert_eq!(body["hiddenRoots"], serde_json::json!([]));
-        std::env::remove_var("BOOKQ_STATE_DIR");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

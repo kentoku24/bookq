@@ -315,6 +315,46 @@ describe('applyUrlState (hashchange listener)', () => {
   });
 });
 
+describe('applyUrlState — a link to a folder in a ZIP by its old name', () => {
+  // `潮風` in UTF-8, as the server read it before.
+  const OLD = encodeURIComponent('µ╜«Θó¿');
+  const NEW = encodeURIComponent('潮風');
+
+  beforeEach(() => {
+    window.treeLoaded = true;
+    window.getNodeAt = (path) => (path === '棚/b.zip/潮風' ? { name: '潮風', children: [] } : null);
+  });
+
+  it('opens the page and leaves the new name in the address and the stack', () => {
+    window.loadImages = vi.fn();
+    const before = history.length;
+    setHash(`#/view/${encodeURIComponent('棚')}/b.zip/${OLD}?p=3&s=1`);
+    window.urlStackPush(location.pathname + location.hash);
+    window.dispatchEvent(new Event('hashchange'));
+    const now = `#/view/${encodeURIComponent('棚')}/b.zip/${NEW}?p=3&s=1`;
+    expect(location.hash).toBe(now);
+    expect(window.urlStack.at(-1)).toContain(now);
+    expect(history.length).toBe(before);
+    expect(window.loadImages).toHaveBeenCalledTimes(1);
+    expect(window.loadImages.mock.calls[0][0]).toBe('棚/b.zip/潮風');
+  });
+
+  it('does the same for a level of the tree', () => {
+    window.navigateToFolder = vi.fn();
+    setHash(`#/browse/${encodeURIComponent('棚')}/b.zip/${OLD}?v=list`);
+    window.dispatchEvent(new Event('hashchange'));
+    expect(location.hash).toBe(`#/browse/${encodeURIComponent('棚')}/b.zip/${NEW}?v=list`);
+  });
+
+  it('leaves a link alone that leads nowhere under any name', () => {
+    window.loadImages = vi.fn();
+    const gone = `#/view/gone.zip/${OLD}?p=1`;
+    setHash(gone);
+    window.dispatchEvent(new Event('hashchange'));
+    expect(location.hash).toBe(gone);
+  });
+});
+
 describe('applyUrlState — #/join/<code>?gt=<token> deep link', () => {
   function fireHash() {
     window.dispatchEvent(new Event('hashchange'));

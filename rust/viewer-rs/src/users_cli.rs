@@ -20,6 +20,7 @@
 use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
+use crate::refresh_tokens;
 use crate::state;
 use crate::users::{self, Change, Role, UserError, UserRow, UserStore};
 
@@ -279,7 +280,15 @@ pub(crate) fn run(args: &[String], state_dir: &Path) -> i32 {
         }
         Cmd::Remove { email } => {
             let display = users::display_email(&email);
-            match store.disable(&email) {
+            let disabled = store.disable(&email);
+            // Or adding the user again would bring back a lost device's sign-in.
+            if matches!(disabled, Ok(Change::Disabled | Change::AlreadyDisabled)) {
+                if let Err(e) = refresh_tokens::revoke(state_dir, &email) {
+                    eprintln!("error: disabled {display}, but not the apps' sign-ins: {e}");
+                    return EXIT_STORE;
+                }
+            }
+            match disabled {
                 Ok(Change::Disabled) => {
                     println!("disabled {display}");
                     EXIT_OK
@@ -434,7 +443,12 @@ mod tests {
         assert_eq!(rows[0].role, Role::Admin);
         assert!(rows[0].active());
 
+        let tokens = refresh_tokens::RefreshTokens::new(&dir, "key");
+        tokens
+            .put("phone", r#"["a@b.com","A",""]"#, 100.0, 1.0)
+            .unwrap();
         assert_eq!(run(&args(&["remove", display]), &dir), EXIT_OK);
+        assert_eq!(tokens.owner("phone", 2.0).unwrap(), None, "signed out");
         assert_eq!(run(&args(&["check", display]), &dir), EXIT_NOT_FOUND);
         let rows = UserStore::new(&dir).list().unwrap();
         assert!(!rows[0].active());

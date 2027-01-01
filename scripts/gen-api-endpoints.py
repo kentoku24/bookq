@@ -47,6 +47,11 @@ PATH_TO_KEY = {
     # unmapped-path gate stays exact.
     "/api/v1/auth/token": "authToken",
     "/api/v1/guest/redeem": "guestRedeem",
+    # The iOS app reads works and volumes, not the folder tree.
+    "/api/v1/works": "works",
+    "/api/v1/book": "book",
+    "/api/v1/book-previews": "bookPreviews",
+    "/api/v1/reader-state": "readerState",
 }
 
 # Deliberately outside the OpenAPI schema (include_in_schema=False).

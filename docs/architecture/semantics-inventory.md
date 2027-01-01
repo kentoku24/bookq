@@ -29,8 +29,8 @@ ADR 0002（サーバ解決）の進捗と、ADR 0003（クロスランタイム�
 | 4 | `work.chapters` | `catalog.rs::chapter_pages`（`conformance_vectors.rs` に**テスト内再実装**あり） | `app.js` `loadImages` 内 | `BookqCore/ReaderModel::chapters(for:)` | `ReaderWork::chapters` | server | `work-chapters`（4 言語） | 再実装は #521 で解消 |
 | 5 | `work.page-order` | `bookq-core/src/scans.rs::natural_cmp` / `sort_file_cmp` | — | — | — | server-only | — | |
 | 6 | `path.encode` | `thumbs.rs::unquote`（復号側） | `offline-core.js::encodePath` | `BookqCore/ImageURL::encodePath` | `core/api/ImagePath::encodePath` | server | `encode-path`（4 言語） | 0002 Phase 4: サーバが URL を発行 |
-| 7 | `layout.spread-plan` | `reader_sync/model.rs::build_spread_plan`（ペア専用。単独読書との等価性は未検証） | `viewer/spread.js::rebuildSpreads` | `BookqCore/ReaderModel::rebuildSpreads` | `ReaderWork::rebuildSpreads` | server（§2.4 が Go のとき） | `solo-spreads`（js/swift/kotlin） | #518 で判定。No-Go なら「解消予定の重複」として vectors 維持 |
-| 8 | `layout.chapter-padding` | 同上 | `viewer/spread.js::padChapterSpacers` | `BookqCore/ReaderModel::assemble` | `ReaderWork::assemble` | server（§2.4 が Go のとき） | `chapter-padding`（js/swift/kotlin） | 同上 |
+| 7 | `layout.spread-plan` | `reader_sync/model.rs::build_spread_plan`（ペア専用。単独読書との等価性は未検証） | `viewer/spread.js::rebuildSpreads` | 別の規則（`BookqCore/Spreads`。サーバーの手がかりと読者の直しで組む。#771） | `ReaderWork::rebuildSpreads` | server（§2.4 が Go のとき） | `solo-spreads`（js/kotlin/rust） | #518 で判定。No-Go なら「解消予定の重複」として vectors 維持 |
+| 8 | `layout.chapter-padding` | 同上 | `viewer/spread.js::padChapterSpacers` | `BookqCore/ReaderModel::assemble`（ずらし無しの規則だけ。#771） | `ReaderWork::assemble` | server（§2.4 が Go のとき） | `chapter-padding`（js/kotlin/rust） | 同上 |
 | 9 | `layout.page-mode` | — | `app.js` 内に inline（関数名なし） | `BookqCore/ReaderModel::pageMode(for:landscapeSpread:)` | `ReaderWork::pageMode` | platform-local | — | 画面の縦横・設定に依存 |
 | 10 | `layout.spread-anchor` | — | `app.js::getChapterSpreadRange` | `BookqCore/ReaderModel::chapterSpreadRange` | `ReaderWork::chapterSpreadRange` / `chapterStartSpread` | platform-local | — | スライダー等 UI 部品への写像。見開き表がサーバ化されても入力が変わるだけ |
 | 11 | `layout.viewport-fit` | — | `viewer/spread.js::spreadMetrics` | `BookqCore/ReaderModel::spreadFit`（呼び出しは `Reader/ReaderView` / `External/ExternalDisplayView`） | `ReaderWork::spreadFit` + `reader/ExtDisplay` | platform-local | — | 画面比・外部ディスプレイ |
@@ -84,7 +84,7 @@ ADR 0002（サーバ解決）の進捗と、ADR 0003（クロスランタイム�
 | 差異 | 記録場所 | 扱い |
 |---|---|---|
 | iOS は章跨ぎ操作を許可、web/Android は章内 clamp | `docs/ios-app.md` + 実装コメント | 入力（`ChapterPolicy.crossChapterTurns` 相当）として表現。章構成自体は 0002 でサーバ解決 |
-| sibling autoload の深さゲート | web `SIBLING_AUTOLOAD_MIN_DEPTH = 2`、iOS は #274 で一致済み | 差異は解消済み。`core/reader/ReaderWork.kt` 冒頭の「iOS drops that gate」は古い記述 |
+| sibling autoload の深さゲート | web `SIBLING_AUTOLOAD_MIN_DEPTH = 2`。iOS の単独読書は `BookqCore/ReadingOrder`（`docs/ios-app.md`「つなげて読む巻」） | iOS の単独読書だけ、深さを問わず同じ階層の巻をつなぐ（最上位の作品どうしは除く）。ペア読書の manifest（`catalog.rs::sibling_leaf_folders`）と、iOS が起動時に開く本の判定（`BookqCore/ResumeOpenTarget`）は深さ 2 以上のまま |
 | Android の `beyondViewportPageCount` | `docs/android-app.md` | platform-local（UI） |
 
 ## 6. 進捗

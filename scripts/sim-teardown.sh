@@ -54,14 +54,13 @@ fi
 live_xcodebuild=$(pgrep -f "xcodebuild.*test" | head -1 || true)
 
 # /tmp/bookq-sim-owners/u<uid>/<udid>.{lock,json} — verify.py の
-# SimulatorDriver と .github/scripts/ios-ui-test.sh が run 中に取得する
-# 所有権 (#596)。排他の真実は .lock の
+# SimulatorDriver が run 中に取得する所有権 (#596)。排他の真実は .lock の
 # flock(2) で、プロセス死亡時に kernel が自動解放する。json は {pid,label}
 # の表示用情報ファイル。このスクリプトも破壊操作の前に同じ flock を
 # ノンブロッキングで取得する — 取得できなければ生存 run が所有している
 # のでスキップ、取得できれば操作完了まで保持するため、チェックと操作の
 # 間に新しい run が claim する TOCTOU が起きない。--force で全て無視。
-SIM_OWNER_DIR="/tmp/bookq-sim-owners/u$(id -u)"
+SIM_OWNER_DIR="${BOOKQ_MAC_LEASE_OWNER_DIR:-/tmp/bookq-sim-owners/u$(id -u)}"
 
 # flock 取得 → 成功なら op を実行 (flock は open file description に
 # 紐付くので exec/子プロセスへ継承され、操作中ずっと保持される)。
@@ -73,25 +72,91 @@ import fcntl, json, os, signal, subprocess, sys
 
 owner_dir, udid, mode = sys.argv[1], sys.argv[2], sys.argv[3]
 rest = sys.argv[4:]
-try:
-    os.makedirs(owner_dir, exist_ok=True)
-    fd = os.open(os.path.join(owner_dir, udid + ".lock"),
-                 os.O_RDWR | os.O_CREAT, 0o644)
-except OSError as e:
-    print(f"owner lock open failed: {e}", file=sys.stderr)
-    sys.exit(2)
-try:
-    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-except OSError:
+
+
+def ppid_of(pid: int) -> int:
     try:
-        with open(os.path.join(owner_dir, udid + ".json")) as f:
-            info = json.load(f)
+        cp = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)],
+                            text=True, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, timeout=2)
+        return int(cp.stdout.strip()) if cp.returncode == 0 else 0
     except Exception:
-        info = {}
-    print("OWNER pid={} label={!r}".format(
-        info.get("pid"), info.get("label")), file=sys.stderr)
-    sys.exit(3)
-os.set_inheritable(fd, True)
+        return 0
+
+
+def process_is_descendant_of(pid: int, ancestor: int) -> bool:
+    seen = set()
+    current = pid
+    for _ in range(32):
+        if current == ancestor:
+            return True
+        if current <= 1 or current in seen:
+            return False
+        seen.add(current)
+        current = ppid_of(current)
+    return False
+
+
+def mac_lease_owns(target: str) -> bool:
+    """True only for a validated live mac_lease command tree (#797 C16).
+
+    The trusted supervisor publishes the command's process-group id. Requiring
+    that pgid plus a matching live active record prevents a foreign process
+    with copied BOOKQ_MAC_LEASE_* variables from bypassing the device lock.
+    """
+    lease_id = os.environ.get("BOOKQ_MAC_LEASE_ID", "")
+    home = os.environ.get("BOOKQ_MAC_LEASE_HOME", "")
+    if not lease_id or not home:
+        return False
+    try:
+        with open(os.path.join(home, "active", lease_id + ".json")) as f:
+            meta = json.load(f)
+    except Exception:
+        return False
+    if meta.get("lease_id") != lease_id:
+        return False
+    # Nested entries re-stamp BOOKQ_MAC_LEASE_CHILD_PID for their immediate
+    # child. Validate against the stable fd-guard pid in the active record.
+    try:
+        root_pid = int(meta.get("child_pid") or 0)
+    except (TypeError, ValueError):
+        root_pid = 0
+    if root_pid <= 0:
+        return False
+    try:
+        same_group = os.getpgid(0) == int(meta.get("command_pgid", -1))
+    except Exception:
+        same_group = False
+    if not same_group and not process_is_descendant_of(os.getpid(), root_pid):
+        return False
+    leased = {str(x).upper() for x in meta.get("device_udids", [])}
+    for key in meta.get("device_keys", []):
+        if str(key).startswith("udid:"):
+            leased.add(str(key).split(":", 1)[1].upper())
+    return target.upper() in leased
+
+
+lease_owned = mac_lease_owns(udid)
+if not lease_owned:
+    try:
+        os.makedirs(owner_dir, exist_ok=True)
+        fd = os.open(os.path.join(owner_dir, udid + ".lock"),
+                     os.O_RDWR | os.O_CREAT, 0o644)
+    except OSError as e:
+        print(f"owner lock open failed: {e}", file=sys.stderr)
+        sys.exit(2)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        try:
+            with open(os.path.join(owner_dir, udid + ".json")) as f:
+                info = json.load(f)
+        except Exception:
+            info = {}
+        print("OWNER pid={} label={!r}".format(
+            info.get("pid"), info.get("label")), file=sys.stderr)
+        sys.exit(3)
+    os.set_inheritable(fd, True)
 if mode == "shutdown":
     os.execvp("xcrun", ["xcrun", "simctl", "shutdown", udid])
 elif mode == "delete":

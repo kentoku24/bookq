@@ -57,7 +57,9 @@ from verify_core import (
 # shared /tmp dir 0755-safe (no cross-user writes, no symlink planting)
 # while still isolating every run/check-out of the SAME user, which is
 # where the contention actually happens.
-_SIM_OWNER_DIR = Path(f"/tmp/bookq-sim-owners/u{os.getuid()}")
+_SIM_OWNER_DIR = Path(os.environ.get(
+    "BOOKQ_MAC_LEASE_OWNER_DIR",
+    f"/tmp/bookq-sim-owners/u{os.getuid()}")).expanduser()
 
 
 def _sim_owner_lock(udid: str) -> Path:
@@ -68,6 +70,86 @@ def _sim_owner_json(udid: str) -> Path:
     return _SIM_OWNER_DIR / f"{udid}.json"
 
 
+def _mac_lease_claimed_udids() -> set[str]:
+    out = set()
+    for value in filter(None, os.environ.get(
+            "BOOKQ_MAC_LEASE_DEVICE_UDIDS", "").split(",")):
+        out.add(value.upper())
+    for value in filter(None, os.environ.get(
+            "BOOKQ_MAC_LEASE_DEVICE_KEYS", "").split(",")):
+        if value.startswith("udid:"):
+            out.add(value.split(":", 1)[1].upper())
+    return out
+
+
+def _ppid_of(pid: int) -> int:
+    try:
+        cp = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)],
+                            text=True, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, timeout=2)
+        return int(cp.stdout.strip()) if cp.returncode == 0 else 0
+    except Exception:
+        return 0
+
+
+def _process_is_descendant_of(pid: int, ancestor: int) -> bool:
+    seen = set()
+    current = pid
+    for _ in range(32):
+        if current == ancestor:
+            return True
+        if current <= 1 or current in seen:
+            return False
+        seen.add(current)
+        current = _ppid_of(current)
+    return False
+
+
+def _valid_mac_lease_claim(udid: str) -> bool:
+    """Validate, not merely trust, inherited mac_lease environment (#797 C16).
+
+    The trusted fd guard starts the leased command with setsid(), so every
+    ordinary descendant remains in the process group whose id mac_lease
+    publishes — even if an intermediate parent dies and the process is
+    reparented.
+    A foreign process that merely copied BOOKQ_MAC_LEASE_* therefore cannot
+    pass the pgid check. The live active-lease record must also name the same
+    lease/child and cover this UDID.
+    """
+    lease_id = os.environ.get("BOOKQ_MAC_LEASE_ID", "")
+    home = os.environ.get("BOOKQ_MAC_LEASE_HOME", "")
+    if not lease_id or not home:
+        return False
+    try:
+        meta = json.loads(Path(home, "active", lease_id + ".json").read_text())
+    except (OSError, json.JSONDecodeError):
+        return False
+    if meta.get("lease_id") != lease_id:
+        return False
+    # BOOKQ_MAC_LEASE_CHILD_PID is re-stamped by every nested entry so shell
+    # entry points can recognize their immediate parent. It is therefore not
+    # the stable root token. The active record's child_pid is the fd guard
+    # that anchors the whole supervised command tree.
+    try:
+        root_pid = int(meta.get("child_pid") or 0)
+    except (TypeError, ValueError):
+        root_pid = 0
+    if root_pid <= 0:
+        return False
+    try:
+        same_group = os.getpgid(0) == int(meta.get("command_pgid", -1))
+    except (OSError, TypeError, ValueError):
+        same_group = False
+    if not same_group and not _process_is_descendant_of(os.getpid(), root_pid):
+        return False
+    target = udid.upper()
+    udids = {str(x).upper() for x in meta.get("device_udids", [])}
+    for key in meta.get("device_keys", []):
+        if str(key).startswith("udid:"):
+            udids.add(str(key).split(":", 1)[1].upper())
+    return target in udids
+
+
 def _read_sim_owner(udid: str) -> dict | None:
     try:
         d = json.loads(_sim_owner_json(udid).read_text())
@@ -76,12 +158,15 @@ def _read_sim_owner(udid: str) -> dict | None:
         return None
 
 
-def _claim_sim_owner(udid: str, label: str) -> int:
+def _claim_sim_owner(udid: str, label: str) -> int | None:
     """Claim exclusive ownership of a simulator UDID. Returns the fd
     holding the flock — keep it open for the run's lifetime and pass it
-    to _release_sim_owner (or just exit; the kernel drops the lock)."""
+    to _release_sim_owner (or just exit; the kernel drops the lock).
+    Returns None when an enclosing mac_lease.py already owns the UDID."""
     if not udid or not all(c in "0123456789abcdefABCDEF-" for c in udid):
         raise EnvError(f"invalid simulator UDID: {udid!r}")
+    if udid.upper() in _mac_lease_claimed_udids() and _valid_mac_lease_claim(udid):
+        return None
     try:
         _SIM_OWNER_DIR.mkdir(parents=True, exist_ok=True)
     except OSError as e:

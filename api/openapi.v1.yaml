@@ -285,6 +285,264 @@ paths:
         "422": {$ref: "#/components/responses/ValidationError"}
         "503": {$ref: "#/components/responses/ServiceUnavailable"}
 
+  /api/v1/works:
+    get:
+      tags: [tree]
+      operationId: listWorks
+      summary: 蔵書を作品と巻に解決した一覧（棚のデータ源）
+      description: |
+        フォルダ名の規約を読み解いた結果を返す。1 作品の中身は話数・巻数順。
+        巻は 1 冊として開ける単位で、複数フォルダ（章）に分かれていれば
+        `parts` に読む順で入る。非表示の巻は既定で除く。
+      parameters:
+        - name: hidden
+          in: query
+          schema: {type: string, enum: [only]}
+          description: "`only` なら非表示の巻だけを、作品ごとに返す（戻すための画面用）"
+        - name: If-None-Match
+          in: header
+          schema: {type: string}
+      responses:
+        "200":
+          description: 作品一覧
+          headers:
+            ETag: {schema: {type: string}}
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [works]
+                properties:
+                  works:
+                    type: array
+                    items: {$ref: "#/components/schemas/Work"}
+              examples:
+                default:
+                  summary: 単行本と、章フォルダに分かれた 1 冊
+                  value:
+                    works:
+                      - id: "潮風の町"
+                        title: "潮風の町"
+                        author: null
+                        folder: ""
+                        roots: ["潮風の町 第1巻", "潮風の町 第2巻"]
+                        books:
+                          - path: "潮風の町 第1巻"
+                            label: "第1巻"
+                            kind: volume
+                            pages: 190
+                            cover: "潮風の町 第1巻/001.jpg"
+                            v: "1a29e3cf7e1-9a6a"
+                            added: 1716000000
+                          - path: "潮風の町 第2巻"
+                            label: "第2巻"
+                            kind: volume
+                            pages: 188
+                            cover: "潮風の町 第2巻/第8話/001.jpg"
+                            v: "1a29e3cf7e2-9a6b"
+                            added: 1716000100
+                            parts:
+                              - {path: "潮風の町 第2巻/第8話", title: "第8話", pages: 94}
+                              - {path: "潮風の町 第2巻/第9話", title: "第9話", pages: 94}
+                empty:
+                  summary: 蔵書なし
+                  value: {works: []}
+        "304": {description: 変化なし}
+        "422": {$ref: "#/components/responses/ValidationError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+
+  /api/v1/book:
+    get:
+      tags: [tree]
+      operationId: getBook
+      summary: 1 冊の全ページと、見開き・余白・段の手がかり
+      description: |
+        ページ一覧は常に全部返る（消えた章があれば、残りの章のぶん）。
+        寸法などの手がかりは初回に全ページを
+        復号して測るため、測り終えるまで `complete: false` で、
+        分かったページにだけ付く。`wait` で測定完了を待てる。
+        結果はサーバーに残り、ファイルが変わるまで再計算しない。
+        章かページのファイルがいまだけ読めないときの扱いは
+        `api/v1-semantics.md` §10（章なら 503）。
+      parameters:
+        - name: path
+          in: query
+          required: true
+          schema: {type: string, minLength: 1}
+          description: "`/api/v1/works` の `books[].path`"
+        - name: wait
+          in: query
+          schema: {type: integer, minimum: 0, maximum: 25000}
+          description: 測定完了を待つ上限（ミリ秒）。既定 0。0 より大きければ先に測る
+        - name: If-None-Match
+          in: header
+          schema: {type: string}
+      responses:
+        "200":
+          description: 1 冊のページ
+          headers:
+            ETag: {schema: {type: string}}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Book"}
+              examples:
+                default:
+                  summary: 測定済み
+                  value:
+                    path: "潮風の町 第1巻"
+                    work: "潮風の町"
+                    label: "第1巻"
+                    kind: volume
+                    complete: true
+                    parts:
+                      - {path: "潮風の町 第1巻", title: "第1巻", pages: 3}
+                    pages:
+                      - {n: "001.jpg", v: "1a29e3cf7e1-9a6a", w: 1125, h: 1600}
+                      - {n: "002.jpg", v: "1a29e3cf7e2-9a6b", w: 1125, h: 1600, trim: [0.05, 0.04, 0.0, 0.04], lean: 1.5, join: 0.8, cuts: [0.33, 0.66]}
+                      - {n: "003.jpg", v: "1a29e3cf7e3-9a6c", w: 1125, h: 1600, trim: [0.0, 0.04, 0.05, 0.04], lean: -1.5}
+                measuring:
+                  summary: 測定中
+                  value:
+                    path: "潮風の町 第1巻"
+                    work: "潮風の町"
+                    label: "第1巻"
+                    kind: volume
+                    complete: false
+                    parts:
+                      - {path: "潮風の町 第1巻", title: "第1巻", pages: 1}
+                    pages:
+                      - {n: "001.jpg", v: "1a29e3cf7e1-9a6a"}
+        "304": {description: 変化なし}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "422": {$ref: "#/components/responses/ValidationError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+
+  /api/v1/book-previews:
+    get:
+      tags: [media]
+      operationId: getBookPreviews
+      summary: 1 冊の全ページの小さな絵を 1 回で受け取る
+      description: |
+        通信が遅くてもどのページにいるか分かるように、また一覧をすぐ出せる
+        ように、幅 240px の JPEG を全ページぶんまとめて返す。形式は
+        リトルエンディアンの `u32` でページ数、続けて各ページのバイト数
+        （`u32` ×ページ数）、その後に JPEG をページ順に連結したもの。
+        読めないページの長さは 0。`book` の測定と同時に作られ、サーバーから
+        消えていれば要求されたときに作り直す。
+      parameters:
+        - name: path
+          in: query
+          required: true
+          schema: {type: string, minLength: 1}
+          description: "`/api/v1/works` の `books[].path`"
+        - name: wait
+          in: query
+          schema: {type: integer, minimum: 0, maximum: 25000}
+          description: できあがりを待つ上限（ミリ秒）。既定 0
+        - name: If-None-Match
+          in: header
+          schema: {type: string}
+      responses:
+        "200":
+          description: 全ページの小さな絵
+          headers:
+            ETag: {schema: {type: string}}
+          content:
+            application/octet-stream:
+              schema: {type: string, format: binary}
+        "202":
+          description: 作っている途中
+          headers:
+            Retry-After: {schema: {type: integer}}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+              examples:
+                default:
+                  summary: 作成中
+                  value: {detail: "previews are being made"}
+        "304": {description: 変化なし}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "422": {$ref: "#/components/responses/ValidationError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+
+  /api/v1/reader-state:
+    get:
+      tags: [state]
+      operationId: getReaderState
+      summary: しおりと見開きの手直し（ユーザーごと）
+      parameters:
+        - name: since
+          in: query
+          schema: {type: integer, minimum: 0, maximum: 9007199254740991}
+          description: 前回受け取った `rev`。それより後に書かれたものだけ返す。いまの `rev` より大きければ全部返す
+      responses:
+        "200":
+          description: 書かれた順の項目
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ReaderState"}
+              examples:
+                default:
+                  summary: しおり 1 件と、消されたしおり 1 件
+                  value:
+                    rev: 1716000100250
+                    items:
+                      - {key: "mark/潮風の町 第1巻/012.jpg", value: {}, ts: 1716000000000}
+                      - {key: "mark/潮風の町 第1巻/030.jpg", value: null, ts: 1716000100000}
+                empty:
+                  summary: 新しいものなし
+                  value: {rev: 1716000100250, items: []}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+    put:
+      tags: [state]
+      operationId: putReaderState
+      summary: しおりと見開きの手直しを送る（項目ごとに newest ts wins）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [items]
+              properties:
+                items:
+                  type: array
+                  maxItems: 500
+                  items: {$ref: "#/components/schemas/ReaderStateItem"}
+            examples:
+              default:
+                summary: しおりを 1 件つける
+                value:
+                  items:
+                    - {key: "mark/潮風の町 第1巻/012.jpg", value: {}, ts: 1716000000000}
+      responses:
+        "200":
+          description: "`items` は、より新しい値に負けた項目の現在の値"
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ReaderState"}
+              examples:
+                default:
+                  summary: すべて受理
+                  value: {rev: 1716000200500, items: []}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+        "507":
+          description: 1 ユーザーの項目数が上限を超える
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+              examples:
+                default:
+                  summary: 上限超過
+                  value: {detail: "too many items"}
+
   /api/v1/images:
     get:
       tags: [tree]
@@ -889,8 +1147,9 @@ paths:
                     expires_in: 3600
                     refresh_token: "refresh-abc123"
         "400": {$ref: "#/components/responses/BadRequest"}
-        "401": {description: コード / verifier / refresh token 不正}
+        "401": {description: コード / verifier / refresh token 不正、または member ではない}
         "429": {$ref: "#/components/responses/TooManyRequests"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
 
   /api/v1/guest/redeem:
     post:
@@ -1448,6 +1707,117 @@ components:
         code:
           type: string
           description: 機械可読コード（endpoint で任意付与）
+
+    BookPart:
+      type: object
+      required: [path, title, pages]
+      description: 1 冊を成すフォルダ（章）。`path` は読書位置の `folder` と同じ
+      properties:
+        path: {type: string, description: "`/api/v1/tree` でそのページを並べているフォルダ。書庫の中のフォルダのこともある"}
+        title: {type: string}
+        pages: {type: integer, minimum: 0}
+
+    BookKind:
+      type: string
+      enum: [volume, chapter, number, extra, alternate]
+      description: |
+        `volume`=巻、`chapter`=話、`number`=番号だけ、`extra`=番外や番号なし、
+        `alternate`=同じ巻の別のファイル（読む順には入らず、一覧の末尾に並ぶ）
+
+    Work:
+      type: object
+      required: [id, title, author, folder, roots, books]
+      properties:
+        id: {type: string, description: 不透明な識別子。一覧の中で重ならない}
+        title: {type: string}
+        author: {type: [string, "null"]}
+        folder: {type: string, description: "作品をまとめているフォルダ。最上位なら空"}
+        roots:
+          type: array
+          items: {type: string}
+          description: 隠すとき（`hidden=only` では戻すとき）に `PUT /api/v1/folder-visibility` へ渡す最上位フォルダ
+        books:
+          type: array
+          items:
+            type: object
+            required: [path, label, kind, pages, cover, v, added]
+            properties:
+              path: {type: string}
+              label: {type: string}
+              kind: {$ref: "#/components/schemas/BookKind"}
+              of: {type: string, description: "`alternate` のとき、代わりに読む本の `path`。分からなければ省略"}
+              pages: {type: integer, minimum: 0, description: 0 は壊れていて開けない本}
+              cover: {type: string, description: "`/thumb/` `/image/` に渡すパス。開けない本では空"}
+              v: {type: string, description: 表紙ファイルの版}
+              added: {type: integer, description: 蔵書に入った時刻（秒）}
+              parts:
+                type: array
+                items: {$ref: "#/components/schemas/BookPart"}
+                description: "`path` がそのままページを並べているフォルダなら省略"
+
+    Book:
+      type: object
+      required: [path, work, label, kind, complete, parts, pages]
+      properties:
+        path: {type: string}
+        work: {type: string}
+        label: {type: string}
+        kind: {$ref: "#/components/schemas/BookKind"}
+        complete: {type: boolean, description: 全ページの手がかりが揃ったか}
+        parts:
+          type: array
+          items: {$ref: "#/components/schemas/BookPart"}
+        pages:
+          type: array
+          description: 読む順。`parts` の順に、それぞれ `pages` 枚ずつ並ぶ
+          items: {$ref: "#/components/schemas/BookPage"}
+
+    BookPage:
+      type: object
+      required: [n, v]
+      description: 省略された手がかりは「無い」か「まだ測っていない」
+      properties:
+        n: {type: string, description: "`parts[].path` から見たファイルのパス。`/` でつなぐと `/image/` に渡すパスになる"}
+        v: {type: string, description: "ファイルの版。画像 URL に `?v=` で付けると差し替えを見分けられる"}
+        w: {type: integer}
+        h: {type: integer}
+        trim:
+          type: array
+          items: {type: number}
+          minItems: 4
+          maxItems: 4
+          description: 余白の割合 `[左, 上, 右, 下]`
+        lean: {type: number, description: "正なら右ページ、負なら左ページらしい"}
+        join: {type: number, description: 次のページと左右につながっていそうな度合い}
+        cuts:
+          type: array
+          items: {type: number}
+          description: 段の切れ目の高さの割合
+
+    ReaderStateItem:
+      type: object
+      required: [key, value, ts]
+      properties:
+        key: {type: string, minLength: 1, maxLength: 1024, pattern: "^[^\\u0000]+$"}
+        value:
+          description: 任意の JSON（4096 バイトまで）。`null` は削除
+        ts:
+          type: integer
+          minimum: 0
+          description: 端末で書いた時刻（ms epoch）。5 分より先の未来は 400
+
+    ReaderState:
+      type: object
+      required: [rev, items]
+      properties:
+        rev:
+          type: integer
+          format: int64
+          minimum: 0
+          description: 書き込みの番号。サーバーの時刻（ミリ秒）に合わせて進む
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/ReaderStateItem"}
 
     TreeNode:
       type: object

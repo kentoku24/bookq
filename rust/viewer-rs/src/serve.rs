@@ -165,6 +165,35 @@ pub(crate) fn resolve_archive(library: &Path, rel: &str) -> Option<(PathBuf, Str
     None
 }
 
+/// The file on disk that a page or a folder of pages is in: the archive or PDF
+/// around it, or what `rel` itself leads to.
+pub(crate) fn file_of(library: &Path, rel: &str) -> PathBuf {
+    match resolve_archive(library, rel) {
+        Some((archive, _)) => archive,
+        None => library.join(rel),
+    }
+}
+
+/// Whether a file can be read from end to end. If so, whatever is wrong with it
+/// is in the file and stays; if not, it may be fine once the disk or share is.
+pub(crate) fn reads_through(file: &Path) -> bool {
+    std::fs::File::open(file)
+        .and_then(|mut f| std::io::copy(&mut f, &mut std::io::sink()))
+        .is_ok()
+}
+
+/// Whether something is there and what is in it cannot be told just now.
+pub(crate) fn is_closed(path: &Path) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    if is_archive_file(path) {
+        return crate::tree::cached_archive_entries(path).is_none();
+    }
+    if is_pdf_file(path) {
+        return bookq_core::pdf_pages(path).is_none();
+    }
+    std::fs::read_dir(path).is_err_and(|e| !matches!(e.kind(), NotFound | NotADirectory))
+}
+
 // ── Archive listing (port of app/archive.py) ──────────────────────────────────
 
 /// `_is_safe_entry`: no drive-letter / absolute / unsafe components.
@@ -271,6 +300,18 @@ pub(crate) fn list_archive_entries(path: &Path) -> Vec<String> {
     }
 }
 
+/// [`list_archive_entries`], or `None` when the archive cannot be read just now.
+pub(crate) fn read_archive_entries(path: &Path) -> Option<Vec<String>> {
+    // Once open, a ZIP or RAR has told what is in it; an EPUB has yet to.
+    let is_told = bookq_core::open_archive(path).is_some() && suffix_lower(path) != ".epub";
+    let names = list_archive_entries(path);
+    if is_told || !names.is_empty() {
+        return Some(names);
+    }
+    // Broken for good, or out of reach. That may have been over before this.
+    reads_through(path).then(|| list_archive_entries(path))
+}
+
 /// unrar allocates the decompress window per extraction (RAR5 dict sizes
 /// run 32MB–4GB); spawn_blocking's ≤512 threads could otherwise stack
 /// enough concurrent windows to OOM the gateway. Cap concurrent
@@ -310,6 +351,20 @@ pub(crate) fn archive_read_entry(archive: &Path, inner: &str) -> Option<Vec<u8>>
     }
 }
 
+/// What a folder in a ZIP is called now, if `folder` is what it was called while
+/// every unmarked name was taken for IBM437.
+pub(crate) fn folder_now(library: &Path, folder: &str) -> Option<String> {
+    if folder.is_ascii() {
+        return None;
+    }
+    let (archive, inner) = resolve_archive(library, folder)?;
+    if !bookq_core::may_be_old_name(&inner) || !is_within(library, &archive) {
+        return None;
+    }
+    let now = bookq_core::open_archive(&archive)?.folder_now(&inner)?;
+    Some(format!("{}{now}", folder.strip_suffix(&inner)?))
+}
+
 /// `_list_archive_prefix`: entries under an inner prefix, relative to it.
 pub(crate) fn list_archive_prefix(archive: &Path, inner: &str) -> Vec<String> {
     let prefix = inner.trim_matches('/');
@@ -317,11 +372,14 @@ pub(crate) fn list_archive_prefix(archive: &Path, inner: &str) -> Vec<String> {
     {
         return Vec::new();
     }
-    let head = format!("{prefix}/");
-    list_archive_entries(archive)
-        .into_iter()
-        .filter(|e| e.starts_with(&head))
-        .map(|e| e[head.len()..].to_string())
+    // A folder is known by the name it had before, too.
+    let now = bookq_core::open_archive(archive).and_then(|a| a.folder_now(prefix));
+    let head = format!("{}/", now.as_deref().unwrap_or(prefix));
+    // From the memo: a volume may ask for hundreds of folders of one archive.
+    crate::tree::cached_archive_entries(archive)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|e| Some(e.strip_prefix(&head)?.to_string()))
         .collect()
 }
 
@@ -542,58 +600,67 @@ fn archive_bytes_response(
 /// `bookq_core::pdf_page_count` (#402); a missing libpdfium only affects
 /// page *rendering* (proxied), never the listing.
 pub fn api_images(library: &Path, folder: &str) -> Response {
+    match page_names(library, folder) {
+        Ok(names) => json_list(folder, names),
+        Err(refused) => refused,
+    }
+}
+
+/// The images of one folder, archive or PDF in reading order. None as well when it
+/// cannot be read just now: [`is_closed`] tells.
+pub(crate) fn page_names(library: &Path, folder: &str) -> Result<Vec<String>, Response> {
     // Dot-prefixed components are never listable — same invisibility rule
     // as the media path and the tree API (`.bookq-uploads` stays unprobed).
     if has_dot_component(folder) {
-        return detail(
+        return Err(detail(
             StatusCode::NOT_FOUND,
             &format!("Folder not found: {folder}"),
-        );
+        ));
     }
     let folder_path = library.join(folder);
     if !is_within(library, &folder_path) {
-        return detail(StatusCode::FORBIDDEN, "Forbidden");
+        return Err(detail(StatusCode::FORBIDDEN, "Forbidden"));
     }
     let resolved = match realpath(&folder_path) {
         Ok(p) => p,
-        Err(_) => return detail(StatusCode::FORBIDDEN, "Forbidden"),
+        Err(_) => return Err(detail(StatusCode::FORBIDDEN, "Forbidden")),
     };
     if is_archive_file(&resolved) {
-        let names = list_archive_entries(&resolved);
-        return json_list(folder, names);
+        let names = crate::tree::cached_archive_entries(&resolved).unwrap_or_default();
+        return Ok(names.iter().map(|n| n.to_string()).collect());
     }
     if is_pdf_file(&resolved) {
         let count = bookq_core::pdf_page_count(&resolved);
         let names = (0..count).map(bookq_core::pdf_page_name).collect();
-        return json_list(folder, names);
+        return Ok(names);
     }
     if let Some((archive, inner)) = resolve_archive(library, folder) {
         if !is_within(library, &archive) {
-            return detail(StatusCode::FORBIDDEN, "Forbidden");
+            return Err(detail(StatusCode::FORBIDDEN, "Forbidden"));
         }
         // PDFs have no inner prefixes: their virtual children are the flat
         // `pNNN.png` page list, so any `pdf/inner` path 404s exactly like
         // Python's empty `_list_archive_prefix`.
         let archive_resolved = match realpath(&archive) {
             Ok(p) => p,
-            Err(_) => return detail(StatusCode::FORBIDDEN, "Forbidden"),
+            Err(_) => return Err(detail(StatusCode::FORBIDDEN, "Forbidden")),
         };
         let scoped = list_archive_prefix(&archive_resolved, &inner);
         if scoped.is_empty() {
-            return detail(
+            return Err(detail(
                 StatusCode::NOT_FOUND,
                 &format!("Folder not found: {folder}"),
-            );
+            ));
         }
-        return json_list(folder, scoped);
+        return Ok(scoped);
     }
     if !resolved.is_dir() {
-        return detail(
+        return Err(detail(
             StatusCode::NOT_FOUND,
             &format!("Folder not found: {folder}"),
-        );
+        ));
     }
-    json_list(folder, dir_images_cached(&resolved))
+    Ok(dir_images_cached(&resolved))
 }
 
 /// Directory image-listing memo keyed on dir mtime — a readdir of a large
@@ -632,7 +699,10 @@ fn dir_images_cached(dir: &Path) -> Vec<String> {
             }
         }
     }
-    let names = bookq_core::list_images(dir).unwrap_or_default();
+    // That it cannot be read may pass without its mtime telling: not to be kept.
+    let Some(names) = bookq_core::list_images(dir) else {
+        return Vec::new();
+    };
     if let Some(mt) = mt {
         if let Ok(mut g) = DIR_IMAGES_MEMO.lock() {
             g.map.insert(dir.to_path_buf(), (mt, names.clone()));

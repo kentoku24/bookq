@@ -217,6 +217,18 @@ impl UserStore {
         Ok(state::connect_user_state(&self.path, &self.init)?)
     }
 
+    /// Let every look at the table fail, as a damaged file does.
+    #[cfg(test)]
+    pub(crate) fn unreadable_for_test(&self, unreadable: bool) {
+        let (from, to) = match unreadable {
+            true => ("users", "lost"),
+            false => ("lost", "users"),
+        };
+        let conn = self.connect().unwrap();
+        conn.execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+            .unwrap();
+    }
+
     /// Active email → role. Invalid roles from manual SQL are skipped
     /// (fail closed) and logged.
     pub(crate) fn load_active(&self) -> Result<HashMap<String, Role>, UserError> {

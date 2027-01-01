@@ -667,17 +667,15 @@ def test_cross_chapter_concat_natural_order(page):
 
 
 def test_cross_chapter_concat_fullwidth_digit_order(page):
-    """Cross-implementation regression guard: the client's _naturalCompare
-    (getSiblingLeafFolders) must agree with the server's natural_key on the
-    full-width-digit case, where "第２話" ties as opaque text after "第10話"
-    (same case as test_natural_key_fullwidth_digits_no_crash, server-side) --
-    exercised here through the JS sort that drives chapter-seam page turns."""
+    """Full-width digits are numbers: "第２話" is read before "第10話". (They
+    were opaque text for as long as the order had to equal the Python app's.)
+    Exercised through the chapter seams, which follow the server's order."""
     page.locator('.tile[data-path="group"]').click()
     page.locator('.tile[data-path="group/fullwidth_episodes"]').click()
-    page.locator('.tile[data-path="group/fullwidth_episodes/第10話"]').click()
-    expect(page.locator("#folder-name")).to_contain_text("第10話")
-    page.locator("#zone-prev").click()
+    page.locator('.tile[data-path="group/fullwidth_episodes/第２話"]').click()
     expect(page.locator("#folder-name")).to_contain_text("第２話")
+    page.locator("#zone-prev").click()
+    expect(page.locator("#folder-name")).to_contain_text("第10話")
 
 
 def test_cross_chapter_concat_kanji_order(page):

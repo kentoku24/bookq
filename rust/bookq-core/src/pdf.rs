@@ -307,17 +307,16 @@ fn disk_put(key: &str, count: usize) {
 
 // ── live count + public entry point ─────────────────────────────────────────
 
-fn uncached_pdf_page_count(path: &Path) -> usize {
-    if let Ok(doc) = lopdf::Document::load(path) {
-        return doc.get_pages().len();
+/// `None` when the file cannot be read, which may pass.
+fn uncached_pdf_page_count(path: &Path) -> Option<usize> {
+    let data = std::fs::read(path).ok()?;
+    if let Ok(doc) = lopdf::Document::load_mem(&data) {
+        return Some(doc.get_pages().len());
     }
     // Regex fallback mirroring Python's no-pypdfium2 path (`_PAGE_RE`):
     // xref-less or mildly corrupt files still yield a structural count
     // instead of 0, matching `len(PdfDocument)` for well-formed inputs.
-    match std::fs::read(path) {
-        Ok(data) => count_page_markers(&data),
-        Err(_) => 0,
-    }
+    Some(count_page_markers(&data))
 }
 
 /// `rb"/Type\s*/Page[^s]"` — `/Pages` excluded via the trailing `[^s]`.
@@ -347,24 +346,32 @@ fn count_page_markers(data: &[u8]) -> usize {
 /// Page count with the Python memo + disk-cache contract (never raises;
 /// `0` on error or when the path cannot be stated).
 pub fn pdf_page_count(path: &Path) -> usize {
-    let Some(key) = memo_key(path) else { return 0 };
+    pdf_pages(path).unwrap_or(0)
+}
+
+/// [`pdf_page_count`], or `None` when the file cannot be read just now. That is
+/// not kept: it would be the count for as long as the file stays as it is.
+pub fn pdf_pages(path: &Path) -> Option<usize> {
+    let Some(key) = memo_key(path) else {
+        return uncached_pdf_page_count(path);
+    };
     if let Some(hit) = memo_get(&key) {
-        return hit;
+        return Some(hit);
     }
     // Restart-spanning disk cache, consulted ONLY on memo miss (fail-open).
     let disk_key = disk_key_for_path(path);
     if let Some(ref dk) = disk_key {
         if let Some(hit) = disk_get(dk) {
             memo_put(key, hit);
-            return hit;
+            return Some(hit);
         }
     }
-    let count = uncached_pdf_page_count(path);
+    let count = uncached_pdf_page_count(path)?;
     memo_put(key, count);
     if let Some(dk) = disk_key {
         disk_put(&dk, count);
     }
-    count
+    Some(count)
 }
 
 // ── PDFium rendering (pypdfium2's render(scale=2.0) equivalent) ──────────────
@@ -504,7 +511,7 @@ mod tests {
         )
         .unwrap();
         clear_pdf_page_count_memo();
-        assert_eq!(uncached_pdf_page_count(&pdf), 2);
+        assert_eq!(uncached_pdf_page_count(&pdf), Some(2));
         // `/Type/Pagex` counts (`[^s]` only excludes `/Pages`); the
         // double-space variant exercises the `\s*` gap.
         assert_eq!(
@@ -542,6 +549,35 @@ mod tests {
         std::env::remove_var("LIBRARY_DIR");
         std::fs::remove_dir_all(&dir).ok();
     }
+    #[test]
+    fn a_document_that_cannot_be_read_is_not_taken_for_an_empty_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = TEST_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("bq-pdf-closed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_dir = dir.join("cache");
+        std::env::set_var("BOOKQ_CACHE_DIR", &cache_dir);
+        std::env::set_var("LIBRARY_DIR", &dir);
+        clear_pdf_page_count_memo();
+        let pdf = dir.join("doc.pdf");
+        make_pdf(&pdf, 2);
+        let mode = |mode| std::fs::set_permissions(&pdf, PermissionsExt::from_mode(mode));
+        mode(0o000).unwrap();
+        let is_closed = std::fs::File::open(&pdf).is_err();
+        let closed = pdf_pages(&pdf);
+        mode(0o644).unwrap();
+        let open = pdf_pages(&pdf);
+        let broken = dir.join("broken.pdf");
+        std::fs::write(&broken, b"no document").unwrap();
+        let broken = pdf_pages(&broken);
+        std::env::remove_var("BOOKQ_CACHE_DIR");
+        std::env::remove_var("LIBRARY_DIR");
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(closed, if is_closed { None } else { Some(2) });
+        assert_eq!(open, Some(2));
+        assert_eq!(broken, Some(0), "there is no more to know");
+    }
+
     /// Rendering without libpdfium must fall back to None (proxy), never panic.
     #[test]
     fn render_without_lib_is_none_not_panic() {

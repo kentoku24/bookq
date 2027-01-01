@@ -8,6 +8,8 @@ license = "Proprietary"
 
 [dependencies]
 crc32fast = "1"
+# Shift JIS names in ZIP archives written on Windows.
+encoding_rs = "0.8"
 # RARLAB unrar (bundled C source) — the same engine rarfile shells out to,
 # in-process instead of one 7z subprocess per page (#163).
 # Known limit: `Code::from` panics on ERAR_LARGE_DICT (RAR7 dict >4GB);

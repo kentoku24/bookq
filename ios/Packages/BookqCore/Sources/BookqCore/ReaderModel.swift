@@ -50,76 +50,18 @@ public func zoneAction(frac: Double, tapForwardLeft: Bool) -> ZoneAction {
     return .toggleChrome
 }
 
-/// Pure drag/commit math for the pager — unit-tested, no UIKit deps.
-///
-/// The pager is driven by a continuous spread position `pos` (CGFloat):
-/// integers are settled spreads, fractions are mid-turn. `floor(pos)` is
-/// always the top layer sliding right; `ceil(pos)` sits static beneath —
-/// forward (pos rising) slides the current spread off right revealing the
-/// next, backward (pos falling) slides the previous in from the right on
-/// top. One formula yields both directions, so finger reversals mid-drag
-/// need no direction lock: pos just follows the finger back through the
-/// origin.
+/// Where a released drag goes: the commit rule and the coast it is judged
+/// with — unit-tested, no UIKit deps. The drag itself, its rubber band and
+/// the slide belong to the pager's UIScrollView (`ReaderPagerController`).
 public enum PageTurnMath {
-    /// Horizontal travel (pt) before a drag locks its direction.
-    public static let decideDistance: CGFloat = 12
-    /// Damping applied to drags that point past the first/last spread.
-    public static let edgeRubber: CGFloat = 0.35
     /// Commit when the predicted end (flick) covers this fraction of the
     /// viewport width, or deliberate travel covers the web touchend
     /// threshold `min(10% width, 70pt)` (app.js — points ≈ CSS px).
     public static let commitPredictedFrac: CGFloat = 0.5
     public static let commitDistanceCap: CGFloat = 70
-    /// Soft resistance past a full-width travel while dragging.
-    public static let overshootDamping: CGFloat = 0.3
-    /// Base flip-through rate (spreads/sec) when `pos` chases
-    /// `posTarget` — must exceed a ~10 taps/s input burst or `pos`
-    /// falls behind permanently; the per-target ease (`dist/0.12`)
-    /// still lands single turns gently. Long jumps scale up ×(dist/3),
-    /// capped ×10.
-    public static let chaseSpreadsPerSecond: CGFloat = 12
-    /// `/view/?w=` width for in-flight pages — ~1.3× an iPhone's 3×
-    /// viewport, so fast-tier bitmaps decode ~4× cheaper than the
-    /// 2560px default while flip-through stays sharp enough to read
-    /// motion. Settled spreads upgrade to the full rendition.
-    public static let fastPageWidth = 1600
 
-    /// Direction verdict: nil until the drag is clearly horizontal
-    /// (|dx| > decideDistance and |dx| > |dy|). +1 = forward (drag right),
-    /// -1 = backward (drag left) — the manga/RTL convention shared with
-    /// the web touch handler (`dragPx > 0 → next`).
-    public static func dragDirection(dx: CGFloat, dy: CGFloat) -> Int? {
-        let ax = abs(dx), ay = abs(dy)
-        guard ax > decideDistance, ax > ay else { return nil }
-        return dx > 0 ? 1 : -1
-    }
-
-    /// Live drag → signed spread delta for `pos`. Odd-symmetric: positive
-    /// dx advances pos (forward), negative retreats it (backward); travel
-    /// past one viewport keeps moving at `overshootDamping` rate.
-    public static func dragDelta(dx: CGFloat, viewWidth: CGFloat) -> CGFloat {
-        guard viewWidth > 0 else { return 0 }
-        let p = dx / viewWidth
-        let a = abs(p)
-        let mag = a <= 1 ? a : 1 + (a - 1) * overshootDamping
-        return p < 0 ? -mag : mag
-    }
-
-    /// Rubber-band for `pos` against [lo, hi] spread bounds — inside
-    /// passthrough, overshoot damped at edgeRubber. Callers pass the
-    /// current chapter's spread range (`chapterSpreadRange`), which for
-    /// a single-chapter work IS the book edge [0, count-1] — web damps
-    /// `dragPx *= 0.35` past the chapter edge the same way.
-    public static func rangeClamp(_ p: CGFloat, lo: Int, hi: Int) -> CGFloat {
-        let l = CGFloat(lo), h = CGFloat(max(hi, lo))
-        if p < l { return l + (p - l) * edgeRubber }
-        if p > h { return h + (p - h) * edgeRubber }
-        return p
-    }
-
-    /// Release decision for a drag in continuous-pos space. Returns the
-    /// commit direction (+1 = forward/right, -1 = backward/left) or nil
-    /// to spring back. A flick (predicted end ≥ half the viewport) wins
+    /// Release decision for a drag: the commit direction (+1 =
+    /// forward/right, -1 = backward/left) or nil to spring back. A flick (predicted end ≥ half the viewport) wins
     /// over deliberate travel (web touchend `min(10% width, 70px)`);
     /// direction comes from the firing signal so a reversed flick
     /// commits the way it points.
@@ -135,6 +77,24 @@ public enum PageTurnMath {
         return nil
     }
 
+    /// Deceleration rate (per millisecond) a release's momentum is
+    /// projected with to get `commitDirection`'s `predicted` end:
+    /// UIScrollView's normal rate — how far the content would coast if the
+    /// finger let go of a freely scrolling view, whatever deceleration the
+    /// pager itself snaps with.
+    public static let flickDecelerationRate: CGFloat = 0.998
+
+    /// Coasting distance (pt) after a release at `velocity` (pt/s) under
+    /// `decelerationRate`: UIScrollView's per-millisecond exponential
+    /// deceleration summed over the coast, v/1000 × r / (1 − r) (WWDC18
+    /// "Designing Fluid Interfaces"). Signed like `velocity`; 0 for a
+    /// non-finite velocity or a rate outside (0, 1).
+    public static func projectedDistance(velocity: CGFloat,
+                                         decelerationRate: CGFloat = flickDecelerationRate)
+        -> CGFloat {
+        guard velocity.isFinite, decelerationRate > 0, decelerationRate < 1 else { return 0 }
+        return velocity / 1000 * decelerationRate / (1 - decelerationRate)
+    }
 }
 
 public struct ReaderWork: Equatable {
@@ -148,6 +108,10 @@ public struct ReaderWork: Equatable {
     public var idxToSpread: [Int]            // global idx → spread index (-1 spacer)
     public var pageMode: ReaderPageMode
     public var isCrossChapter: Bool { chapters.count > 1 }
+    /// Global indices of the pages known to be long strips (`LongStrip`).
+    public var longStrips: Set<Int> = []
+    /// What else is known that tells which pages pair up.
+    public var evidence = PairEvidence()
 
     /// Sibling leaf folders of `path` — `getSiblingLeafFolders` (app.js).
     /// Returns the parent node's children that are leaf folders
@@ -156,12 +120,12 @@ public struct ReaderWork: Equatable {
     /// Depth guard parity with `SIBLING_AUTOLOAD_MIN_DEPTH = 2`: a folder at
     /// raw depth < 2 never concatenates siblings (web/server parity, #274).
     public static func siblingLeaves(of path: String, in roots: [TreeNode]) -> [(node: TreeNode, path: String)]? {
-        guard path.split(separator: "/").count - 1 >= 2 else { return nil }
+        guard ServerPath.components(path, omittingEmpty: true).count - 1 >= 2 else { return nil }
         func walk(_ nodes: [TreeNode], _ parent: String) -> [(node: TreeNode, path: String)]? {
             for n in nodes where n.isFolder {
                 let full = parent.isEmpty ? n.name : parent + "/" + n.name
                 for c in n.children ?? [] {
-                    if full + "/" + c.name == path {
+                    if ServerPath.same(full + "/" + c.name, path) {
                         return (n.children ?? []).map { ($0, full + "/" + $0.name) }
                     }
                 }
@@ -239,10 +203,10 @@ public struct ReaderWork: Equatable {
     }
 
     /// Assemble the work: boundaries + spacer padding (cross-chapter only)
-    /// + real-index maps + spreads. Spacer padding uses mode/offset AT LOAD —
-    /// runtime toggles rebuild spreads only (web parity).
+    /// + real-index maps + spreads. The padding does not depend on the mode:
+    /// a global index means the same page however the device is held.
     public static func assemble(clickedPath: String, chapters: [ReaderChapter],
-                         pageMode: ReaderPageMode, spreadOffset: Int) -> ReaderWork {
+                         pageMode: ReaderPageMode) -> ReaderWork {
         var images: [PageRef] = []
         var boundaries: [Int] = []
         if chapters.count > 1 {
@@ -250,13 +214,11 @@ public struct ReaderWork: Equatable {
                 boundaries.append(images.count)
                 images.append(contentsOf: ch.images)
             }
-            // Padding contract (#441, web parity): pad = (startIdx -
-            // spreadOff + 2) % 2 on the post-shift index, spacer before
+            // Padding contract (#441, web parity without its cover shift):
+            // pad = startIdx % 2 on the post-shift index, spacer before
             // each chapter boundary; later boundaries shift too.
-            let spreadOff = pageMode == .spread ? spreadOffset : 0
             for c in 0..<chapters.count {
-                let startIdx = boundaries[c]
-                let pad = (startIdx - spreadOff + 2) % 2
+                let pad = boundaries[c] % 2
                 if pad > 0 {
                     images.insert(.spacer, at: boundaries[c])
                     for j in (c + 1)..<boundaries.count { boundaries[j] += pad }
@@ -280,51 +242,72 @@ public struct ReaderWork: Equatable {
             realCount: images.count - spacerCount,
             spreads: [], idxToSpread: [],
             pageMode: pageMode)
-        return work.rebuildSpreads(offset: spreadOffset)
+        return work.rebuildSpreads()
     }
 
-    /// Spread-mode grouping shared by `.spread` display spreads and the
-    /// single-mode pair map: `offset` solo pages then consecutive pairs
-    /// over global indices (spacers included — filtered per use).
-    static func spreadGroups(n: Int, offset: Int) -> [[Int]] {
-        var groups: [[Int]] = []
-        var i = 0
-        while i < offset && i < n { groups.append([i]); i += 1 }
-        while i < n {
-            let g = (i + 1 < n) ? [i, i + 1] : [i]
-            groups.append(g)
-            i += g.count
+    /// The same work read on into `more` chapters after its last. Every page
+    /// it already has keeps its index and its spread.
+    public func appending(_ more: [ReaderChapter]) -> ReaderWork {
+        var work = self
+        for chapter in more {
+            // As in `assemble`: a chapter starts at an even index.
+            if work.images.count % 2 > 0 {
+                work.images.append(.spacer)
+                work.globalToReal.append(-1)
+            }
+            work.boundaries.append(work.images.count)
+            work.chapters.append(chapter)
+            work.images += chapter.images
+            work.globalToReal += work.realCount..<(work.realCount + chapter.images.count)
+            work.realCount += chapter.images.count
         }
-        return groups
+        return work.rebuildSpreads()
     }
 
-    /// `rebuildSpreads` (spread.js) — groups pages into spreads, filters
-    /// spacers, marks chapter-start spreads.
-    public func rebuildSpreads(offset: Int) -> ReaderWork {
-        let n = images.count
-        let groups = pageMode == .spread
-            ? Self.spreadGroups(n: n, offset: offset)
-            : (0..<n).map { [$0] }
-        var spreads: [[Int]] = []
-        var i2s = [Int](repeating: -1, count: n)
-        for g in groups {
-            let pages = g.filter { !images[$0].isSpacer }
-            if pages.isEmpty { continue }
-            let s = spreads.count
-            for p in pages { i2s[p] = s }
-            spreads.append(pages)
-        }
+    /// Global indices of chapter `c`'s pages.
+    public func pages(ofChapter c: Int) -> Range<Int> {
+        guard boundaries.indices.contains(c), chapters.indices.contains(c) else { return 0..<0 }
+        return boundaries[c]..<boundaries[c] + chapters[c].images.count
+    }
+
+    /// The spread of `page` shows the last page of its chapter.
+    public func showsChapterEnd(at page: Int) -> Bool {
+        spreads.indices.contains(spreadOf(page))
+            && spreads[spreadOf(page)].last == pages(ofChapter: chapterInfo(at: page).chapterIdx).last
+    }
+
+    /// Groups the pages into spreads for the mode and by what is known about
+    /// them. A spacer is in none.
+    private func rebuildSpreads() -> ReaderWork {
         var w = self
-        w.spreads = spreads
-        w.idxToSpread = i2s
+        w.spreads = []
+        w.idxToSpread = [Int](repeating: -1, count: images.count)
+        for face in chapters.indices.flatMap(faces(ofChapter:)) {
+            for page in face { w.idxToSpread[page] = w.spreads.count }
+            w.spreads.append(Array(face))
+        }
         return w
     }
 
-    /// New work after a mode/offset change (runtime toggle — no re-pad).
-    public func withMode(_ mode: ReaderPageMode, offset: Int) -> ReaderWork {
+    /// New work after a mode change (runtime toggle).
+    public func withMode(_ mode: ReaderPageMode) -> ReaderWork { regrouped(mode: mode) }
+
+    /// New work after something else was learned about its pages, too. What
+    /// is not given stays as it is.
+    public func regrouped(mode: ReaderPageMode? = nil, longStrips: Set<Int>? = nil,
+                          evidence: PairEvidence? = nil) -> ReaderWork {
         var w = self
-        w.pageMode = mode
-        return w.rebuildSpreads(offset: offset)
+        w.pageMode = mode ?? pageMode
+        w.longStrips = longStrips ?? self.longStrips
+        w.evidence = evidence ?? self.evidence
+        return w.rebuildSpreads()
+    }
+
+    /// The long strip that spread `s` consists of; nil for any other spread.
+    public func longStrip(inSpread s: Int) -> Int? {
+        guard spreads.indices.contains(s), let page = spreads[s].first,
+              longStrips.contains(page) else { return nil }
+        return page
     }
 
     /// Page-mode rule shared by the device reader and the external-display
@@ -345,24 +328,6 @@ public struct ReaderWork: Equatable {
             w = size.width
         }
         return CGSize(width: w, height: h)
-    }
-
-    /// Landscape 1-page mode side previews (#496) — which spreads sit in
-    /// the margins for a continuous pager position `pos`. The pager's
-    /// active pair is {floor(pos), ceil(pos)}; the margins always show
-    /// the spreads just OUTSIDE that pair, so a mid-turn never exposes
-    /// the same page twice (sliding cell + margin preview). At rest
-    /// pos == i this yields prev=i-1 (right side, RTL) and next=i+1
-    /// (left side); a rubber-banded pos clamps to the edge spread's real
-    /// neighbours. nil = no neighbour on that side (book edge).
-    public static func neighborSpreads(pos: CGFloat, count: Int)
-        -> (prev: Int?, next: Int?) {
-        guard count > 0 else { return (nil, nil) }
-        let f = min(max(Int(floor(pos)), 0), count - 1)
-        let c = min(max(Int(ceil(pos)), 0), count - 1)
-        let prev = f - 1, next = c + 1
-        return (prev >= 0 ? prev : nil,
-                next < count ? next : nil)
     }
 
     /// Landscape 1-page mode neighbour frames (#496) — each neighbour
@@ -461,16 +426,5 @@ public struct ReaderWork: Equatable {
         let s = min(max(r.lo + val, r.lo), r.hi)
         guard spreads.indices.contains(s) else { return nil }
         return spreads[s].first
-    }
-
-    /// Next/prev spread navigation — `goNext`/`goPrev`.
-    public func nextSpreadFirstPage(after globalIdx: Int) -> Int? {
-        let s = spreadOf(globalIdx)
-        return s + 1 < spreads.count ? spreads[s + 1][0] : nil
-    }
-
-    public func prevSpreadFirstPage(before globalIdx: Int) -> Int? {
-        let s = spreadOf(globalIdx)
-        return s > 0 ? spreads[s - 1][0] : nil
     }
 }

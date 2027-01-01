@@ -40,6 +40,14 @@ checks.positive_data_acceptance.expected-statuses = [
   "2xx", "3xx", "400", "401", "403", "404", "409", "429", "5xx",
 ]
 
+# Same wrong-clock guard, plus byte limits the schema counts in characters.
+
+[[operations]]
+include-name = "PUT /api/v1/reader-state"
+checks.positive_data_acceptance.expected-statuses = [
+  "2xx", "3xx", "400", "401", "403", "404", "409", "429", "5xx",
+]
+
 # /image's `Range` header is declared with the `^bytes=` prefix pattern; the
 # full Range grammar (and range validity vs. file size) can't be expressed in
 # the schema, so a malformed-but-pattern-matching value legitimately 400s.

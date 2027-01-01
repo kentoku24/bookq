@@ -21,6 +21,7 @@ import hashlib
 import hmac
 import http.client
 import json
+import sqlite3
 import time
 import urllib.parse
 
@@ -506,6 +507,21 @@ def test_admin_add_admin_is_rejected(ui_server, ui_state, ui_reset):
     assert headers["location"] == "/admin?status=admin-readonly"
     cp = users_cli(ui_state, "check", TEST_EMAIL)
     assert cp.returncode == 0 and cp.stdout.strip() == "admin"
+
+
+def test_admin_disable_ends_the_sign_ins_of_a_member_only(ui_server, ui_state, ui_reset):
+    with sqlite3.connect(ui_state / "refresh-tokens.sqlite3") as db:
+        db.execute("CREATE TABLE IF NOT EXISTS tokens (hash BLOB PRIMARY KEY, "
+                   "principal TEXT NOT NULL, exp REAL NOT NULL) WITHOUT ROWID")
+        for email in (OUTSIDE.lower(), TEST_EMAIL):
+            db.execute("INSERT INTO tokens VALUES (?, ?, ?)",
+                       (email.encode(), json.dumps([email, "", ""]), time.time() + 3600))
+    for email in (OUTSIDE, TEST_EMAIL):
+        _post_admin(ui_server, "disable", email)
+    with sqlite3.connect(ui_state / "refresh-tokens.sqlite3") as db:
+        left = [json.loads(who)[0] for (who,) in db.execute("SELECT principal FROM tokens")]
+        db.execute("DELETE FROM tokens")
+    assert left == [TEST_EMAIL]
 
 
 def test_admin_disable_admin_is_rejected(ui_server, ui_state, ui_reset):
