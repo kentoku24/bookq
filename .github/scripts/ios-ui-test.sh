@@ -485,6 +485,25 @@ if kill -0 "$BSPID" 2>/dev/null; then
 fi
 wait "$BSPID" 2>/dev/null || true
 
+# iOS puts off its work of a first boot (the wallpaper gallery, media
+# analysis, search indexes) and starts all of it at once, 9 to 24 minutes
+# after the boot. On a hosted runner the app then stops answering for
+# minutes, and a UI test that runs at that time fails. The unit tests used to
+# run first and take the hit; a UI leg has nothing in front of it. dasd is
+# the daemon that starts this work, and the app's background downloads do
+# not go through it. Only on GitHub Actions: the device is thrown away
+# there, and a local one would keep the setting.
+if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+  DASD="user/$(id -u)/com.apple.dasd"
+  xcrun simctl spawn "$UDID" launchctl disable "$DASD" || true
+  xcrun simctl spawn "$UDID" launchctl bootout "$DASD" || true
+  if xcrun simctl spawn "$UDID" launchctl print "$DASD" >/dev/null 2>&1; then
+    echo "WARN: $DASD still runs — first-boot work may slow the UI tests"
+  else
+    echo "== first-boot background work is off ($DASD)"
+  fi
+fi
+
 # `simctl uninstall` drops app containers but NOT Keychain items — they
 # live in the device keychain db outside the container, and AuthManager's
 # persist() writes there on every refresh. Reset it explicitly so the
