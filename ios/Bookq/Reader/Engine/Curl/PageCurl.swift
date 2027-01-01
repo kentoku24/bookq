@@ -9,6 +9,9 @@ protocol PageCurlHost: AnyObject {
     func curlSpread(_ spread: Int) -> LeafLayout.Spread?
     /// What the strip would show for a page out of memory.
     func curlPicture(ofPage page: Int) -> CurlPicture?
+    /// The page on that side of `spread` is turned as a sheet. If not, the
+    /// finger lifts nothing there.
+    func curlLifts(from spread: Int, forward: Bool) -> Bool
     /// A finger takes hold of the book: said once for every drag, before
     /// anything that comes of it.
     func curlWillFollowFinger()
@@ -386,6 +389,7 @@ final class PageCurl: NSObject {
     /// Lift the page on the side the finger goes to, or catch the one that
     /// is flying the other way.
     private func take(forward: Bool, x: Double, y: Double, for drag: inout Drag) {
+        guard host?.curlLifts(from: book.target, forward: forward) != false else { return }
         if !drag.isTold {
             drag.isTold = true
             host?.curlWillFollowFinger()
