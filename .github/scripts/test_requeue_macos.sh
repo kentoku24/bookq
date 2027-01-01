@@ -44,19 +44,26 @@ case "$url" in
   repos/o/r/actions/runs/*/jobs"?filter=latest&per_page=100")
     f="jobs-$(echo "$url" | cut -d/ -f6)"
     [ ! -f "$STUB/pushed" ] || mv "$STUB/pushed" "$STUB/api/pulls" ;;
+  repos/o/r/actions/runs/*[!0-9]*) echo "stub gh: unexpected url: $url" >&2; exit 2 ;;
+  repos/o/r/actions/runs/*) f="run-${url##*/}" ;;
   *) echo "stub gh: unexpected url: $url" >&2; exit 2 ;;
 esac
 [ -f "$STUB/api/$f" ] || { echo "HTTP 502" >&2; exit 1; }
 jq -r "$filter" "$STUB/api/$f"
 EOF
-chmod +x "$TMP/bin/gh"
+# A wait takes no time here, but what $TMP/later holds is the state of run 10 after it.
+cat > "$TMP/bin/sleep" <<'EOF'
+#!/usr/bin/env bash
+[ ! -f "$STUB/later" ] || mv "$STUB/later" "$STUB/api/run-10"
+EOF
+chmod +x "$TMP/bin/gh" "$TMP/bin/sleep"
 export PATH="$TMP/bin:$PATH" STUB="$TMP"
 # Never talk to the real GitHub.
 [ "$(command -v gh)" = "$TMP/bin/gh" ] || { echo "the stub gh is not in place" >&2; exit 1; }
 
 # --- what the API would say ------------------------------------------------
 reset() {
-  rm -rf "$TMP/api" "$TMP/posts" "$TMP/pushed"
+  rm -rf "$TMP/api" "$TMP/posts" "$TMP/pushed" "$TMP/later"
   mkdir "$TMP/api"
   : > "$TMP/posts"
   unset STUB_REFUSED DRY_RUN
@@ -98,18 +105,19 @@ CHANGES="$(job changes success hosted-1)"
 LOST_IOS="$(job ios-test cancelled)"
 
 # expect <what> <run id>... — the runs that were put back in line, in order.
-# With SAYS=<text>, the output must contain it.
+# With SAYS=<text>, the output must contain it. With RC=<n>, the script must
+# end with it instead of 0.
 expect() {
   local what="$1" want="" got out rc; shift
   for id in "$@"; do want+="repos/o/r/actions/runs/$id/rerun-failed-jobs"$'\n'; done
   out="$(bash "$DIR/requeue-macos.sh" o/r 2>&1)"; rc=$?
   got="$(cat "$TMP/posts")"$'\n'
   [ -n "$want" ] || want=$'\n'
-  if [ "$rc" = 0 ] && [ "$got" = "$want" ] && [[ "$out" == *"${SAYS:-}"* ]]; then
+  if [ "$rc" = "${RC:-0}" ] && [ "$got" = "$want" ] && [[ "$out" == *"${SAYS:-}"* ]]; then
     passed=$((passed + 1))
   else
     failed=$((failed + 1))
-    printf 'FAIL: %s\n  rc=%s\n  want: %s %s\n  got:  %s\n  output: %s\n' "$what" "$rc" "$want" "${SAYS:-}" "$got" "$out"
+    printf 'FAIL: %s\n  want: rc=%s %s %s\n  got:  rc=%s %s\n  output: %s\n' "$what" "${RC:-0}" "$want" "${SAYS:-}" "$rc" "$got" "$out"
   fi
 }
 
@@ -276,26 +284,44 @@ export DRY_RUN=1
 expect "a dry run"
 
 # --- GitHub is unwell -----------------------------------------------------------
+# The sweep goes on to the other runs, and is red at the end: with nobody to
+# put the jobs back in line, a green run would hide that.
 reset
-runs ios "$(run 10)"; jobs 10 "$LOST_IOS"
+runs ios "$(run 10)"; jobs 10 "$LOST_IOS"; echo '{"status":"completed"}' > "$TMP/api/run-10"
 runs smoke "$(run 20)"; jobs 20 "$(job 'safari-gate (0)' cancelled)"
 export STUB_REFUSED=repos/o/r/actions/runs/10/rerun-failed-jobs
-SAYS="::warning::ios.yml: GitHub refused to rerun run 10" expect "one refusal does not keep the other from its turn" 20
+RC=1 SAYS="::error::ios.yml: GitHub refused to rerun run 10" expect "one refusal does not keep the other from its turn" 20
+
+reset
+runs ios "$(run 10)"; jobs 10 "$LOST_IOS"; echo '{"status":"queued"}' > "$TMP/api/run-10"
+export STUB_REFUSED=repos/o/r/actions/runs/10/rerun-failed-jobs
+SAYS="ios.yml: run 10 is under way again" expect "another sweep was quicker"
+
+reset
+runs ios "$(run 10)"; jobs 10 "$LOST_IOS"
+echo '{"status":"completed"}' > "$TMP/api/run-10"; echo '{"status":"in_progress"}' > "$TMP/later"
+export STUB_REFUSED=repos/o/r/actions/runs/10/rerun-failed-jobs
+SAYS="ios.yml: run 10 is under way again" expect "another sweep was quicker, and GitHub is slow to say so"
+
+reset
+runs ios "$(run 10)"; jobs 10 "$LOST_IOS" # and no answer about run 10 after the refusal
+export STUB_REFUSED=repos/o/r/actions/runs/10/rerun-failed-jobs
+RC=1 SAYS="::error::ios.yml: GitHub refused to rerun run 10" expect "a refusal without a reason"
 
 reset
 runs ios "$(run 11 aaa 1 failure 0 other)" "$(run 10)"; jobs 11 "$LOST_IOS" # and no answer about the jobs of 10
 runs smoke "$(run 20)"; jobs 20 "$(job 'safari-gate (0)' cancelled)"
-SAYS="::warning::ios.yml: could not read the jobs of run 10" expect "nothing is rerun blindly" 11 20
+RC=1 SAYS="::error::ios.yml: could not read the jobs of run 10" expect "nothing is rerun blindly" 11 20
 
 reset
 rm "$TMP/api/ios"
 runs smoke "$(run 20)"; jobs 20 "$(job 'safari-gate (0)' cancelled)"
-SAYS="::warning::ios.yml: could not list the runs" expect "one workflow without a list of runs" 20
+RC=1 SAYS="::error::ios.yml: could not list the runs" expect "one workflow without a list of runs" 20
 
 reset
 runs ios "$(run 10)"; jobs 10 "$LOST_IOS"
 rm "$TMP/api/pulls"
-SAYS="::warning::ios.yml: could not list the open PRs" expect "no list of open PRs"
+RC=1 SAYS="::error::ios.yml: could not list the open PRs" expect "no list of open PRs"
 
 echo "passed: $passed, failed: $failed"
 [ "$failed" -eq 0 ]

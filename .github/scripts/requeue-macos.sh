@@ -11,6 +11,9 @@
 # This goes over the open PRs and reruns the failed jobs of a run only if every
 # one of them is such a job. A test that failed, or a job that ran into its own
 # timeout, had a runner and is left alone.
+#
+# If GitHub does not answer, or refuses, the sweep goes on with the other runs
+# and ends with 1: a green run would hide that nothing is put back in line.
 
 set -euo pipefail
 
@@ -40,15 +43,21 @@ verdict='
   | if length > 0 and all(.conclusion == "cancelled" and (.runner_name // "") == "" and (.steps | length) == 0)
     then "lost" else "leave" end'
 
+rc=0
+fail() {
+  echo "::error::$1"
+  rc=1
+}
+
 for workflow in "${WORKFLOWS[@]}"; do
   if ! runs="$(gh api "repos/$REPO/actions/workflows/$workflow/runs?event=pull_request&per_page=100" --jq "$candidates")"; then
-    echo "::warning::$workflow: could not list the runs"
+    fail "$workflow: could not list the runs"
     continue
   fi
   while read -r id sha attempt; do
     [ -n "$id" ] || continue
     if ! answer="$(gh api "repos/$REPO/actions/runs/$id/jobs?filter=latest&per_page=100" --jq "$verdict")"; then
-      echo "::warning::$workflow: could not read the jobs of run $id"
+      fail "$workflow: could not read the jobs of run $id"
       continue
     fi
     if [ "$answer" != lost ]; then
@@ -58,7 +67,7 @@ for workflow in "${WORKFLOWS[@]}"; do
     # Asked last, and anew for each run: there may have been a push. One that
     # comes later still is safe, a rerun does not cancel the runs in its group.
     if ! heads="$(gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" --jq '.[].head.sha')"; then
-      echo "::warning::$workflow: could not list the open PRs"
+      fail "$workflow: could not list the open PRs"
     elif ! grep -qxF "$sha" <<< "$heads"; then
       echo "$workflow: run $id is not the head of an open PR, left alone"
     elif [ "$attempt" -ge "$MAX_ATTEMPTS" ]; then
@@ -67,8 +76,13 @@ for workflow in "${WORKFLOWS[@]}"; do
       echo "$workflow: run $id got no runner on attempt $attempt, would rerun it"
     elif gh api -X POST "repos/$REPO/actions/runs/$id/rerun-failed-jobs" > /dev/null; then
       echo "$workflow: run $id got no runner on attempt $attempt, back in line"
+    # Refused. Two sweeps often meet, and the state of the run may lag behind
+    # the other one's request.
+    elif sleep 10 && status="$(gh api "repos/$REPO/actions/runs/$id" --jq .status)" && [ "$status" != completed ]; then
+      echo "$workflow: run $id is under way again, another sweep or a person was quicker"
     else
-      echo "::warning::$workflow: GitHub refused to rerun run $id"
+      fail "$workflow: GitHub refused to rerun run $id"
     fi
   done <<< "$runs"
 done
+exit "$rc"
