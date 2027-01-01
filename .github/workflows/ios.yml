@@ -64,10 +64,11 @@ jobs:
     # 26.x-only, and no macos-27 image is planned under GitHub's
     # per-Xcode-major image model.
     runs-on: xcode-27
-    # The longest leg (ui-reader) needs about 50 minutes on a hosted runner (5
-    # to set up, 10 to build, 33 for the tests), and a slow runner half as
-    # much again.
-    timeout-minutes: 90
+    # The longest leg (ui-reader) needs about 52 minutes on a hosted runner (4
+    # to set up, 13 to build, 34 for the tests). The retry for an infra error
+    # runs the tests of the leg a second time: about 87 minutes, and more on a
+    # slow runner.
+    timeout-minutes: 120
     strategy:
       # A failure in one leg says nothing about the others, and a rerun of
       # the failed jobs then repeats that leg alone.
@@ -172,8 +173,11 @@ jobs:
         with:
           toolchain: stable
 
+      # Both UI legs use the same key: the first one to finish saves it.
       - uses: Swatinem/rust-cache@v2
         if: steps.sdk.outputs.ok == 'true' && matrix.leg != 'unit'
+        with:
+          workspaces: rust
 
       # dav1d-sys (image avif-native, #563) probes system dav1d via
       # pkg-config — brew satisfies it (dav1d >=1.3 required).
