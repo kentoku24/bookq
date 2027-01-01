@@ -124,6 +124,44 @@ jobs 20 "$(job validate skipped)" "$(job 'safari-gate (0)' cancelled)" "$(job 's
 expect "one Safari leg without a runner, and the gate that sums them up" 20
 
 reset
+runs ios "$(run 10)"
+jobs 10 "$CHANGES" "$(job 'ios-test-leg (unit)' success hosted-1)" "$(job 'ios-test-leg (ui-rest)' cancelled)" "$(job ios-test failure hosted-3)"
+expect "one leg of ios-test without a runner, and the gate that sums them up" 10
+
+reset
+runs smoke "$(run 20)"
+jobs 20 "$(job 'pytest-rs-unit (2)' cancelled)" "$(job pytest-rs failure hosted-3)" "$(job uv-gate failure hosted-4)"
+expect "a pytest shard without a runner, and the two gates that sum them up" 20
+
+reset
+runs smoke "$(run 20)"
+jobs 20 "$(job 'safari-gate (0)' success hosted-1)" "$(job 'safari-gate (1)' success hosted-2)" "$(job safari-gate-all cancelled)"
+expect "a gate without a runner" 20
+
+# A job that runs whatever became of the ones it needs is such a gate. One that
+# the script does not know would keep its workflow from ever being rerun.
+# `done < <(…)`, not a pipe: expect counts in this shell.
+gates=0
+while read -r workflow gate; do
+  gates=$((gates + 1))
+  reset
+  runs "$workflow" "$(run 30)"; jobs 30 "$(job 'some leg' cancelled)" "$(job "$gate" failure hosted-3)"
+  expect "$gate, a gate in the $workflow workflow" 30
+done < <(
+  for workflow in ios:ios.yml smoke:workflow-smoke.yml; do
+    awk -v workflow="${workflow%%:*}" '
+      /^  [A-Za-z0-9_-]+:/ { job = $1; sub(/:.*/, "", job) }
+      /^    if: .*always\(\)/ { print workflow, job }' "$DIR/../workflows/${workflow#*:}"
+  done
+)
+if [ "$gates" -ge 3 ]; then
+  passed=$((passed + 1))
+else
+  failed=$((failed + 1))
+  echo "FAIL: found only $gates gates in the workflows, there are at least uv-gate, pytest-rs and safari-gate-all"
+fi
+
+reset
 runs ios "$(run 10)"; jobs 10 "$LOST_IOS"
 runs smoke "$(run 20)"; jobs 20 "$(job 'safari-gate (0)' cancelled)" "$(job safari-gate-all failure hosted-3)"
 expect "both workflows of a PR" 10 20
@@ -156,6 +194,22 @@ reset
 runs smoke "$(run 20)"
 jobs 20 "$(job 'safari-gate (0)' cancelled)" "$(job 'safari-gate (1)' failure hosted-2)" "$(job safari-gate-all failure hosted-3)"
 expect "a test that failed beside a leg without a runner"
+
+reset
+runs ios "$(run 10)"
+jobs 10 "$CHANGES" "$(job 'ios-test-leg (unit)' failure hosted-1)" "$(job 'ios-test-leg (ui-rest)' cancelled)" "$(job ios-test failure hosted-3)"
+expect "an iOS test that failed beside a leg without a runner"
+
+reset
+runs smoke "$(run 20)"
+jobs 20 "$(job pytest-rs-browser failure hosted-1)" "$(job pytest-rs failure hosted-3)" "$(job uv-gate failure hosted-4)" \
+  "$(job 'safari-gate (0)' cancelled)" "$(job safari-gate-all failure hosted-5)"
+expect "a pytest lane that failed beside a Safari leg without a runner"
+
+reset
+runs smoke "$(run 20)"
+jobs 20 "$(job validate failure hosted-1)" "$(job 'safari-gate (0)' cancelled)" "$(job safari-gate-all failure hosted-5)"
+expect "a job that no gate sums up failed beside a Safari leg without a runner"
 
 reset
 runs ios "$(run 10)"; jobs 10 "$CHANGES" "$(job ios-test cancelled hosted-1)"

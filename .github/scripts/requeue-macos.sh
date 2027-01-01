@@ -28,11 +28,15 @@ candidates='
   | select((.created_at | fromdateiso8601) > now - '"$MAX_AGE_DAYS"' * 86400)
   | "\(.id) \(.head_sha) \(.run_attempt)"'
 
-# safari-gate-all has a runner of its own and fails because a leg did. What kind
-# of runner a job waited for does not matter: without changes-ios, ios-test is
-# skipped, and a skipped check counts as passed.
+# A gate has a runner of its own and fails because a job it sums up did, so its
+# failure says nothing: that job is in the list too. (Where ios-test runs the
+# tests itself, its failure leaves the list empty, and the run is left alone.)
+# What kind of runner a job waited for does not matter: without changes-ios,
+# ios-test is skipped, and a skipped check counts as passed.
 verdict='
-  [.jobs[] | select(.conclusion != "success" and .conclusion != "skipped" and .name != "safari-gate-all")]
+  [.jobs[]
+   | select(.conclusion != "success" and .conclusion != "skipped")
+   | select((.conclusion == "failure" and (.name | IN("safari-gate-all", "uv-gate", "pytest-rs", "ios-test"))) | not)]
   | if length > 0 and all(.conclusion == "cancelled" and (.runner_name // "") == "" and (.steps | length) == 0)
     then "lost" else "leave" end'
 
