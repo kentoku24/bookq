@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 #
-# test_ios_ui_test.sh — regression tests for infra_failure() in ios-ui-test.sh:
-# which failed runs get a second attempt. (From claude/ci-macos-requeue.)
+# test_ios_ui_test.sh — regression tests for two functions of ios-ui-test.sh:
+# infra_failure(), which failed runs get a second attempt (from
+# claude/ci-macos-requeue), and test_selection(), which tests a CI leg runs.
 #
 # Usage: bash .github/scripts/test_ios_ui_test.sh
 #
-# The function is cut out of the script, so this needs no Xcode. `xcrun` is
+# The functions are cut out of the script, so this needs no Xcode. `xcrun` is
 # stubbed and prints the failure messages a test puts into the xcresult.
 
 set -uo pipefail
@@ -110,6 +111,61 @@ expect red "the warning about two classes" \
   "objc[21146]: Class UIAccessibilityLoaderWebShared is implemented in both /private/var/run/mnt/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 27.2.simruntime/a (0x1) and /b (0x2)." "$ASSERT"
 expect red "the service's own path" \
   "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/XPCServices/com.apple.CoreSimulator.CoreSimulatorService.xpc" "$ASSERT"
+
+# --- test_selection: every test runs in exactly one leg -------------------
+FUNC="$(sed -n '/^test_selection() {$/,/^}$/p' "$DIR/ios-ui-test.sh")"
+[ -n "$FUNC" ] || { echo "test_selection() not found in ios-ui-test.sh" >&2; exit 1; }
+eval "$FUNC"
+
+check() {
+  if [ "$2" = "$3" ]; then
+    passed=$((passed + 1))
+  else
+    failed=$((failed + 1))
+    echo "FAIL: $1: want '$2', got '$3'"
+  fi
+}
+
+# The legs the workflow starts, as it writes them.
+LEGS="$(sed -n 's/^ *leg: \[\(.*\)\]$/\1/p' "$DIR/../workflows/ios.yml" | tr -d ',')"
+check "the legs in ios.yml" "unit ui-reader ui-rest" "$LEGS"
+
+# selects <leg> <target/class>: xcodebuild's rule — a skip wins over an only,
+# and with no only everything is in.
+selects() {
+  local arg id has_only=0 only=0
+  for arg in $(test_selection "$1"); do
+    id="${arg#*:}"
+    case "$arg" in
+      -skip-testing:*) case "$2/" in "$id/"*) return 1 ;; esac ;;
+      -only-testing:*) has_only=1; case "$2/" in "$id/"*) only=1 ;; esac ;;
+      *) return 2 ;;
+    esac
+  done
+  [ "$has_only" -eq 0 ] || [ "$only" -eq 1 ]
+}
+
+# Every class there is, and ones nobody has written yet.
+IOS="$DIR/../../ios"
+CLASSES="$(cd "$IOS" && grep -rhoE "^(final )?class [A-Za-z0-9_]+: *XCTestCase" BookqUITests \
+  | sed -E 's/^(final )?class ([A-Za-z0-9_]+):.*/BookqUITests\/\2/')"
+check "ReaderUITests is still a class" 1 "$(echo "$CLASSES" | grep -cx "BookqUITests/ReaderUITests")"
+for class in $CLASSES BookqTests/APIModelTests BookqTests/NewTests \
+  BookqUITests/NewUITests BookqUITests/ReaderUITestsMore NewTarget/NewTests; do
+  in=""
+  for leg in $LEGS; do
+    if selects "$leg" "$class"; then in="$in $leg"; fi
+  done
+  case "$class" in
+    BookqTests/*) want=" unit" ;;
+    BookqUITests/ReaderUITests) want=" ui-reader" ;;
+    *) want=" ui-rest" ;;
+  esac
+  check "legs of $class" "$want" "$in"
+done
+
+check "a run without a leg selects everything" "" "$(test_selection all)"
+check "an unknown leg is an error" "refused" "$(test_selection ui 2>/dev/null || echo refused)"
 
 echo "passed: $passed, failed: $failed"
 [ "$failed" -eq 0 ]

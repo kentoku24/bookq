@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # ios-ui-test.sh — Xcode test runner for .github/workflows/ios.yml
 #
-# One job, one build: `build-for-testing` runs once into a cached
+# One build per run: `build-for-testing` runs once into a cached
 # DerivedData dir, then `test-without-building` executes BookqTests
-# (unit + API contract) and BookqUITests (XCUITest UX suite) back to
-# back against the same .xctestrun bundle. macOS runner minutes are
-# ~10x ubuntu, so the build cost is paid once per job rather than once
-# per test bundle.
+# (unit + API contract) and BookqUITests (XCUITest UX suite) against the
+# same .xctestrun bundle. A local run does both back to back; CI gives
+# each IOS_TEST_LEG a runner of its own (test_selection below).
 #
 # The simulator reaches the host-side TEST_MODE bookq at
 # http://127.0.0.1:8080 directly (simulator shares the host network —
@@ -18,11 +17,35 @@
 # Env:   DERIVED_DATA_PATH (default ~/Library/.../Bookq-ci-<worktree>),
 #        IOS_TEST_RESULTS (default ios/build/ios-test-results),
 #        IOS_DEVICE_NAME (dedicated simulator name, default "bookq-ci-tests"),
-#        IOS_SIM_ERASE=1 (force `simctl erase` instead of app uninstall)
+#        IOS_SIM_ERASE=1 (force `simctl erase` instead of app uninstall),
+#        IOS_TEST_LEG (all | unit | ui-reader | ui-rest, default all)
 set -u
 set -o pipefail
 SCRIPT_PATH="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 cd "$(dirname "$0")/../.."
+
+# The xcodebuild arguments of a leg, one per line. ReaderUITests is more
+# than half of the UI suite's time, so it has a leg to itself. `ui-rest` is
+# written as what the other legs leave over, not as a list of classes: a new
+# or renamed test class lands there by itself and can never run nowhere.
+# test_ios_ui_test.sh pins that.
+test_selection() {
+  case "$1" in
+    all) ;;
+    unit) echo "-only-testing:BookqTests" ;;
+    ui-reader) echo "-only-testing:BookqUITests/ReaderUITests" ;;
+    ui-rest)
+      echo "-skip-testing:BookqTests"
+      echo "-skip-testing:BookqUITests/ReaderUITests"
+      ;;
+    *)
+      echo "ERROR: unknown IOS_TEST_LEG '$1' (all | unit | ui-reader | ui-rest)" >&2
+      return 1
+      ;;
+  esac
+}
+LEG="${IOS_TEST_LEG:-all}"
+SELECTION="$(test_selection "$LEG")" || exit 1
 
 SERVER_URL="${1:-http://127.0.0.1:8080}"
 PROJECT="ios/Bookq.xcodeproj"
@@ -66,8 +89,10 @@ xcodebuild -list -project "$PROJECT" >/dev/null 2>&1 &
 # 127.0.0.1 (not localhost) forces IPv4 — on hosts where another service
 # listens on [::1]:8080 (e.g. AirPlay Receiver), localhost may resolve to ::1
 # and the health gate would hit the wrong service.
-echo "== server gate: $SERVER_URL/api/v1/health"
+# The unit tests stub the network, so their leg runs without a server.
+[ "$LEG" = unit ] || echo "== server gate: $SERVER_URL/api/v1/health"
 for i in $(seq 1 60); do
+  [ "$LEG" != unit ] || break
   if curl -sf "$SERVER_URL/api/v1/health" >/dev/null; then
     echo "server healthy after ${i}s"
     break
@@ -521,10 +546,10 @@ if [ "$INJECTED" != 1 ]; then
   echo "WARN: env injection failed; UI tests use default $SERVER_URL"
 fi
 
-# One test-without-building invocation runs BOTH bundles from the
-# xctestrun (BookqTests + BookqUITests) in a single session —
-# halves the clone-creation surface where the "device remained in
-# Creating state" flake lives, and skips a second device setup.
+# One test-without-building invocation runs everything the leg selects
+# (both bundles, for `all`) in a single session — halves the
+# clone-creation surface where the "device remained in Creating state"
+# flake lives, and skips a second device setup.
 #
 # Parallel testing is OFF: with it on, two simulator clones ran the UI
 # suite concurrently and starved each other — every test in a run was
@@ -569,6 +594,7 @@ fi
 # second pass ran into the job's time limit. test_ios_ui_test.sh pins all
 # this.
 BUNDLE="$RESULTS/tests.xcresult"
+echo "== test leg: $LEG ${SELECTION//$'\n'/ }"
 
 infra_failure() {
   local log="$1"
@@ -602,8 +628,11 @@ sys.exit(0 if msgs and all(INFRA.search(m) for m in msgs) else 1)
 
 for attempt in 1 2; do
   log="$RESULTS/tests.attempt${attempt}.log"
+  # Unquoted on purpose: one argument per line, and none holds a space.
+  # shellcheck disable=SC2086
   if xcodebuild test-without-building \
       -xctestrun "$XCTESTRUN" \
+      $SELECTION \
       -destination "$DEST" \
       -parallel-testing-enabled NO \
       -resultBundlePath "$BUNDLE" 2>&1 | tee "$log"; then

@@ -65,7 +65,7 @@ SwiftPM パッケージ `BookqCore` に切り出してある（#282）。Xcode �
 swift test --package-path ios/Packages/BookqCore
 ```
 
-`Bookq` スキームには入っていないので、CI では `ios-test` がシミュレータの準備より先に
+`Bookq` スキームには入っていないので、CI では `ios-test-leg (unit)` がシミュレータの準備より先に
 この `swift test` を走らせる（`.github/workflows/ios.yml` の "Run BookqCore tests"）。
 
 ドメインのテストは言語共通テストケース（`api/vectors/*.json`、#280）を
@@ -2034,8 +2034,21 @@ GPU が iPhone の画面で中央値 0.7 ms、iPad 13 インチの見開きで 1
   PR 単位の `concurrency` で superseded push は cancel される。
   `.github/scripts/ios-ui-test.sh`
   がシミュレータ選択（iPhone 13 優先・最新 runtime へフォールバック）→
-  DerivedData キャッシュ → `build-for-testing` → `BookqTests` →
-  `BookqUITests` を一括実行し、xcresult + サーバーログを artifact 化する。
+  DerivedData キャッシュ → `build-for-testing` → テスト、の順に実行し、
+  xcresult + サーバーログを artifact（`ios-test-results-<leg>`）にする。
+  CI ではテストを 3 台の runner に分ける（`ios-test-leg`。1 台では 80〜90 分かかる）。
+
+  | `IOS_TEST_LEG` | 走らせるもの |
+  | --- | --- |
+  | `unit` | BookqCore の `swift test`、`BookqTests`、Release ビルドの確認。サーバーは使わない |
+  | `ui-reader` | `ReaderUITests`（UI テストの時間の半分以上を占める） |
+  | `ui-rest` | 上の 2 つ以外のすべて。新しいテストクラスは何もしなくてもここに入る |
+  | `all`（既定） | 全部。手元で走らせるとき |
+
+  必須チェックの `ios-test` は 3 つの結果をまとめるだけのジョブで、1 つでも成功以外なら
+  落ちる。1 つだけ落ちたときは "Re-run failed jobs" でその leg だけをやり直せる。
+  3 つより増やさない: macOS の runner はアカウント全体で同時に 5 台までで、`safari-gate` の
+  2 台と合わせて 1 つの PR で使い切る。
   失敗したときに 1 回だけ再試行するのは infra の失敗（端末の複製・起動・転送）
   のときだけ。xcresult の失敗の文言で判定する側はタイムアウトの文言を含めない
   （製品のタイムアウトを再試行すると、遅い・壊れた画面が 2 回目に通って回帰を
