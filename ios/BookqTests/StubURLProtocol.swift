@@ -21,6 +21,7 @@ final class StubURLProtocol: URLProtocol {
         var asyncHandler: (@Sendable (URLRequest) async -> Response)?
         var failWith: URLError.Code?
         var isUnanswered: ((URLRequest) -> Bool)?
+        var failure: ((URLRequest) -> URLError.Code?)?
         var requests: [Rec] = []
     }
     /// The loading thread writes down the requests, and the tests and the
@@ -51,6 +52,11 @@ final class StubURLProtocol: URLProtocol {
         get { state.withLockUnchecked { $0.isUnanswered } }
         set { state.withLockUnchecked { $0.isUnanswered = newValue } }
     }
+    /// How a request fails, for a test in which not all fail alike.
+    static var failure: ((URLRequest) -> URLError.Code?)? {
+        get { state.withLockUnchecked { $0.failure } }
+        set { state.withLockUnchecked { $0.failure = newValue } }
+    }
     static var requests: [Rec] {
         get { state.withLockUnchecked { $0.requests } }
         set { state.withLockUnchecked { $0.requests = newValue } }
@@ -75,6 +81,10 @@ final class StubURLProtocol: URLProtocol {
         }
         if stub.isUnanswered?(request) == true {
             client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
+            return
+        }
+        if let code = stub.failure?(request) {
+            client?.urlProtocol(self, didFailWithError: URLError(code))
             return
         }
         if let h = stub.asyncHandler {

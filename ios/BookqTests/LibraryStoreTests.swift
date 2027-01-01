@@ -695,6 +695,43 @@ final class LibraryStoreTests: XCTestCase {
         }
     }
 
+    /// What came of the rescan is told: the tree that is fetched after it is
+    /// the old one when there was none, and looks like an answer.
+    func testReloadTellsWhatCameOfTheRescan() async {
+        let env = StubURLProtocol.json(envelope(1))
+        func reload(rescan: Int?, tree: Int = 200) async -> LibraryStore.Rescan {
+            StubURLProtocol.reset()
+            StubURLProtocol.isUnanswered = {
+                rescan == nil && $0.url?.path == "/api/v1/index/refresh"
+            }
+            StubURLProtocol.handler = { req in
+                if req.url?.path == "/api/v1/index/refresh" {
+                    return StubURLProtocol.json(["status": "ok"], status: rescan ?? 0)
+                }
+                return tree == 200 ? env : .init(status: tree, body: Data())
+            }
+            return await LibraryStore(api: api()).reload()
+        }
+        var got = await reload(rescan: 200)
+        XCTAssertEqual(got, .done)
+        got = await reload(rescan: 500)
+        XCTAssertEqual(got, .failed("サーバーエラー (HTTP 500)"))
+        got = await reload(rescan: nil)
+        XCTAssertEqual(got, .goesOn, "no answer in time, but the server is there")
+        for status in [504, 524] {
+            got = await reload(rescan: status)
+            XCTAssertEqual(got, .goesOn, "a proxy did not wait longer: HTTP \(status)")
+        }
+        for rescan in [200, nil] {
+            got = await reload(rescan: rescan, tree: 503)
+            XCTAssertEqual(got, .failed("サーバーエラー (HTTP 503)"), "the server is not there")
+        }
+        StubURLProtocol.reset()
+        StubURLProtocol.failWith = .cannotConnectToHost
+        got = await LibraryStore(api: api()).reload()
+        guard case .failed = got else { return XCTFail("\(got)") }
+    }
+
     /// The 3 s poll mostly learns nothing new, and then nothing is told: what
     /// is told redraws the shelf, and that makes the items of an open
     /// long-press menu anew under the finger.
@@ -788,14 +825,41 @@ final class LibraryStoreTests: XCTestCase {
     }
 
     /// Without a connection there is no server to ask for a scan: the pull
-    /// tries the tree once instead of waiting out two timeouts.
-    func testReloadOfflineDoesNotAskForARescan() async {
+    /// tries the tree once instead of waiting out two timeouts. Should the
+    /// server be back, it is asked after all.
+    func testReloadOfflineAsksForARescanOnceTheServerAnswers() async {
         let s = await loadedOfflineStore(searchTreeJSON)
+        StubURLProtocol.reset()
+        StubURLProtocol.failWith = .cannotConnectToHost
+        var rescan = await s.reload()
+        XCTAssertEqual(rescan, .notAsked)
+        XCTAssertEqual(StubURLProtocol.requests.compactMap(\.request.url?.path), ["/api/v1/tree"])
+
         StubURLProtocol.reset()
         let env = StubURLProtocol.json(envelope(1))
         StubURLProtocol.handler = { _ in env }
-        await s.reload()
-        XCTAssertEqual(StubURLProtocol.requests.compactMap(\.request.url?.path), ["/api/v1/tree"])
+        rescan = await s.reload()
+        XCTAssertEqual(rescan, .done)
+        XCTAssertEqual(StubURLProtocol.requests.compactMap(\.request.url?.path),
+                       ["/api/v1/tree", "/api/v1/index/refresh", "/api/v1/tree"])
+    }
+
+    /// A connection that was kept open may be gone when the app comes back to
+    /// it: then the server never got the question.
+    func testARescanIsAskedForAgainOnAConnectionThatWasLost() async {
+        let env = StubURLProtocol.json(envelope(1))
+        for losses in 1...2 {
+            StubURLProtocol.reset()
+            let asked = OSAllocatedUnfairLock(initialState: 0)
+            StubURLProtocol.failure = { request in
+                guard request.url?.path == "/api/v1/index/refresh" else { return nil }
+                return asked.withLock { $0 += 1; return $0 <= losses } ? .networkConnectionLost : nil
+            }
+            StubURLProtocol.handler = { _ in env }
+            let rescan = await LibraryStore(api: api()).reload()
+            XCTAssertEqual(rescan, losses == 1 ? .done : .goesOn)
+            XCTAssertEqual(asked.withLock { $0 }, 2)
+        }
     }
 
     /// A pull while a load is in flight is not dropped (the plain
@@ -836,7 +900,7 @@ final class LibraryStoreTests: XCTestCase {
 
         await gate.open()
         await poll.value
-        await pull.value
+        _ = await pull.value
         XCTAssertEqual(treeRequests().count, 2, "the pull fetched again after the load")
         XCTAssertEqual(s.generation, 2)
         XCTAssertEqual(s.tree.map(\.name), ["作品A", "作品B"])
@@ -875,7 +939,7 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertTrue(s.loading, "the poll's load is in flight")
 
         var menuDone = false
-        let menu = Task { await s.refresh(); menuDone = true }
+        let menu = Task { await s.reload(); menuDone = true }
         waited = 0
         while s.loadWaiterCountForTesting == 0, !menuDone, waited < 1500 {
             try await Task.sleep(nanoseconds: 2_000_000)

@@ -302,6 +302,19 @@ final class BookqAPITests: XCTestCase {
         XCTAssertEqual(v.ok, 0); XCTAssertEqual(v.fail, 0)
     }
 
+    /// A rescan the server does not finish in time says nothing about the
+    /// connection: the shelf would go offline while the server works.
+    func testARescanWithoutAnAnswerIsNeutral() async {
+        let v = Verdicts()
+        StubURLProtocol.failWith = .timedOut
+        try? await apiWithReporter(v).refresh()
+        StubURLProtocol.failWith = nil
+        StubURLProtocol.handler = { _ in StubURLProtocol.json([:], status: 504) }
+        try? await apiWithReporter(v).refresh()
+        XCTAssertEqual(StubURLProtocol.requests.count, 2)
+        XCTAssertEqual(v.ok, 0); XCTAssertEqual(v.fail, 0)
+    }
+
     /// Cancellations are caller-driven (intentional aborts) — never
     /// connectivity evidence (spec §5 note).
     func testReporterCancelledIsNeutral() async {

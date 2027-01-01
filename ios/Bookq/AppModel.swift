@@ -817,19 +817,46 @@ final class AppModel: ObservableObject {
 
     /// One-line toast; a newer notice replaces the older one and restarts
     /// its clock (the previous auto-clear must not cut it short). An error
-    /// (a refused action) stays 5 s, as the web's error toast; others 2 s.
-    func showNotice(_ text: String, isError: Bool = false) {
+    /// (a refused action) stays 5 s, as the web's error toast; others 2 s,
+    /// unless it `stays` as long.
+    func showNotice(_ text: String, isError: Bool = false, stays: Bool = false) {
         notice = text
         noticeIsError = isError
         noticeAt = Date()
         noticeTask?.cancel()
-        let duration = Duration.seconds(isError ? 5 : 2)
+        let duration = Duration.seconds(isError || stays ? 5 : 2)
         notices.send(Notice(text: text, duration: duration))
         noticeTask = Task { [weak self] in
             try? await Task.sleep(for: duration)
             guard !Task.isCancelled else { return }
             self?.notice = nil
             self?.noticeIsError = false
+        }
+    }
+
+    /// The shelf was pulled down, or 再読み込み chosen: what is new in the
+    /// library, and new covers of what was replaced. Says when that did not
+    /// work: the shelf looks the same as when nothing has changed.
+    func reloadLibrary() async {
+        guard let library else { return }
+        let rescan = await library.reload()
+        guard library === self.library else { return }
+        // By the names of the new tree: a cover made of several works would
+        // get a hole where one of the old tree is gone.
+        if online.isOnline {
+            await ImagePipeline.shared.askAgain()
+            ImageRetry.shared.askAgain()
+        }
+        switch rescan {
+        case .done, .notAsked:
+            break
+        case .goesOn:
+            let text = "まだ読み直しています。終わると棚に出ます"
+            // After a minute of waiting nobody looks at that very moment.
+            showNotice(text, stays: true)
+            UIAccessibility.post(notification: .announcement, argument: text)
+        case .failed(let why):
+            refuse("蔵書を読み直せませんでした: \(why)")
         }
     }
 

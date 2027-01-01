@@ -92,9 +92,7 @@ struct FolderLevelView: View {
                     deleteRequest = $0
                 }),
             onFolderTap: { onFolderTap(path: $0.path, node: $0.node) },
-            // Pull to refresh: tree + visibility again; a pull during a
-            // running poll waits for it and fetches once more.
-            onRefresh: { [library] in await library.reload() },
+            onRefresh: { [model] in await model.reloadLibrary() },
             // The root is replaced by the search results while a query is
             // live; its position comes back when search closes.
             scrollMemoryLevel: path.isEmpty && searchExternal ? "" : nil)
