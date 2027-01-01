@@ -873,6 +873,62 @@ final class ReaderUITests: XCTestCase {
                          "browse level did not restore after reader close")
     }
 
+    /// Down from the middle closes the book, sliding pages or paper; from an
+    /// edge, too short, or on an enlarged page it does not.
+    func testSwipeDownFromTheMiddleClosesTheBook() throws {
+        try startOver()
+        openVol1Reader()
+        let size = app.frame.size
+        func swipeDown(x: CGFloat, by distance: CGFloat, taking time: TimeInterval) throws {
+            let from = CGPoint(x: size.width * x, y: size.height * 0.35)
+            try Fingers(touches: [.init(from: from, to: CGPoint(x: from.x, y: from.y + distance),
+                                        down: 0, up: time)]).perform()
+        }
+        func expectOpen(_ message: String) {
+            // Longer than closing the reader takes.
+            RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+            XCTAssertTrue(element("readerPager").exists, message)
+            expectCounter("1 / 3")
+        }
+        try swipeDown(x: 0.15, by: 250, taking: 0.4)
+        expectOpen("a swipe at the edge closed the book")
+        try swipeDown(x: 0.5, by: 60, taking: 0.8)
+        expectOpen("a short drag closed the book")
+
+        try swipeDown(x: 0.5, by: 250, taking: 0.4)
+        app.assertGone(element("readerPager"), within: 10, "the swipe did not close the book")
+        app.assertExists(tile("Series/vol1"), within: 30)
+
+        // The same book again, enlarged: the finger pans it.
+        tile("Series/vol1").tap()
+        app.assertExists(counter, within: 60)
+        element("readerPager").pinch(withScale: 2.5, velocity: 2)
+        try swipeDown(x: 0.5, by: 250, taking: 0.4)
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        XCTAssertTrue(element("readerPager").exists, "panning an enlarged page closed the book")
+    }
+
+    /// The same with paper pages, and from the face after the last page.
+    func testSwipeDownClosesPaperPagesAndTheEndFace() throws {
+        try startOver(extraArguments: ["-bookq.reader.paperPageTurn", "<true/>"])
+        app.assertExists(tile("Other"), within: 60)
+        tile("Other").tap()
+        expectCounter("1 / 1", timeout: 60)
+        let from = CGPoint(x: app.frame.width / 2, y: app.frame.height * 0.35)
+        let down = Fingers(touches: [.init(from: from, to: CGPoint(x: from.x, y: from.y + 250),
+                                           down: 0, up: 0.4)])
+        try down.perform()
+        app.assertGone(element("readerPager"), within: 10, "the swipe did not close the paper book")
+
+        tile("Other").tap()
+        expectCounter("1 / 1", timeout: 60)
+        tap(atX: 0.05)
+        app.assertExists(endFace, within: 10)
+        try down.perform()
+        app.assertGone(endFace, within: 10, "the swipe did not close the end face")
+        app.assertExists(tile("Other"), within: 15)
+    }
+
     func testReaderSettingsSheetOpensAndCloses() throws {
         openVol1Reader()
         app.buttons["readerSettingsBtn"].tap()

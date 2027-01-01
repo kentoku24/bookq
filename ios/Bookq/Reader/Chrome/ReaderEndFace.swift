@@ -5,6 +5,7 @@ import SwiftUI
 /// come, and back off it. Without the page animation it cuts, as a turn does.
 struct ReaderEndLayer: View {
     let session: ReaderSession
+    var onClose: () -> Void = {}
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -24,7 +25,8 @@ struct ReaderEndLayer: View {
             // face that is still on its way, and tap in another zone. Nor does
             // it go with the face: of two overlapping taps the second would be
             // lost.
-            ReaderEndElement(session: session, words: session.ending?.lines.joined(separator: "。"))
+            ReaderEndElement(session: session, words: session.ending?.lines.joined(separator: "。"),
+                             onClose: onClose)
                 .ignoresSafeArea()
         }
     }
@@ -77,12 +79,14 @@ private struct ReaderEndFace: View {
 private struct ReaderEndElement: UIViewRepresentable {
     let session: ReaderSession
     let words: String?
+    let onClose: () -> Void
 
     func makeUIView(context: Context) -> ElementView { ElementView(session: session) }
 
     func updateUIView(_ view: ElementView, context: Context) {
         view.session = session
         view.words = words
+        view.onClose = onClose
     }
 
     /// One element, turned from the way the pager is (`PagerScrollView`), down
@@ -91,6 +95,7 @@ private struct ReaderEndElement: UIViewRepresentable {
     /// would seem to pause (`ReaderEnd`).
     final class ElementView: UIView, UIGestureRecognizerDelegate {
         var session: ReaderSession
+        var onClose: () -> Void = {}
         var words: String? {
             didSet {
                 guard words != oldValue else { return }
@@ -146,7 +151,16 @@ private struct ReaderEndElement: UIViewRepresentable {
 
         @objc private func dragged(_ pan: UIPanGestureRecognizer) {
             guard pan.state == .ended else { return }
-            released(pan.translation(in: self), velocity: pan.velocity(in: self))
+            let moved = pan.translation(in: self), velocity = pan.velocity(in: self)
+            // Down from the middle closes the book, as on a page.
+            let finger = pan.location(in: self)
+            if CloseSwipe.begins(at: CGPoint(x: finger.x - moved.x, y: finger.y - moved.y),
+                                 width: bounds.width, heading: moved),
+               CloseSwipe.closes(moved: moved, velocity: velocity, height: bounds.height) {
+                onClose()
+            } else {
+                released(moved, velocity: velocity)
+            }
         }
 
         /// A pinch leads nowhere from here, but a finger of it that stays

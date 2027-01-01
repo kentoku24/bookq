@@ -142,6 +142,8 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
     /// loads (the host's make), and loading must not paint over it.
     private var canvas: UIColor = .black
     private let overviewPinchRecognizer = UIPinchGestureRecognizer()
+    /// Down from the middle: the book is put away (`CloseSwipe`).
+    private let closeRecognizer = UIPanGestureRecognizer()
     private let edgeFeedback = UIImpactFeedbackGenerator(style: .medium)
     /// Settable because a test cannot change the system's setting.
     var isReduceMotionEnabled: () -> Bool = { UIAccessibility.isReduceMotionEnabled }
@@ -489,6 +491,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         let g = geometry(for: size, focus: target)
 
         isApplyingLayout = true
+        zoomScrollView.transform = .identity   // a frame means nothing under another
         zoomScrollView.frame = CGRect(origin: .zero, size: size)
         stripContainer.frame = CGRect(origin: .zero, size: size)
         zoomScrollView.contentSize = size
@@ -502,6 +505,7 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         pagerScrollView.contentSize = CGSize(width: strip.contentWidth, height: size.height)
         pagerScrollView.contentOffset = CGPoint(x: count > 0 ? strip.offsetX(of: target) : 0, y: 0)
         isApplyingLayout = false
+        if isClosing { followCloseSwipe() }
 
         for view in spreadViews.values { recycle(view) }
         spreadViews.removeAll()
@@ -907,20 +911,21 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         curl.open(count: spreads.count, at: reportedSpread, shared: Set(singles))
     }
 
-    /// Who gets the swipes: the paper, the strip, or — zoomed — neither.
+    /// Who gets the swipes: the paper, the strip, or — zoomed, and while a
+    /// finger is taking the book away — neither.
     private func updateTurnStyle() {
         #if DEBUG
         defer { if Self.turnProbe { updateAccessibility() } }
         #endif
         guard curl != nil else {
-            pagerScrollView.isScrollEnabled = !zoomed
+            pagerScrollView.isScrollEnabled = !zoomed && !isClosing
             return
         }
         let fits = chase == nil && !(focusSpread - 1...focusSpread + 1).contains(where: isStrip)
         // The strip keeps a finger that is on it already.
         if !fits || !pagerScrollView.isTracking || tapRecognizer.isReleasing { paperFits = fits }
-        pagerScrollView.isScrollEnabled = !zoomed && !curlsPages
-        curl?.pan.isEnabled = !zoomed && curlsPages
+        pagerScrollView.isScrollEnabled = !zoomed && !isClosing && !curlsPages
+        curl?.pan.isEnabled = !zoomed && !isClosing && curlsPages
         if curlsPages { curl?.rest(at: reportedSpread) }
     }
 
@@ -1246,6 +1251,77 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
         overviewPinchRecognizer.delaysTouchesEnded = false
         overviewPinchRecognizer.delegate = self
         rootView.addGestureRecognizer(overviewPinchRecognizer)
+
+        closeRecognizer.addTarget(self, action: #selector(handleCloseSwipe(_:)))
+        closeRecognizer.maximumNumberOfTouches = 1
+        closeRecognizer.cancelsTouchesInView = false
+        closeRecognizer.delaysTouchesEnded = false
+        closeRecognizer.delegate = self
+        rootView.addGestureRecognizer(closeRecognizer)
+    }
+
+    /// Up and down belong to an enlarged page and to a long strip, and a page
+    /// that a finger is turning is not dropped halfway.
+    private var canSwipeToClose: Bool {
+        !zoomed && !zoomScrollView.isZooming && zoomScrollView.zoomScale == 1
+            && !isStripHeld && currentStripView == nil && !isStrip(session.currentSpread)
+    }
+
+    /// A finger is taking the book away. No other one turns its pages meanwhile;
+    /// a second one may still make it a pinch.
+    private var isClosing: Bool {
+        closeRecognizer.state == .began || closeRecognizer.state == .changed
+    }
+
+    private func followCloseSwipe() {
+        let y = closeRecognizer.translation(in: rootView).y
+        zoomScrollView.transform = CGAffineTransform(translationX: 0, y: max(y, 0))
+    }
+
+    /// The page comes along with the finger; let go too early, it goes back.
+    @objc private func handleCloseSwipe(_ pan: UIPanGestureRecognizer) {
+        switch pan.state {
+        case .began:
+            // It takes a settled spread along.
+            if let target = chase?.target ?? landing { finishChase(at: target) }
+            updateTurnStyle()
+            landCurl()
+            followCloseSwipe()
+        case .changed:
+            followCloseSwipe()
+        case .ended where CloseSwipe.closes(moved: pan.translation(in: rootView),
+                                            velocity: pan.velocity(in: rootView),
+                                            height: rootView.bounds.height):
+            // The page stays where it was let go: the reader leaves from there.
+            onClose()
+        default:
+            updateTurnStyle()
+            putPageBack()
+        }
+    }
+
+    private func putPageBack() {
+        guard !zoomScrollView.transform.isIdentity else { return }
+        guard !isReduceMotionEnabled() else {
+            zoomScrollView.transform = .identity
+            return
+        }
+        UIView.animate(withDuration: 0.3, delay: 0, usingSpringWithDamping: 1,
+                       initialSpringVelocity: 0, options: .allowUserInteraction) {
+            self.zoomScrollView.transform = .identity
+        }
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === closeRecognizer else { return true }
+        // Of a quick swipe UIKit knows the way so far but no speed yet (0, 0),
+        // of a slow one the speed but no way.
+        let moved = closeRecognizer.translation(in: rootView)
+        let finger = closeRecognizer.location(in: rootView)
+        return canSwipeToClose
+            && CloseSwipe.begins(at: CGPoint(x: finger.x - moved.x, y: finger.y - moved.y),
+                                 width: rootView.bounds.width,
+                                 heading: moved == .zero ? closeRecognizer.velocity(in: rootView) : moved)
     }
 
     /// Every zone acts on touch-up with no wait (there is no double tap to
@@ -1315,6 +1391,9 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
         switch recognizer.state {
         case .began:
             tapRecognizer.pinchBegan()
+            // Cancels it: the page goes back.
+            closeRecognizer.isEnabled = false
+            closeRecognizer.isEnabled = true
             pinchStartZoom = zoomScrollView.zoomScale
             overviewOpenedByPinch = false
         case .changed:
@@ -1330,6 +1409,7 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                            shouldReceive touch: UITouch) -> Bool {
+        if isClosing, gestureRecognizer !== overviewPinchRecognizer { return false }
         // A drag turns the page wherever it begins.
         if gestureRecognizer === curl?.pan { return true }
         // Controls (a page's 再読み込み) handle their own taps.
