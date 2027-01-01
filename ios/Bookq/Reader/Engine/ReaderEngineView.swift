@@ -16,11 +16,14 @@ struct ReaderEngineView: UIViewControllerRepresentable {
     var paperPageTurn: Bool
     /// The overview or the settings sheet is over the pager.
     var isCovered: Bool
+    /// Down from the middle takes the reader along.
+    var slide = CloseSlide()
     /// Esc on a hardware keyboard.
     var onClose: () -> Void
 
     func makeUIViewController(context: Context) -> ReaderPagerController {
         let controller = ReaderPagerController(session: session, onClose: onClose)
+        controller.slide = slide
         controller.apply(background: background, tone: tone)
         return controller
     }

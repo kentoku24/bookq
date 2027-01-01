@@ -889,6 +889,8 @@ final class ReaderUITests: XCTestCase {
             RunLoop.current.run(until: Date().addingTimeInterval(1.5))
             XCTAssertTrue(element("readerPager").exists, message)
             expectCounter("1 / 3")
+            // On the screen behind the reader, but not for VoiceOver.
+            XCTAssertFalse(tile("Series/vol1").exists, "the shelf behind the reader can be reached")
         }
         try swipeDown(x: 0.15, by: 250, taking: 0.4)
         expectOpen("a swipe at the edge closed the book")

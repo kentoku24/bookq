@@ -25,9 +25,12 @@ final class AppModel: ObservableObject {
             if oldValue == nil { readerOwner = currentOwner }
             if openReader == nil { readerHop = nil }
             readerVolume = nil
+            isShelfUncovered = false
             pair.soloReaderIsUp = openReader != nil
         }
     }
+    /// The shelf shows behind a reader that a finger takes down.
+    @Published private(set) var isShelfUncovered = false
     /// Who `openReader` was opened under. Kept while it is only replaced:
     /// an expired session rewrites it after the user is gone.
     private var readerOwner: ReaderOwner?
@@ -751,8 +754,23 @@ final class AppModel: ObservableObject {
 
     /// The solo cover was dismissed (close button or system gesture).
     func closeSoloReader() {
-        if case .solo(let path, _) = openReader { showShelf(holding: readerVolume ?? path) }
+        showShelfOfReader()
         openReader = nil
+    }
+
+    /// A finger begins to take the solo reader down: the shelf it leads back
+    /// to is behind it.
+    func uncoverShelf() {
+        guard openReader != nil else { return }
+        showShelfOfReader()
+        isShelfUncovered = true
+    }
+
+    /// The finger has left the reader where it was.
+    func coverShelf() { isShelfUncovered = false }
+
+    private func showShelfOfReader() {
+        if case .solo(let path, _) = openReader { showShelf(holding: readerVolume ?? path) }
     }
 
     /// The paired cover was dismissed by hand. A black one stays: it goes
