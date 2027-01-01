@@ -60,6 +60,8 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
 
     let session: ReaderSession
     var onClose: () -> Void
+    /// The whole reader, on its way down with a finger.
+    var slide: CloseSlide?
 
     private let rootView = ReaderRootView()
     // The two scroll views are internal (not private) only so the layout
@@ -496,7 +498,6 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         let g = geometry(for: size, focus: target)
 
         isApplyingLayout = true
-        zoomScrollView.transform = .identity   // a frame means nothing under another
         zoomScrollView.frame = CGRect(origin: .zero, size: size)
         stripContainer.frame = CGRect(origin: .zero, size: size)
         zoomScrollView.contentSize = size
@@ -510,7 +511,6 @@ final class ReaderPagerController: UIViewController, ReaderEngine {
         pagerScrollView.contentSize = CGSize(width: strip.contentWidth, height: size.height)
         pagerScrollView.contentOffset = CGPoint(x: count > 0 ? strip.offsetX(of: target) : 0, y: 0)
         isApplyingLayout = false
-        if isClosing { followCloseSwipe() }
 
         for view in spreadViews.values { recycle(view) }
         spreadViews.removeAll()
@@ -1309,11 +1309,10 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
     }
 
     private func followCloseSwipe() {
-        let y = closeRecognizer.translation(in: rootView).y
-        zoomScrollView.transform = CGAffineTransform(translationX: 0, y: max(y, 0))
+        slide?.follow(closeRecognizer.translation(in: rootView).y)
     }
 
-    /// The page comes along with the finger; let go too early, it goes back.
+    /// The reader comes along with the finger; let go too early, it goes back.
     @objc private func handleCloseSwipe(_ pan: UIPanGestureRecognizer) {
         switch pan.state {
         case .began:
@@ -1321,29 +1320,17 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
             if let target = chase?.target ?? landing { finishChase(at: target) }
             updateTurnStyle()
             landCurl()
+            slide?.begin()
             followCloseSwipe()
         case .changed:
             followCloseSwipe()
         case .ended where CloseSwipe.closes(moved: pan.translation(in: rootView),
                                             velocity: pan.velocity(in: rootView),
                                             height: rootView.bounds.height):
-            // The page stays where it was let go: the reader leaves from there.
-            onClose()
+            slide?.leave(velocity: pan.velocity(in: rootView).y, height: rootView.bounds.height)
         default:
             updateTurnStyle()
-            putPageBack()
-        }
-    }
-
-    private func putPageBack() {
-        guard !zoomScrollView.transform.isIdentity else { return }
-        guard !isReduceMotionEnabled() else {
-            zoomScrollView.transform = .identity
-            return
-        }
-        UIView.animate(withDuration: 0.3, delay: 0, usingSpringWithDamping: 1,
-                       initialSpringVelocity: 0, options: .allowUserInteraction) {
-            self.zoomScrollView.transform = .identity
+            slide?.putBack()
         }
     }
 
@@ -1427,7 +1414,7 @@ extension ReaderPagerController: UIGestureRecognizerDelegate {
         switch recognizer.state {
         case .began:
             tapRecognizer.pinchBegan()
-            // Cancels it: the page goes back.
+            // Cancels it: the reader goes back.
             closeRecognizer.isEnabled = false
             closeRecognizer.isEnabled = true
             pinchStartZoom = zoomScrollView.zoomScale

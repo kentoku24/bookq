@@ -5,7 +5,7 @@ import SwiftUI
 /// come, and back off it. Without the page animation it cuts, as a turn does.
 struct ReaderEndLayer: View {
     let session: ReaderSession
-    var onClose: () -> Void = {}
+    var slide = CloseSlide()
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -26,7 +26,7 @@ struct ReaderEndLayer: View {
             // it go with the face: of two overlapping taps the second would be
             // lost.
             ReaderEndElement(session: session, words: session.ending?.lines.joined(separator: "。"),
-                             onClose: onClose)
+                             slide: slide)
                 .ignoresSafeArea()
         }
     }
@@ -79,14 +79,13 @@ private struct ReaderEndFace: View {
 private struct ReaderEndElement: UIViewRepresentable {
     let session: ReaderSession
     let words: String?
-    let onClose: () -> Void
+    let slide: CloseSlide
 
-    func makeUIView(context: Context) -> ElementView { ElementView(session: session) }
+    func makeUIView(context: Context) -> ElementView { ElementView(session: session, slide: slide) }
 
     func updateUIView(_ view: ElementView, context: Context) {
         view.session = session
         view.words = words
-        view.onClose = onClose
     }
 
     /// One element, turned from the way the pager is (`PagerScrollView`), down
@@ -95,7 +94,9 @@ private struct ReaderEndElement: UIViewRepresentable {
     /// would seem to pause (`ReaderEnd`).
     final class ElementView: UIView, UIGestureRecognizerDelegate {
         var session: ReaderSession
-        var onClose: () -> Void = {}
+        private let slide: CloseSlide
+        /// The finger takes the reader down.
+        private var isClosing = false
         var words: String? {
             didSet {
                 guard words != oldValue else { return }
@@ -110,8 +111,9 @@ private struct ReaderEndElement: UIViewRepresentable {
         private let panRecognizer = UIPanGestureRecognizer()
         private let pinchRecognizer = UIPinchGestureRecognizer()
 
-        init(session: ReaderSession) {
+        init(session: ReaderSession, slide: CloseSlide) {
             self.session = session
+            self.slide = slide
             super.init(frame: .zero)
             tapRecognizer.onTap = { [weak self] in self?.tapped(landed: $0, lifted: $1) }
             panRecognizer.addTarget(self, action: #selector(dragged))
@@ -144,22 +146,31 @@ private struct ReaderEndElement: UIViewRepresentable {
 
         /// The zones of the page. The middle one shows the controls.
         private func tapped(landed: CGPoint, lifted: CGPoint) {
-            guard !panRecognizer.isFlicked(along: \.x, byFingerAt: lifted, in: self) else { return }
+            // No other finger turns while one takes the reader down.
+            guard !isClosing, !panRecognizer.isFlicked(along: \.x, byFingerAt: lifted, in: self) else { return }
             session.turn(tapIntent(frac: Double(landed.x / max(bounds.width, 1)),
                                    tapForwardLeft: session.prefs.tapForwardLeft, zoomed: false))
         }
 
+        /// Down from the middle closes the book, as on a page. Any other way
+        /// counts once the finger lifts.
         @objc private func dragged(_ pan: UIPanGestureRecognizer) {
-            guard pan.state == .ended else { return }
             let moved = pan.translation(in: self), velocity = pan.velocity(in: self)
-            // Down from the middle closes the book, as on a page.
-            let finger = pan.location(in: self)
-            if CloseSwipe.begins(at: CGPoint(x: finger.x - moved.x, y: finger.y - moved.y),
-                                 width: bounds.width, heading: moved),
-               CloseSwipe.closes(moved: moved, velocity: velocity, height: bounds.height) {
-                onClose()
-            } else {
+            switch pan.state {
+            case .began:
+                guard isClosing else { return }
+                slide.begin()
+                slide.follow(moved.y)
+            case .changed:
+                if isClosing { slide.follow(moved.y) }
+            case .ended where !isClosing:
                 released(moved, velocity: velocity)
+            case .ended where CloseSwipe.closes(moved: moved, velocity: velocity, height: bounds.height):
+                isClosing = false
+                slide.leave(velocity: velocity.y, height: bounds.height)
+            default:
+                if isClosing { slide.putBack() }
+                isClosing = false
             }
         }
 
@@ -181,6 +192,17 @@ private struct ReaderEndElement: UIViewRepresentable {
                                           velocityX: -velocity.x) == 0 {
                 session.turn(.previous)
             }
+        }
+
+        /// Which way the finger sets out is told here only: of a quick swipe
+        /// `.began` knows neither the way nor the speed.
+        override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard gestureRecognizer === panRecognizer else { return true }
+            let moved = panRecognizer.translation(in: self), finger = panRecognizer.location(in: self)
+            isClosing = CloseSwipe.begins(
+                at: CGPoint(x: finger.x - moved.x, y: finger.y - moved.y), width: bounds.width,
+                heading: moved == .zero ? panRecognizer.velocity(in: self) : moved)
+            return true
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,

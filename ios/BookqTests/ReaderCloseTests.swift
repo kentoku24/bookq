@@ -93,6 +93,23 @@ final class ReaderCloseTests: XCTestCase {
         XCTAssertEqual(levels(model), ["Flat/Only"])
     }
 
+    /// A finger takes the reader down: the folder is behind it, and the book
+    /// stays open until the finger says so.
+    func testTheFolderIsBehindTheReaderBeforeItCloses() async {
+        let model = await app()
+        model.openReader = .solo(path: "Author/Series/vol1", fromStart: false)
+        model.readerReads("Flat/Only/a")
+        model.uncoverShelf()
+        XCTAssertEqual(levels(model), ["Flat/Only"])
+        XCTAssertNotNil(model.openReader)
+        XCTAssertTrue(model.isShelfUncovered)
+        model.coverShelf()
+        XCTAssertFalse(model.isShelfUncovered)
+        model.uncoverShelf()
+        model.closeSoloReader()
+        XCTAssertFalse(model.isShelfUncovered)
+    }
+
     func testAFolderThatIsGoneLeadsToTheNearestOneLeft() async {
         let model = await app()
         close("Author/Gone/vol1", in: model)

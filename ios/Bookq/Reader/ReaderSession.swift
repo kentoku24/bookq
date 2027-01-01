@@ -248,7 +248,7 @@ final class ReaderSession {
     @ObservationIgnored private(set) var displayScale: CGFloat = 2
     @ObservationIgnored private var loadGeneration = 0
     @ObservationIgnored private(set) var hasStartedLoading = false
-    @ObservationIgnored private var closed = false
+    @ObservationIgnored private(set) var closed = false
     @ObservationIgnored private var brightnessObserver: (any NSObjectProtocol)?
     @ObservationIgnored private let prints = PaperPrints()
     @ObservationIgnored private var saveTask: Task<Void, Never>?

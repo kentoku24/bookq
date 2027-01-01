@@ -53,7 +53,11 @@ struct MainTabView: View {
 
     var body: some View {
         tabs
-        .environment(\.readerZoomNamespace, reduceMotion ? nil : zoomNamespace)
+        // The zoom hides the tile the reader came from as long as the reader
+        // is up. Seen behind it, the tile must be there: without the source
+        // it is drawn anew.
+        .environment(\.readerZoomNamespace,
+                     reduceMotion || model.isShelfUncovered ? nil : zoomNamespace)
         .fullScreenCover(item: presentation) { cover($0) }
         .background(VisibilityAlert(prompt: model.visibilityPrompt))
         .onChange(of: readerOnScreen, initial: true) { _, on in
@@ -148,8 +152,32 @@ struct MainTabView: View {
                 .modifier(ReaderZoomTransition(
                     sourceID: model.readerZoomSource,
                     namespace: reduceMotion ? nil : zoomNamespace))
+                // Keeps the shelf in place behind the reader, which draws its
+                // own background: it shows as a finger takes the reader down.
+                .presentationBackground(.clear)
+                .background(SilentShelf())
         case .paired:
             PairedReaderView()
+        }
+    }
+}
+
+/// Keeps VoiceOver out of the shelf, which stays in the window behind the
+/// reader this lies in. SwiftUI's `accessibilityHidden` does not reach the
+/// grid, which is UIKit's.
+private struct SilentShelf: UIViewRepresentable {
+    func makeUIView(context: Context) -> SilencerView { SilencerView() }
+
+    func updateUIView(_ view: SilencerView, context: Context) {}
+
+    final class SilencerView: UIView {
+        private weak var shelf: UIView?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            shelf?.accessibilityElementsHidden = false
+            shelf = window?.rootViewController?.view
+            shelf?.accessibilityElementsHidden = true
         }
     }
 }

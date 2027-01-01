@@ -21,7 +21,9 @@ struct ReaderScreen: View {
     @State private var holder = SessionHolder()
 
     var body: some View {
-        ReaderSessionView(session: holder.session(make: makeSession))
+        ReaderSessionView(session: holder.session(make: makeSession),
+                          onUncover: { [weak model] in model?.uncoverShelf() },
+                          onCover: { [weak model] in model?.coverShelf() })
             // External display: the accessory declares on the reader so the
             // attached screen leaves mirroring only while a book is open.
             // The modifier observes the store (it reads `userEnabled`; the
@@ -94,11 +96,16 @@ private final class SessionHolder {
 /// unless the session's own observed state changed.
 struct ReaderSessionView: View {
     @Bindable var session: ReaderSession
+    /// A finger takes the reader down, off the shelf.
+    var onUncover: () -> Void = {}
+    /// It is back in its place.
+    var onCover: () -> Void = {}
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.displayScale) private var displayScale
     @State private var panelTop: CGFloat?
+    @State private var slide = CloseSlide()
 
     var body: some View {
         let background = session.prefs.background
@@ -109,7 +116,7 @@ struct ReaderSessionView: View {
                              paperPageTurn: session.prefs.paperPageTurn,
                              isCovered: session.overviewPresented || session.settingsPresented
                                  || session.endReached,
-                             onClose: close)
+                             slide: slide, onClose: close)
                 // Full-screen geometry: pages fit the whole display, the
                 // chrome above keeps its own safe-area insets. Read inside of
                 // `ignoresSafeArea`: outside of it the size is what the bars
@@ -120,7 +127,7 @@ struct ReaderSessionView: View {
                     session.viewportChanged(size)
                 }
                 .ignoresSafeArea()
-            ReaderEndLayer(session: session, onClose: close)
+            ReaderEndLayer(session: session, slide: slide)
             ReaderChrome(session: session, onClose: close)
                 .onPreferenceChange(ReaderPanelTop.self) { [$panelTop] in $panelTop.wrappedValue = $0 }
             ReaderOfferLayer(session: session)
@@ -131,6 +138,7 @@ struct ReaderSessionView: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: session.overviewPresented)
+        .modifier(CloseSlideModifier(slide: slide))
         .task(id: session.viewport.width > 0 && session.viewport.height > 0) {
             guard session.viewport.width > 0, session.viewport.height > 0,
                   !session.hasStartedLoading else { return }
@@ -147,6 +155,13 @@ struct ReaderSessionView: View {
                               ? .dark : session.chromeColorScheme)
         .persistentSystemOverlays(session.barsVisible ? .automatic : .hidden)
         .onAppear {
+            slide.onUncover = {
+                // The place reached shows on the shelf.
+                session.flush()
+                onUncover()
+            }
+            slide.onCover = onCover
+            slide.onGone = closeAtOnce
             session.setDisplayScale(displayScale)
             session.activate()
         }
@@ -171,5 +186,14 @@ struct ReaderSessionView: View {
     private func close() {
         session.close()
         dismiss()
+    }
+
+    /// Out of sight already (`CloseSlide`): nothing is left to animate.
+    private func closeAtOnce() {
+        // Closed otherwise on its way down: what is up now is another reader.
+        guard !session.closed else { return }
+        var still = Transaction()
+        still.disablesAnimations = true
+        withTransaction(still) { close() }
     }
 }
