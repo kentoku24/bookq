@@ -2041,6 +2041,11 @@ GPU が iPhone の画面で中央値 0.7 ms、iPad 13 インチの見開きで 1
   `web/**` は対象外 — アプリは WKWebView を持たず `/api/v1/*` と
   `/image/` のみを消費するため、シェルアセット変更は iOS に影響しない。
   PR 単位の `concurrency` で superseded push は cancel される。
+  GitHub は macOS の runner を 15 分以内に割り当てられないと、テストを
+  始めないままジョブを cancel する。`.github/workflows/requeue-macos.yml`
+  がこの場合だけを見分けて、runner が付くまで流し直す（上限は 40 回・7 日）。
+  テストが失敗したジョブは流し直さない。GitHub の API が失敗して流し直せ
+  なかったときは、`requeue-macos` の実行が赤くなる。
   `.github/scripts/ios-ui-test.sh`
   がシミュレータ選択（iPhone 13 優先・最新 runtime へフォールバック）→
   DerivedData キャッシュ → `build-for-testing` → テスト、の順に実行し、
