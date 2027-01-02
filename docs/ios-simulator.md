@@ -78,6 +78,15 @@ iOS の壁紙機能（PosterBoard）が起動のたびに残すスナップシ�
 
 GitHub Actions では lease が素通しになるため消さない（runner は使い捨て）。
 
+効果（2027-01-02、iPad Pro 13-inch (M5)）: 溜まっていた 66.3 GiB の回収に 53 秒かかり、ディスクの空きは
+28.4 → 94.9 GiB になった。そのあと lease 経由で起動と停止を 3 回繰り返すと、毎回 1 世代できて、lease の
+終わりに 0 へ戻った（端末全体は 9221 → 9235 → 9238 MB。残る増分はシステムログなど）。壁紙とホーム画面、
+入っているアプリは変わらない。確かめ直すときは、次を繰り返して `du` の値が増え続けないことを見る。
+
+```bash
+python3 scripts/mac_lease.py run --device <UDID> -- bash -c 'xcrun simctl boot <UDID>; xcrun simctl bootstatus <UDID> -b; sleep 65; xcrun simctl shutdown <UDID>'; du -sm ~/Library/Developer/CoreSimulator/Devices/<UDID>
+```
+
 ```bash
 python3 scripts/sim_snapshots.py           # 一覧だけ
 python3 scripts/sim_snapshots.py --apply   # 手で消すとき
