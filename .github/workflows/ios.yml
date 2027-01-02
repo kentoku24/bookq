@@ -1,9 +1,9 @@
-# iOS native client — the BookqCore package tests on the host, then unit
-# tests (incl. SpecConformanceTests contract suite) + XCUITest UX suite on
-# an iOS simulator, against the same TEST_MODE synthetic tree android.yml
-# uses. macOS runner minutes cost ~10x ubuntu, so path gating keeps this
-# off unrelated PRs and the script pays the Xcode build cost once for both
-# app test bundles.
+# iOS native client — the BookqCore package tests on the host, unit tests
+# (incl. SpecConformanceTests contract suite) and the XCUITest UX suite on
+# an iOS simulator, the latter against the same TEST_MODE synthetic tree
+# android.yml uses. Three runners share the work (ios-test-leg) and
+# `ios-test` reports for all of them. An account gets 5 macOS runners at a
+# time, whatever the label; path gating keeps this off unrelated PRs.
 name: ios
 
 on:
@@ -49,11 +49,14 @@ jobs:
               - "scripts/mac_lease.py"
               - "rust/viewer-rs/**"
 
-  # Job id doubles as the required-check context; it must be unique across
-  # workflows — a bare `test` collides with rust.yml's test job and GitHub
-  # matches required checks by name only, so a pass in one lane could mask
-  # a failure in the other (#540).
-  ios-test:
+  # One runner took about 80-90 minutes, half of it in the UI tests. Each leg
+  # builds for itself: handing one build over would make the others wait for
+  # it and then queue for a macOS runner a second time. Which tests a leg
+  # runs is test_selection() in ios-ui-test.sh.
+  #
+  # Three legs and not more: with the two of safari-gate they are the 5 macOS
+  # runners the account gets at a time, so one PR fits and a second one queues.
+  ios-test-leg:
     needs: changes-ios
     if: github.event_name == 'workflow_dispatch' || needs.changes-ios.outputs.run == 'true'
     # xcode-27 image (GA since 2026-10-15, base OS is macOS 27): the only
@@ -61,10 +64,17 @@ jobs:
     # 26.x-only, and no macos-27 image is planned under GitHub's
     # per-Xcode-major image model.
     runs-on: xcode-27
-    # The suite itself needs about 80 minutes on a hosted runner (12 to
-    # build, 12 for the unit tests, 45 for the UI tests, 10 for the Release
-    # check), and a slow runner half as much again.
+    # The longest leg (ui-reader) needs about 52 minutes on a hosted runner (4
+    # to set up, 13 to build, 34 for the tests). The retry for an infra error
+    # runs the tests of the leg a second time: about 87 minutes, and more on a
+    # slow runner.
     timeout-minutes: 120
+    strategy:
+      # A failure in one leg says nothing about the others, and a rerun of
+      # the failed jobs then repeats that leg alone.
+      fail-fast: false
+      matrix:
+        leg: [unit, ui-reader, ui-rest]
     env:
       # Workspace-local DerivedData so actions/cache can persist it —
       # the default ~/Library path is outside the checkout.
@@ -129,11 +139,11 @@ jobs:
 
       # The pure rules (paging, spring, server paths, pair sync vectors)
       # live in a package whose tests the Bookq scheme does not include.
-      # They need no simulator and no server, so they run first and fail
-      # before the expensive steps. The scratch path keeps `.build` out of
-      # ios/, which hashFiles() below turns into the DerivedData key.
+      # They need no simulator and no server, so the unit leg runs them first
+      # and fails before the expensive steps. The scratch path keeps `.build`
+      # out of ios/, which hashFiles() below turns into the DerivedData key.
       - name: Run BookqCore tests
-        if: steps.sdk.outputs.ok == 'true'
+        if: steps.sdk.outputs.ok == 'true' && matrix.leg == 'unit'
         run: |
           swift test --package-path ios/Packages/BookqCore \
             --scratch-path "$RUNNER_TEMP/bookqcore-build"
@@ -147,7 +157,7 @@ jobs:
         run: xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
 
       - uses: astral-sh/setup-uv@v7
-        if: steps.sdk.outputs.ok == 'true'
+        if: steps.sdk.outputs.ok == 'true' && matrix.leg != 'unit'
 
       # XCBBuildService's first project load sits silent for ~3min before
       # "Command line invocation" — nohup it now so the cost overlaps the
@@ -159,39 +169,42 @@ jobs:
         run: nohup xcodebuild -list -project ios/Bookq.xcodeproj >/dev/null 2>&1 &
 
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.sdk.outputs.ok == 'true'
+        if: steps.sdk.outputs.ok == 'true' && matrix.leg != 'unit'
         with:
           toolchain: stable
 
+      # Both UI legs use the same key: the first one to finish saves it.
       - uses: Swatinem/rust-cache@v2
-        if: steps.sdk.outputs.ok == 'true'
+        if: steps.sdk.outputs.ok == 'true' && matrix.leg != 'unit'
+        with:
+          workspaces: rust
 
       # dav1d-sys (image avif-native, #563) probes system dav1d via
       # pkg-config — brew satisfies it (dav1d >=1.3 required).
       - name: System deps (dav1d for avif-native, #563)
-        if: steps.sdk.outputs.ok == 'true'
+        if: steps.sdk.outputs.ok == 'true' && matrix.leg != 'unit'
         run: brew install dav1d pkg-config || brew upgrade dav1d pkg-config || true
 
       # rust-cache restores dav1d-sys's build-script output, which bakes
       # the Cellar version path into -L — stale after a brew version bump
       # (observed on safari-gate: ld searched Cellar/dav1d/1.5.4 vs 1.5.5).
       - name: Drop stale dav1d-sys build cache
-        if: steps.sdk.outputs.ok == 'true'
+        if: steps.sdk.outputs.ok == 'true' && matrix.leg != 'unit'
         run: cargo clean --manifest-path rust/Cargo.toml -p dav1d-sys
 
       - name: Build viewer-rs
-        if: steps.sdk.outputs.ok == 'true'
+        if: steps.sdk.outputs.ok == 'true' && matrix.leg != 'unit'
         run: cargo build --manifest-path rust/Cargo.toml -p viewer-rs
 
       # What the UI tests read; the script says which test needs what.
       - name: Build synthetic library tree
-        if: steps.sdk.outputs.ok == 'true'
+        if: steps.sdk.outputs.ok == 'true' && matrix.leg != 'unit'
         run: |
           mkdir -p /tmp/bookq-state
           uv run --with pillow python .github/scripts/ios-test-library.py /tmp/dl
 
       - name: Start bookq (test mode)
-        if: steps.sdk.outputs.ok == 'true'
+        if: steps.sdk.outputs.ok == 'true' && matrix.leg != 'unit'
         run: |
           BOOKQ_TEST_MODE=true BOOKQ_STATE_DIR=/tmp/bookq-state LIBRARY_DIR=/tmp/dl \
             BOOKQ_WEB_DIR="$GITHUB_WORKSPACE/web" BOOKQ_BIND=127.0.0.1:8080 \
@@ -204,10 +217,22 @@ jobs:
           exit 1
 
       # DerivedData holds the whole build graph; keyed on Xcode version +
-      # ios/** contents so app-only or server-only PRs still hit warm.
+      # ios/** contents so app-only or server-only PRs still hit warm. The
+      # unit leg alone saves it: its copy also has the Release build, and
+      # three legs saving one key would leave whichever came first.
       - name: Cache Xcode DerivedData
-        if: steps.sdk.outputs.ok == 'true'
+        if: steps.sdk.outputs.ok == 'true' && matrix.leg == 'unit'
         uses: actions/cache@v6
+        with:
+          path: .dd/ios
+          key: ios-dd-${{ runner.os }}-xcode${{ steps.xcode.outputs.version }}-${{ hashFiles('ios/**') }}
+          restore-keys: |
+            ios-dd-${{ runner.os }}-xcode${{ steps.xcode.outputs.version }}-
+            ios-dd-${{ runner.os }}-
+
+      - name: Restore Xcode DerivedData
+        if: steps.sdk.outputs.ok == 'true' && matrix.leg != 'unit'
+        uses: actions/cache/restore@v6
         with:
           path: .dd/ios
           key: ios-dd-${{ runner.os }}-xcode${{ steps.xcode.outputs.version }}-${{ hashFiles('ios/**') }}
@@ -217,6 +242,8 @@ jobs:
 
       - name: Run iOS tests
         if: steps.sdk.outputs.ok == 'true'
+        env:
+          IOS_TEST_LEG: ${{ matrix.leg }}
         run: |
           START=$(date +%s)
           set +e
@@ -225,7 +252,7 @@ jobs:
           set -e
           ELAPSED=$(( $(date +%s) - START ))
           {
-            echo "### iOS test job"
+            echo "### iOS test job ($IOS_TEST_LEG)"
             echo ""
             echo "- result: $([ "$RC" -eq 0 ] && echo PASS || echo FAIL)"
             echo "- wall time: ${ELAPSED}s"
@@ -239,7 +266,7 @@ jobs:
       # them (proof the patterns still match the source). Same DerivedData
       # as the tests, so the cache keeps the Release build warm too.
       - name: Check Release build has no test hooks
-        if: steps.sdk.outputs.ok == 'true'
+        if: steps.sdk.outputs.ok == 'true' && matrix.leg == 'unit'
         run: |
           xcodebuild build -quiet \
             -project ios/Bookq.xcodeproj -scheme Bookq \
@@ -262,6 +289,26 @@ jobs:
         uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: ios-test-results
+          name: ios-test-results-${{ matrix.leg }}
           path: ios/build/ios-test-results/
           if-no-files-found: ignore
+
+  # Required-check anchor for the legs, as safari-gate-all is for its shards:
+  # a matrix reports `ios-test-leg (unit)` and so on when it runs but a bare
+  # `ios-test-leg` when it is skipped, so no one of its names covers both.
+  # The job id is the required-check context; it must be unique across
+  # workflows — a bare `test` collides with rust.yml's test job and GitHub
+  # matches required checks by name only, so a pass in one lane could mask
+  # a failure in the other (#540).
+  ios-test:
+    needs: [changes-ios, ios-test-leg]
+    if: always() && (github.event_name == 'workflow_dispatch' || needs.changes-ios.outputs.run == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify iOS test legs
+        env:
+          LEGS: ${{ needs.ios-test-leg.result }}
+        run: |
+          echo "ios-test-leg: $LEGS"
+          [ "$LEGS" = "success" ]
