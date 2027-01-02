@@ -13,6 +13,7 @@ set -euo pipefail
 #      --force で無視可。
 #   3. xcodebuild テスト Clone デバイスを delete (--keep-clones で保持)
 #   4. ~/Library/Developer/XCTestDevices の残留データを削除
+#      停止中の sim の壁紙スナップショットも削除 (起動ごとに増え、iOS は消さない)
 #   5. idb_companion 停止 — 生存 owner のいる sim の companion は残す
 #      (次回使用時に自動再接続)
 #   6. 残留 simctl diagnose / 孤児 spindump を kill
@@ -261,6 +262,10 @@ elif [ -d "$XCTD" ]; then
   rm -rf "$XCTD"/*/ 2>/dev/null || true
   echo "  pruned: ${mb} MB"
 fi
+
+echo "== 壁紙スナップショット削除"
+# lease 中の端末は飛ばす — その分は mac_lease.py が lease の終わりに消す。
+python3 "$(dirname "$0")/sim_snapshots.py" --apply || echo "  warn: sim_snapshots.py failed"
 
 # --skip-process-kills: 呼び出し元スクリプトの後片付け経路から呼ぶ場合、
 # 並走する他セッションの検証 (idb 接続や simctl diagnose ログ収集) を
