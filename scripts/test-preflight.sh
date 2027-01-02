@@ -22,6 +22,7 @@
 #   4. uv cache prune
 #   5. 1日超古い pytest-* tmp dir / bookq-thumbs
 #   6. ms-playwright の旧バージョンブラウザ (prefix ごと最新のみ残す)
+#   7. 停止中・未使用の iOS Simulator の壁紙スナップショット (sim_snapshots.py)
 set -uo pipefail
 
 MODE=run
@@ -31,7 +32,7 @@ for arg; do
     --dry-run) MODE=dry ;;
     --clean) MODE=clean ;;
     -h|--help)
-      sed -n '2,24p' "$0"
+      sed -n '2,25p' "$0"
       exit 0
       ;;
     *)
@@ -266,6 +267,15 @@ reclaim() {
     done < <(find "$pw" -mindepth 1 -maxdepth 1 -type d -print 2>/dev/null \
       | awk -F/ '{n=$NF; v=n; sub(/.*-/,"",v); p=n; sub(/-[0-9]+$/,"",p); print p"\t"v"\t"$0}' \
       | sort -t"$(printf '\t')" -k1,1 -k2,2nr | cut -f3-)
+  fi
+
+  # --- 7. Simulator の壁紙スナップショット (起動ごとに増え、iOS は消さない) ---
+  if command -v xcrun >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+    local out apply=()
+    [ "$MODE" = dry ] || apply=(--apply)
+    out="$(python3 "$SCRIPT_DIR/sim_snapshots.py" ${apply[@]+"${apply[@]}"} 2>&1)"
+    say "$(printf '%s\n' "$out" | grep -v 'total_kb=')"
+    RECLAIMED_KB=$((RECLAIMED_KB + $(printf '%s\n' "$out" | sed -n 's/.*total_kb=//p' | grep . || echo 0)))
   fi
 }
 

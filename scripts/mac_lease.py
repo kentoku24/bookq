@@ -13,6 +13,7 @@ shell scripts can invoke it before uv/dependency setup.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import datetime as _datetime
 import errno
@@ -1957,6 +1958,33 @@ def fmt_free(free) -> str:
     return "unknown" if free is None else fmt_size(free)
 
 
+def prune_sim_snapshots(udids=None) -> None:
+    """Drop the wallpaper snapshots of stopped simulators (sim_snapshots.py).
+
+    Every boot writes a new generation (150-550MB) that iOS never reuses or
+    removes, so the one place every boot passes through has to do it. With
+    udids the caller holds those devices; without, only unleased ones are
+    touched. Housekeeping must never decide whether the command runs.
+    """
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        try:
+            import sim_snapshots
+        finally:
+            sys.path.pop(0)
+        if udids is None:
+            sim_snapshots.prune_unleased(apply=True)
+            return
+        for udid in udids:
+            freed = sim_snapshots.prune_device(udid)
+            if freed:
+                print(f"mac_lease: removed {fmt_size(freed)} of wallpaper "
+                      f"snapshots from {udid}", file=sys.stderr)
+    except Exception as e:
+        print(f"mac_lease: could not remove wallpaper snapshots: {e}",
+              file=sys.stderr)
+
+
 def ensure_disk_or_report(home: Path, derived=()) -> bool:
     ensure_state_dirs(home)
     threshold = min_free_bytes()
@@ -1967,6 +1995,8 @@ def ensure_disk_or_report(home: Path, derived=()) -> bool:
     detail = ", ".join(f"{path}={fmt_free(free)}" for path, free in low.items())
     print(f"mac_lease: free disk {detail} < {fmt_size(threshold)}; "
           "collecting recorded DerivedData first", file=sys.stderr)
+    with contextlib.redirect_stdout(sys.stderr):
+        prune_sim_snapshots()
     gc_run(home, derived_root(), apply=True, quiet=True)
     low = low_disk_paths(paths, threshold)
     if not low:
@@ -2270,6 +2300,7 @@ def run_command(args) -> int:
         return EX_TEMPFAIL
 
     try:
+        prune_sim_snapshots(udids)
         # The first disk check happens before queueing. A long wait behind
         # another build can consume several GiB, so re-check after acquiring
         # the lease and before handing the output paths to a new build.
@@ -2314,7 +2345,12 @@ def run_command(args) -> int:
             return EXIT_MEASURE_DISTURBED
         return shell_returncode(rc)
     finally:
-        lease.release()
+        # A stop signal here must not replace the finished command's exit code.
+        try:
+            with DeferStopSignals():
+                prune_sim_snapshots(udids)
+        finally:
+            lease.release()
 
 
 def status_command(args) -> int:
